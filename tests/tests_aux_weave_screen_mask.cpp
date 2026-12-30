@@ -11,6 +11,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/u_weave_screen_mask.h"
+#include "util/u_weave_window_gate.h"
 #include "util/u_weave_window_metrics.h"
 
 #include <cstring>

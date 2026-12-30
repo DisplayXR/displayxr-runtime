@@ -230,10 +230,11 @@ svc_locate(bool window_message,
            struct ipc_info_locate_views_rig *out_info)
 {
 	if (!window_message) {
-		trace("session_locate rig=%u t=%d views=%u", rig->rig_type, (int)at_timestamp_ns, view_count);
+		trace("session_locate rig=%u t=%d views=%u render=%u", rig->rig_type, (int)at_timestamp_ns, view_count,
+		      rig->render_view_count);
 	} else {
-		trace("window_locate %u rig=%u t=%d views=%u", window_id, rig->rig_type, (int)at_timestamp_ns,
-		      view_count);
+		trace("window_locate %u rig=%u t=%d views=%u render=%u", window_id, rig->rig_type, (int)at_timestamp_ns,
+		      view_count, rig->render_view_count);
 	}
 	if (window_message && !svc_alive(window_id)) {
 		return XRT_ERROR_WEAVE_REFUSED;
@@ -670,6 +671,9 @@ struct wf_session
 	struct oxr_system sys;
 	struct oxr_instance inst;
 	struct wf_xcn xcn;
+	struct xrt_system_devices xsysd;
+	struct xrt_device head;
+	struct xrt_hmd_parts hmd;
 	int xsysc_dummy;
 };
 
@@ -695,10 +699,41 @@ wf_session_create(bool ipc, bool weave_enabled)
 	struct oxr_logger log;
 	oxr_log_init(&log, "wf_session_create");
 	oxr_handle_init(&log, &w->sess.handle, OXR_XR_DEBUG_SESSION, session_destroy_cb, NULL);
+	w->head.hmd = &w->hmd;
+	w->xsysd.static_roles.head = &w->head;
+	w->sys.xsysd = &w->xsysd;
 	w->sess.sys = &w->sys;
 	w->sess.xcn = &w->xcn.base;
 	w->sess.is_gl_native_compositor = !ipc;
-	return (XrSession)(uintptr_t)&w->sess;
+	XrSession session = (XrSession)(uintptr_t)&w->sess;
+	wf_set_modes(session, 2);
+	wf_set_active_mode(session, 1);
+	return session;
+}
+
+void
+wf_set_modes(XrSession session, uint32_t views_3d)
+{
+	struct xrt_device *head = &((struct wf_session *)(uintptr_t)session)->head;
+	head->rendering_modes[0].view_count = 1;
+	head->rendering_modes[1].view_count = views_3d;
+	head->rendering_modes[1].hardware_display_3d = views_3d > 0;
+	head->rendering_mode_count = views_3d > 0 ? 2 : 1;
+	head->hmd->active_rendering_mode_index = 0;
+}
+
+void
+wf_set_active_mode(XrSession session, uint32_t index)
+{
+	((struct wf_session *)(uintptr_t)session)->hmd.active_rendering_mode_index = index;
+}
+
+void
+wf_set_table_3d_views(XrSession session, uint32_t views)
+{
+	struct oxr_session *sess = (struct oxr_session *)(uintptr_t)session;
+	sess->eff_table.valid = views > 0;
+	sess->eff_table.slot[1].view_count = views;
 }
 
 void
@@ -722,7 +757,11 @@ oxr_session_locate_views(struct oxr_logger *log,
 {
 	(void)viewState;
 	(void)views;
-	struct ipc_view_rig_info rig = {.rig_type = IPC_VIEW_RIG_DISPLAY};
+	const struct xrt_device *head = GET_XDEV_BY_ROLE(sess->sys, head);
+	struct ipc_view_rig_info rig = {
+	    .rig_type = IPC_VIEW_RIG_DISPLAY,
+	    .render_view_count = head->rendering_modes[head->hmd->active_rendering_mode_index].view_count,
+	};
 	struct ipc_info_locate_views_rig reply = {0};
 	xrt_result_t xret = oxr_weave_window_locate_rig(sess, weave_window_id, &rig, viewLocateInfo->displayTime,
 	                                                viewCapacityInput, &reply);

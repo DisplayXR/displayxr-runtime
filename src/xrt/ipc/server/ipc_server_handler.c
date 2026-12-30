@@ -15,6 +15,7 @@
 #include "util/u_pretty_print.h"
 #include "util/u_visibility_mask.h"
 #include "util/u_trace_marker.h"
+#include "util/u_mono_auto_2d.h" // u_mono_auto_2d_keep_eye_set
 #include "util/u_canvas.h" // XR_DXR_display_zones P5: zone-scoped locate rebase
 #include "util/u_snap_grid.h" // XR_DXR_weave v11: bulk grid snap (#1723)
 #include "util/u_weave_rect_parts.h" // ADR-047 Amendment 4 addendum: per-screen element views
@@ -889,6 +890,28 @@ ipc_view_rig_zone_rect(const struct ipc_view_rig_info *rig, struct xrt_rect *sto
 }
 
 /*!
+ * XR_DXR_weave v27: a weave window's views are the 3D mode's (the client forwards
+ * its count), whatever the display does now. In 2D a display processor may answer
+ * with one centred eye, or coincident ones: make a set around it again. Distinct
+ * eyes are left as they are.
+ */
+XRT_MAYBE_UNUSED static void
+ipc_weave_window_eye_set(const struct ipc_view_rig_info *rig,
+                         const struct xrt_vec3 *eye_relation,
+                         struct xrt_eye_positions *eyes)
+{
+	uint32_t want = rig != NULL ? rig->render_view_count : 0;
+	if (want < 2 || !eyes->valid) {
+		return;
+	}
+	if (eyes->count > 1 && eyes->count < want) {
+		want = eyes->count; // a tracked pair under a mode with more views stays a pair
+	}
+	const float ipd = (eye_relation != NULL && eye_relation->x > 0.0f) ? eye_relation->x : 0.063f;
+	(void)u_mono_auto_2d_keep_eye_set(eyes, want, ipd);
+}
+
+/*!
  * XR_DXR_view_rig spec 4 (#2189): record in the rig reply the canvas this
  * locate's eyes were rebased by and the physical display plane, so the client
  * maps rig-scoped hand joints into the same frame as these views.
@@ -1150,6 +1173,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 	    weave_window_id != 0 && !ics->fixed_viewer &&
 	    comp_d3d11_service_weave_window_get_eyes(xc, weave_window_id, at_timestamp_ns, &window_eyes) &&
 	    window_eyes.valid && window_eyes.count > 0;
+	if (have_window_eyes) {
+		ipc_weave_window_eye_set(rig, fallback_eye_relation, &window_eyes);
+	}
 
 	// Get eye positions from SR weaver (currently 2 eyes; array for future N-view)
 	struct xrt_vec3 raw_eyes[XRT_MAX_VIEWS] = {0};
@@ -1508,6 +1534,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 		if (fixed_viewer) {
 			// XR_DXR_display_info v25: that screen's nominal viewer.
 			ipc_fixed_viewer_eyes(fallback_eye_relation, zone_screen.nominal_viewer_z_m, &zone_screen.eyes);
+		}
+		if (weave_window_id != 0) {
+			ipc_weave_window_eye_set(rig, fallback_eye_relation, &zone_screen.eyes);
 		}
 		const struct xrt_eye_positions *ze = &zone_screen.eyes;
 		const uint32_t zn = ze->count < XRT_MAX_VIEWS ? ze->count : XRT_MAX_VIEWS;
@@ -2601,6 +2630,9 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 		have_dp_eyes = !ics->fixed_viewer &&
 		               multi_compositor_get_eye_positions_at(mc, at_timestamp_ns, &eyes) && eyes.valid &&
 		               eyes.count > 0;
+	}
+	if (have_dp_eyes && weave_window_id != 0) {
+		ipc_weave_window_eye_set(rig, fallback_eye_relation, &eyes);
 	}
 	if (have_dp_eyes) {
 		head_eye_count = (eyes.count < XRT_MAX_VIEWS) ? eyes.count : XRT_MAX_VIEWS;
@@ -8467,7 +8499,7 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	// v12 §5e: no woven origin unless the D3D11 service reports one (ADR-060 R3).
 	memset(out_origin, 0, sizeof(*out_origin));
 	// v23: no predicted display time unless the engine published one for this
-	// weave (Windows D3D11 service, Android); macOS / desktop Linux never do.
+	// weave (Windows D3D11 service, Android, desktop Linux); macOS never does.
 	memset(out_display_time, 0, sizeof(*out_display_time));
 	// XR_DXR_weave v19 cheap split signal: 0 = woven by one display processor
 	// (every platform but the D3D11 service, every window on one screen).
@@ -8595,6 +8627,10 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 		// caller is still writing the shared input and the submit is retried
 		// next frame. Reporting XRT_ERROR_IPC_FAILURE would make the state
 		// tracker declare the session lost over a perfectly healthy pipe.
+		// browser-pvt#378: the one PERSISTENT producer — a bound window that
+		// has died refuses every submit until the client rebinds — rides the
+		// same code on purpose: the client's refusal streak is what sends it
+		// to its reconnect path, and the session itself is still healthy.
 		return XRT_ERROR_WEAVE_REFUSED;
 	}
 	*out_have_output = true;
@@ -8747,9 +8783,12 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	*out_height = h;
 	*out_fence_value = fv;
 	*out_eyes = eyes;
-#ifdef XRT_OS_ANDROID
+#if defined(XRT_OS_ANDROID)
 	// v23: the display time published to the DP for this weave, and the next submit's.
 	comp_multi_weave_android_get_display_time(ics->xc, out_display_time);
+#elif defined(XRT_OS_LINUX_DESKTOP)
+	// v23: the same on the desktop-Linux engine (the OPAQUE_FD stage-A submit).
+	comp_multi_weave_linux_get_display_time(ics->xc, out_display_time);
 #endif
 	// Stereo camera A2: this uid presents woven 3D (the front-camera gate).
 	ics->last_weave_ns = (int64_t)os_monotonic_get_ns();
@@ -8810,12 +8849,12 @@ ipc_handle_weave_cursor_request(volatile struct ipc_client_state *ics, const str
 /*
  *
  * XR_DXR_weave v21: present feedback. A present-owner reports when earlier
- * woven frames of this session were presented; the Android weave engine turns
- * that into the #206 weave->scanout horizon it publishes to its display
- * processor. Applied at once (it describes EARLIER submits, so there is
- * nothing to stage). Only a caller that chained
- * XrWeaveSubmitPresentFeedbackDXR sends it. Every other platform's engine
- * has no use for it: accepted, ignored.
+ * woven frames of this session were presented; the Android, Windows D3D11
+ * service (v22) and desktop-Linux weave engines turn that into the #206
+ * weave->scanout horizon they publish to their display processor. Applied at
+ * once (it describes EARLIER submits, so there is nothing to stage). Only a
+ * caller that chained XrWeaveSubmitPresentFeedbackDXR sends it. Every other
+ * platform's engine (macOS) has no use for it: accepted, ignored.
  *
  */
 
@@ -8847,6 +8886,11 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
 	if (ics->server != NULL && comp_d3d11_service_is_d3d11_service(ics->server->xsysc)) {
 		comp_d3d11_service_weave_present_feedback(ics->xc, feedback);
 	}
+#elif defined(XRT_OS_LINUX_DESKTOP) && defined(COMP_MULTI_HAVE_WEAVE)
+	// Desktop Linux (the browser presents the woven dma-buf itself): present
+	// times are CLOCK_MONOTONIC ns of the first pixel (wp_presentation
+	// `presented`, VK_EXT_present_timing IMAGE_FIRST_PIXEL_OUT).
+	comp_multi_weave_linux_present_feedback(ics->xc, feedback);
 #endif
 	return XRT_SUCCESS;
 }
@@ -9209,6 +9253,7 @@ ipc_handle_weave_submit_dmabuf(volatile struct ipc_client_state *ics,
                                uint64_t *out_fence_value,
                                struct xrt_eye_positions *out_eyes,
                                struct ipc_weave_woven_origin *out_origin,
+                               struct xrt_weave_display_time *out_display_time,
                                uint32_t max_release_fence_count,
                                xrt_graphics_sync_handle_t *out_release_fences,
                                uint32_t *out_release_fence_count,
@@ -9223,6 +9268,8 @@ ipc_handle_weave_submit_dmabuf(volatile struct ipc_client_state *ics,
 	*out_fence_value = 0;
 	U_ZERO(out_eyes);
 	U_ZERO(out_origin);
+	// v23: no predicted display time unless the engine published one for this weave.
+	U_ZERO(out_display_time);
 	*out_release_fence_count = 0;
 
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -9349,6 +9396,9 @@ ipc_handle_weave_submit_dmabuf(volatile struct ipc_client_state *ics,
 	out_origin->logical_x = woven.logical_x;
 	out_origin->logical_y = woven.logical_y;
 	out_origin->logical_scale = woven.logical_scale;
+	// v23: the display time published to the DP for this weave, and the next
+	// submit's (from the caller's present feedback; valid 0 until it reports).
+	comp_multi_weave_linux_get_display_time(ics->xc, out_display_time);
 	return XRT_SUCCESS;
 #else
 	// No desktop-Linux weave engine in this build (every other platform, and
@@ -9637,6 +9687,16 @@ ipc_handle_weave_window_create(volatile struct ipc_client_state *ics,
 	*out_window_id = 0;
 	xrt_result_t xret = weave_window_check(ics, "weave_window_create");
 	if (xret != XRT_SUCCESS) {
+		// Not PRESENT_OWNER was logged by the check. A create before the
+		// session has a compositor had no line: once per client (two threads
+		// that race here write it twice at worst).
+		static uint32_t s_logged_client_id = 0;
+		if (xret == XRT_ERROR_IPC_SESSION_NOT_CREATED && s_logged_client_id != ics->client_state.id) {
+			s_logged_client_id = ics->client_state.id;
+			IPC_WARN(ics->server,
+			         "weave_window_create: refused - client %u (pid %ld) has no session compositor yet",
+			         (uint32_t)ics->client_state.id, ics->peer_pid);
+		}
 		return xret;
 	}
 
@@ -9773,6 +9833,7 @@ ipc_handle_weave_window_submit_dmabuf(volatile struct ipc_client_state *ics,
                                       uint64_t *out_fence_value,
                                       struct xrt_eye_positions *out_eyes,
                                       struct ipc_weave_woven_origin *out_origin,
+                                      struct xrt_weave_display_time *out_display_time,
                                       struct xrt_weave_window_state *out_window_state,
                                       uint32_t max_release_fence_count,
                                       xrt_graphics_sync_handle_t *out_release_fences,
@@ -9793,8 +9854,9 @@ ipc_handle_weave_window_submit_dmabuf(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 	xret = ipc_handle_weave_submit_dmabuf(ics, args, dmabuf, out_have_output, out_width, out_height,
-	                                      out_fence_value, out_eyes, out_origin, max_release_fence_count,
-	                                      out_release_fences, out_release_fence_count, handles, handle_count);
+	                                      out_fence_value, out_eyes, out_origin, out_display_time,
+	                                      max_release_fence_count, out_release_fences, out_release_fence_count,
+	                                      handles, handle_count);
 	return weave_window_submit_result(ics, window_id, xret, out_window_state);
 }
 

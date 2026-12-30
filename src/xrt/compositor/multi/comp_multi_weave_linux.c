@@ -126,6 +126,7 @@
 #include "util/u_weave_peer.h"
 #include "util/u_weave_window_metrics.h"
 #include "util/u_weave_screen_mask.h"
+#include "util/u_weave_window_gate.h"
 #include "util/u_wl_window_list.h"
 
 #include "vk/vk_helpers.h"
@@ -134,6 +135,7 @@
 #include "vk/vk_local2d_composite.h"
 
 #include "comp_multi_private.h"
+#include "comp_multi_weave_eye_pick.h" // ADR-067: whose display processor answers a locate
 
 #ifdef COMP_MULTI_WEAVE_HAVE_SEGMENTS
 #include "vk_native/comp_vk_native_segments.h" // #2218 item 6: per-screen DPs
@@ -3234,6 +3236,179 @@ weave_cursor_record(struct vk_bundle *vk,
 	}
 }
 
+/*
+ *
+ * Present feedback (XR_DXR_weave v21-v23) — #206 on the desktop-Linux
+ * present-owner route.
+ *
+ * The caller (the browser) presents the woven output itself, so only it sees
+ * when a frame reaches the screen. It reports "the frame you returned
+ * fenceValue F for was first shown at T" (CLOCK_MONOTONIC ns, the first-pixel
+ * / flip time: wp_presentation `presented`, VK_EXT_present_timing
+ * IMAGE_FIRST_PIXEL_OUT — not a CPU wake time). comp_weave_pf pairs F with the
+ * weave start stamped right before process_atlas, and every weave publishes the
+ * vsync it is predicted to hit to the DP's set_predicted_scanout slot. The
+ * Android engine's route, with the Windows service's knobs.
+ *
+ */
+
+//! Same bound, for the same reason, as the other engines' publish sites.
+#define WEAVE_PF_HORIZON_MAX_NS (200ULL * 1000ULL * 1000ULL)
+//! Period of the summary lines.
+#define WEAVE_PF_LOG_PERIOD_NS (5ULL * 1000ULL * 1000ULL * 1000ULL)
+
+//! DXR_WEAVE_PRESENT_FEEDBACK=0 (the service's environment) ignores the reports.
+static bool
+weave_pf_enabled(void)
+{
+	static int cached = -1; // benign race: every reader computes the same value
+	if (cached < 0) {
+		const char *e = getenv("DXR_WEAVE_PRESENT_FEEDBACK");
+		cached = (e != NULL && e[0] == '0') ? 0 : 1;
+		if (cached == 0) {
+			U_LOG_W(
+			    "#206: weave present feedback IGNORED (DXR_WEAVE_PRESENT_FEEDBACK=0): the DP keeps its "
+			    "own default horizon and submits return no display time");
+		}
+	}
+	return cached != 0;
+}
+
+//! Published predictor: grid unless DXR_WEAVE_PF_QUEUE=1 (queue) or
+//! DXR_WEAVE_PF_GRID=0 (median), as on Windows. All three are scored either way.
+static enum comp_weave_pf_mode
+weave_pf_mode(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		const enum comp_weave_pf_mode m =
+		    comp_weave_pf_mode_from_env(getenv("DXR_WEAVE_PF_QUEUE"), getenv("DXR_WEAVE_PF_GRID"));
+		cached = (int)m;
+		U_LOG_W(
+		    "#206: weave present feedback publishes the %s predictor (DXR_WEAVE_PF_QUEUE=1 queue, "
+		    "DXR_WEAVE_PF_GRID=0 median); all three are scored",
+		    m == COMP_WEAVE_PF_MODE_QUEUE ? "queue" : (m == COMP_WEAVE_PF_MODE_GRID ? "grid" : "median"));
+	}
+	return (enum comp_weave_pf_mode)cached;
+}
+
+static void
+weave_pf_log_summary(struct multi_compositor *mc, uint64_t now_ns, enum comp_weave_pf_mode mode)
+{
+	struct comp_weave_pf *pf = &MW(mc)->pf;
+	const struct comp_weave_pf_stats st = comp_weave_pf_take_stats(pf, now_ns);
+	const struct comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(pf);
+	const struct comp_weave_pf_scores sc = comp_weave_pf_take_scores(pf);
+	if (st.accepted == 0 && st.rejected == 0) {
+		return;
+	}
+	U_LOG_I("#206: [weave] weave->scanout residual over 5 s (present feedback) - n=%" PRIu64
+	        " median %.2f ms, min %.2f ms, max %.2f ms, rejected %" PRIu64,
+	        st.accepted, st.median_ns / 1e6, st.min_ns / 1e6, st.max_ns / 1e6, st.rejected);
+	const uint64_t stated = g.exact + g.late + g.early;
+	const double sp = stated != 0 ? 100.0 / (double)stated : 0.0;
+	U_LOG_I("#206: [weave] published (%s) stated minus actual scan-out of %" PRIu64 " weaves (unstated %" PRIu64
+	        "): exact %.0f%% late %.0f%% early %.0f%%, median %+.2f ms, |err| p50 %.2f p95 %.2f max %.2f ms; "
+	        "period %.3f ms, deadline %.2f ms; published grid %" PRIu64 " / median %" PRIu64 " / queue %" PRIu64
+	        " / none %" PRIu64,
+	        mode == COMP_WEAVE_PF_MODE_QUEUE ? "queue" : (mode == COMP_WEAVE_PF_MODE_GRID ? "grid" : "median"),
+	        stated, g.unstated, g.exact * sp, g.late * sp, g.early * sp, g.err_median_ms, g.abs_err_p50_ms,
+	        g.abs_err_p95_ms, g.abs_err_max_ms, g.period_ns / 1e6, g.deadline_ns / 1e6,
+	        g.published[COMP_WEAVE_PF_SOURCE_GRID], g.published[COMP_WEAVE_PF_SOURCE_MEDIAN],
+	        g.published[COMP_WEAVE_PF_SOURCE_QUEUE], g.published[COMP_WEAVE_PF_SOURCE_NONE]);
+	const struct comp_weave_pf_score *m = &sc.by[COMP_WEAVE_PF_MEDIAN_ONLY];
+	const struct comp_weave_pf_score *gr = &sc.by[COMP_WEAVE_PF_GRID];
+	const struct comp_weave_pf_score *q = &sc.by[COMP_WEAVE_PF_QUEUE];
+	const double fp = sc.frames != 0 ? 100.0 / (double)sc.frames : 0.0;
+	U_LOG_I("#206: [weave] weave predictors over 5 s - the same %" PRIu64
+	        " weaves, exact/late/early: median %.1f/%.1f/%.1f%% grid %.1f/%.1f/%.1f%% "
+	        "queue %.1f/%.1f/%.1f%%; queue held back %" PRIu64 ", queue period %.3f ms, unqueued deadline %.2f ms",
+	        sc.frames, m->exact * fp, m->late * fp, m->early * fp, gr->exact * fp, gr->late * fp, gr->early * fp,
+	        q->exact * fp, q->late * fp, q->early * fp, sc.held_back, pf->queue.period_ns / 1e6,
+	        pf->queue.deadline_ns / 1e6);
+}
+
+/*!
+ * Stamp the weave about to run and publish its horizon to the DP. Call with
+ * the weave mutex held, right before process_atlas, once per submit. A session
+ * that never reported publishes nothing (the DP keeps its own default).
+ * @ref weave_pf_record finishes it once the fence value is known.
+ */
+static void
+weave_pf_publish(struct multi_compositor *mc, bool weave_frame_first)
+{
+	const uint64_t start_ns = os_monotonic_get_ns();
+	MW(mc)->pf_joins = comp_weave_pf_begin_submit(&MW(mc)->pf, weave_frame_first);
+	MW(mc)->pf_start_ns = start_ns;
+	MW(mc)->pf_stated_ns = 0;
+	U_ZERO(&MW(mc)->pf_all);
+	U_ZERO(&MW(mc)->pf_display);
+	// v23: every frame's start counts for the caller's frame interval.
+	if (!MW(mc)->pf_joins) {
+		comp_weave_ndt_note_frame(&MW(mc)->pf_ndt, start_ns);
+	}
+	if (!MW(mc)->pf_seen) {
+		return;
+	}
+
+	const enum comp_weave_pf_mode mode = weave_pf_mode();
+	MW(mc)->pf_all =
+	    comp_weave_pf_state_all(&MW(mc)->pf, start_ns, start_ns, MW(mc)->pf_joins, WEAVE_PF_HORIZON_MAX_NS);
+	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
+	const uint64_t horizon_ns = comp_weave_pf_pick(&MW(mc)->pf_all, start_ns, mode, &source);
+	if (horizon_ns == 0) {
+		// Nothing in bounds: WARN on the good->bad edge only.
+		if (!MW(mc)->pf_bad && comp_weave_pf_predict(&MW(mc)->pf, start_ns) > WEAVE_PF_HORIZON_MAX_NS) {
+			MW(mc)->pf_bad = true;
+			U_LOG_W(
+			    "#206: weave present feedback - every predicted horizon is outside [0, 200] ms; NOT "
+			    "published, the DP keeps its own default (a wrong fenceValue/present-time correlation, "
+			    "or present times not on CLOCK_MONOTONIC)");
+		}
+	} else {
+		MW(mc)->pf_bad = false;
+	}
+	if (source == COMP_WEAVE_PF_SOURCE_GRID && !MW(mc)->pf_grid_logged) {
+		MW(mc)->pf_grid_logged = true;
+		U_LOG_W(
+		    "#206: weave present feedback - horizon now on the panel's vsync grid: period %.3f ms, "
+		    "deadline offset %.2f ms, this weave's target %.2f ms out",
+		    MW(mc)->pf.grid.period_ns / 1e6, MW(mc)->pf.deadline_ns / 1e6, horizon_ns / 1e6);
+	}
+	comp_weave_pf_note_publish(&MW(mc)->pf, source);
+	xrt_display_processor_vk_set_predicted_scanout((struct xrt_display_processor_vk *)MW(mc)->dp, horizon_ns);
+	MW(mc)->pf_stated_ns = horizon_ns != 0 ? start_ns + horizon_ns : 0;
+
+	// v23: the caller gets back exactly what the DP was told, plus the next
+	// submit's (comp_weave_next_display.h).
+	const struct comp_weave_pf_display d =
+	    comp_weave_pf_display_for(&MW(mc)->pf, source, start_ns, horizon_ns, &MW(mc)->pf_ndt, 0);
+	if (d.valid) {
+		MW(mc)->pf_display.valid = 1u;
+		MW(mc)->pf_display.display_time_ns = (int64_t)d.display_ns;
+		MW(mc)->pf_display.next_display_time_ns = (int64_t)d.next_display_ns;
+		MW(mc)->pf_display.refresh_period_ns = (int64_t)d.refresh_period_ns;
+	}
+
+	if (start_ns - MW(mc)->pf_last_log_ns > WEAVE_PF_LOG_PERIOD_NS) {
+		MW(mc)->pf_last_log_ns = start_ns;
+		weave_pf_log_summary(mc, start_ns, mode);
+	}
+}
+
+//! The weave @ref weave_pf_publish started signals MW(mc)->fence_value: remember it for the report.
+static void
+weave_pf_record(struct multi_compositor *mc)
+{
+	if (MW(mc)->pf_start_ns == 0) {
+		return; // this submit never reached the weave
+	}
+	comp_weave_pf_record_weave(&MW(mc)->pf, MW(mc)->fence_value, MW(mc)->pf_start_ns, MW(mc)->pf_stated_ns,
+	                           MW(mc)->pf_seen ? &MW(mc)->pf_all : NULL, MW(mc)->pf_joins);
+	MW(mc)->pf_display_fence = MW(mc)->fence_value; // v23: pf_display is this weave's
+	MW(mc)->pf_start_ns = 0;
+}
+
 static bool
 weave_run_frame(struct vk_bundle *vk,
                 struct multi_compositor *mc,
@@ -3892,6 +4067,10 @@ weave_run_frame(struct vk_bundle *vk,
 		}
 	}
 
+	// XR_DXR_weave v21-v23: the forward horizon of THIS weave, published to
+	// the DP before its process_atlas (a no-op until the caller reports).
+	weave_pf_publish(mc, weave_frame_first);
+
 	// ONE process_atlas per submit. Legacy/batch: 2x1 SBS, per-eye dims =
 	// the window. v6: the caller's grid at content_view dims. A
 	// self-submitting DP gets VK_NULL_HANDLE (xrt_display_processor
@@ -4199,6 +4378,8 @@ weave_run_frame(struct vk_bundle *vk,
 	}
 
 	MW(mc)->fence_value++;
+	// v21: the caller's present feedback names this frame by this value.
+	weave_pf_record(mc);
 
 	// #2207: a capturing submit waits its OWN fence (stage B otherwise leaves
 	// it to the next submit) — without resetting it, so the next submit's
@@ -4259,6 +4440,13 @@ weave_run_frame(struct vk_bundle *vk,
 		// stream reads this DP's.
 		comp_multi_conv_eyes_publish((uint64_t)(uintptr_t)MW(mc)->dp, out_eyes);
 	}
+	if (MW(mc)->win_object && MW(mc)->pub_mutex_initialized) {
+		// ADR-067: the viewer of this weave, for a session that locates for
+		// this window (or this screen) and weaves nothing itself.
+		os_mutex_lock(&MW(mc)->pub_mutex);
+		MW(mc)->pub_eyes = *out_eyes;
+		os_mutex_unlock(&MW(mc)->pub_mutex);
+	}
 
 	return true;
 }
@@ -4286,7 +4474,7 @@ weave_run_frame(struct vk_bundle *vk,
  * A display processor without the mask entry gets the one adapter below: the
  * mask's "is anything 3D on this screen" as its request_display_mode vote.
  *
- * Only the system's default screen has a mask so far (see the PR text): a
+ * Only the system's default screen has a mask so far: a
  * window on another screen is clipped out of it.
  *
  * The implicit window never comes here.
@@ -4774,6 +4962,12 @@ static void
 weave_window_set_state(struct multi_weave_linux *w, uint32_t state)
 {
 	w->win_state = state;
+	if (state != XRT_WEAVE_WINDOW_STATE_NONE && w->pub_mutex_initialized) {
+		// For another session's locate (comp_multi_weave_window_get_eyes).
+		os_mutex_lock(&w->pub_mutex);
+		w->pub_woven = state == XRT_WEAVE_WINDOW_STATE_WOVEN;
+		os_mutex_unlock(&w->pub_mutex);
+	}
 	if (state == XRT_WEAVE_WINDOW_STATE_NONE || (uint8_t)state == w->win_state_logged) {
 		return;
 	}
@@ -4799,7 +4993,9 @@ weave_window_set_state(struct multi_weave_linux *w, uint32_t state)
  * size) = no. The same panel-relative origin and screen size the mask uses.
  */
 static bool
-weave_window_off_screen(struct multi_compositor *mc, struct multi_weave_linux *w, const struct u_weave_panel_frame *panel)
+weave_window_off_screen(struct multi_compositor *mc,
+                        struct multi_weave_linux *w,
+                        const struct u_weave_panel_frame *panel)
 {
 	uint32_t screen_w = 0, screen_h = 0;
 	if (!w->have_geometry || w->win_w == 0 || w->win_h == 0 ||
@@ -4811,6 +5007,10 @@ weave_window_off_screen(struct multi_compositor *mc, struct multi_weave_linux *w
 	const int64_t x0 = ox, y0 = oy, x1 = (int64_t)ox + w->win_w, y1 = (int64_t)oy + w->win_h;
 	return x1 <= 0 || y1 <= 0 || x0 >= (int64_t)screen_w || y0 >= (int64_t)screen_h;
 }
+
+//! Start a window object's bring-up thread (defined with the thread, below).
+static void
+weave_window_bringup_start(struct multi_compositor *mc, struct multi_weave_linux *w);
 
 /*!
  * Before a window object's submit (its lock held): can the window be woven at
@@ -4852,6 +5052,13 @@ weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
 	controller_wish = mc->msc->shared_hw_3d_controller_wish;
 #endif
 	const bool display_2d = u_weave_display_held_2d(mc->msc->user_display_2d != 0, controller_wish);
+	// A window gets its display processor at its first submit that could be
+	// woven, never at its create: a window object that is only located for
+	// (the weave is another session's) costs a table entry.
+	if (!no_screen && !hidden && !display_2d && !w->engine_initialized && !w->engine_failed && !w->bringup_tried) {
+		w->bringup_tried = true;
+		weave_window_bringup_start(mc, w);
+	}
 	// Its engine is being brought up on a thread of its own.
 	const bool not_ready = !w->engine_initialized && w->bringup_busy;
 	const enum xrt_weave_window_state_kind flat = u_weave_window_gate(no_screen, hidden, display_2d, not_ready);
@@ -5703,6 +5910,60 @@ comp_multi_weave_linux_set_cursor_sprite(struct xrt_compositor *xc,
 	weave_close_fd(&fd);
 }
 
+void
+comp_multi_weave_linux_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || feedback == NULL || feedback->entry_count == 0) {
+		return;
+	}
+	if (!weave_pf_enabled()) {
+		return;
+	}
+	const uint32_t count = feedback->entry_count < XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES
+	                           ? feedback->entry_count
+	                           : XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES;
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&MW(mc)->mutex);
+	const uint64_t now_ns = os_monotonic_get_ns();
+	MW(mc)->pf_seen = true;
+	for (uint32_t i = 0; i < count; i++) {
+		const enum comp_weave_pf_verdict v = comp_weave_pf_report(
+		    &MW(mc)->pf, feedback->entries[i].fence_value, feedback->entries[i].actual_present_time_ns, now_ns);
+		if (v == COMP_WEAVE_PF_ACCEPTED && !MW(mc)->pf_logged_first) {
+			MW(mc)->pf_logged_first = true;
+			U_LOG_W("#206: weave present feedback (v21) - first report accepted (fence %" PRIu64
+			        "): weave->scanout residual %.2f ms; the DP's predicted scanout now follows the "
+			        "caller's present times (DXR_WEAVE_PRESENT_FEEDBACK=0 ignores them)",
+			        feedback->entries[i].fence_value, comp_weave_pf_predict(&MW(mc)->pf, now_ns) / 1e6);
+		}
+	}
+	os_mutex_unlock(&MW(mc)->mutex);
+}
+
+bool
+comp_multi_weave_linux_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&MW(mc)->mutex);
+	// A prediction for an older fence than the one just returned is stale.
+	const bool ok = MW(mc)->pf_display_fence != 0 && MW(mc)->pf_display_fence == MW(mc)->fence_value &&
+	                MW(mc)->pf_display.valid != 0;
+	if (ok) {
+		*out = MW(mc)->pf_display;
+	}
+	os_mutex_unlock(&MW(mc)->mutex);
+	return ok;
+}
+
 /*!
  * Tear down the client's CURRENT window state (MW(mc)): the implicit window's
  * or one window object's. @p keep_pub leaves the published copies' lock alive:
@@ -5790,16 +6051,18 @@ weave_fini_current(struct multi_compositor *mc, bool keep_pub)
  * processor (0.1 to 0.2 s measured with a vendor weaver). On the submit path
  * that time is taken from the client's connection, which all its windows
  * share: opening a second window would hold the first one's frames. So a
- * window object's engine is brought up by a thread started at its create, into
- * a scratch state, and handed over under the window's lock; until then a
- * submit is answered FLAT_NOT_READY at once. That frees the connection, not
+ * window object's engine is brought up by a thread started at its first submit
+ * that could be woven (weave_window_pre_submit; never at its create, so a
+ * window that is only located for gets no display processor), into a scratch
+ * state, and handed over under the window's lock; until then a submit is
+ * answered FLAT_NOT_READY at once. That frees the connection, not
  * the GPU: a vendor's creation may wait for the queue to be idle, and a weave
  * of another window that needs the queue then waits with it. The display
  * processor is thus
  * created on one thread and used on others, which the display processor
  * contract allows (xrt_display_processor.h, "Threads").
- * DXR_WEAVE_WINDOW_ASYNC_DP=0 (service environment) brings it up at the first
- * submit instead, as the implicit window's always is.
+ * DXR_WEAVE_WINDOW_ASYNC_DP=0 (service environment) brings it up inside that
+ * first submit instead, as the implicit window's always is.
  *
  */
 
@@ -5850,13 +6113,13 @@ weave_window_bringup_thread(void *ptr)
 	w->engine_failed = !ok;
 	w->bringup_busy = false;
 	os_mutex_unlock(&w->mutex);
-	U_LOG_W("weave(v27) window %u: engine bring-up off the submit path took %.0f ms (%s)", tmp != NULL ? tmp->win_id : 0,
-	        ms, ok ? "ready" : "FAILED: its submits are refused");
+	U_LOG_W("weave(v27) window %u: engine bring-up off the submit path took %.0f ms (%s)",
+	        tmp != NULL ? tmp->win_id : 0, ms, ok ? "ready" : "FAILED: its submits are refused");
 	free(tmp);
 	return NULL;
 }
 
-//! Start it (the window's lock exists, nobody else knows the window yet).
+//! Start it (the window's lock is held: its first submit that could be woven).
 static void
 weave_window_bringup_start(struct multi_compositor *mc, struct multi_weave_linux *w)
 {
@@ -5867,7 +6130,7 @@ weave_window_bringup_start(struct multi_compositor *mc, struct multi_weave_linux
 	w->bringup_busy = true;
 	if (pthread_create(&w->bringup_thread, NULL, weave_window_bringup_thread, w) != 0) {
 		w->bringup_busy = false;
-		U_LOG_W("weave(v27) window %u: no bring-up thread; its engine comes up at its first submit", w->win_id);
+		U_LOG_W("weave(v27) window %u: no bring-up thread; its engine comes up inside this submit", w->win_id);
 		return;
 	}
 	w->bringup_started = true;
@@ -5997,14 +6260,16 @@ comp_multi_weave_window_create(struct xrt_compositor *xc,
 		mc->weave_cur = prev;
 	}
 	{
+		// Its locks, nothing else: the engine and its display processor come
+		// with its first submit that could be woven (weave_window_pre_submit).
 		struct multi_weave_linux *prev = mc->weave_cur;
 		mc->weave_cur = w;
 		weave_ensure_mutex(mc);
 		mc->weave_cur = prev;
-		weave_window_bringup_start(mc, w);
 	}
 	U_LOG_W("weave(v27): window object %u created for handle 0x%" PRIx64
-	        " (its own display processor, output, fences and geometry; %u of %u)",
+	        " (its own output, fences and geometry, and a display processor of its own from its first "
+	        "submit; %u of %u)",
 	        w->win_id, hwnd, (uint32_t)(win - ww->win) + 1, (uint32_t)XRT_WEAVE_MAX_WINDOWS);
 	*out_window_id = w->win_id;
 	return XRT_SUCCESS;
@@ -6204,6 +6469,122 @@ weave_window_dp_eyes(struct xrt_display_processor *dp, int64_t at_ns, struct xrt
 	return ok;
 }
 
+//! Is @p w one of @p mc's window objects?
+static bool
+weave_window_is_of(const struct multi_compositor *mc, const struct multi_weave_linux *w)
+{
+	const struct multi_weave_linux_windows *ww = mc->weave_windows;
+	for (uint32_t i = 0; ww != NULL && i < XRT_WEAVE_MAX_WINDOWS; i++) {
+		if (w == &ww->win[i].st) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*!
+ * ADR-067: the eyes of ANOTHER session's woven window object for a locate of
+ * window @p own of @p mc, or false when the rule from before applies (a window
+ * of @p mc itself is woven, nobody weaves, or the other window could not be
+ * read). The decision is comp_weave_eye_cross_pick (comp_multi_weave_eye_pick.h);
+ * this reads what it needs and logs one line when the answer changes.
+ *
+ * The candidates are the windows registered with the screen's mask: every
+ * window object that has submitted, of every client. A registered window is
+ * alive while g_wmask.lock is held (it leaves that table, under that lock,
+ * before its state is torn down), so the lock is held for the whole read and
+ * the other window's own lock is only TRIED, as the mask does. Its client is
+ * inside a submit when the try fails; the answer is then the viewer that
+ * window's last weave was given (at most one frame old).
+ *
+ * On the asking client's own IPC thread, holding no window lock.
+ */
+static bool
+weave_window_cross_eyes(struct multi_compositor *mc,
+                        struct multi_weave_linux *own,
+                        int64_t at_timestamp_ns,
+                        struct xrt_eye_positions *out)
+{
+	struct comp_multi_weave_eye_fact facts[U_WSM_MAX_ENTRIES];
+	struct multi_weave_linux *who[U_WSM_MAX_ENTRIES];
+	uint32_t n = 0;
+	bool got = false;
+	uint32_t by_id = 0;
+	uint64_t by_handle = 0;
+
+	pthread_mutex_lock(&g_wmask.lock);
+	for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES && n < COMP_MULTI_WEAVE_EYE_MAX_FACTS; i++) {
+		struct multi_weave_linux *o = g_wmask.states[i].w;
+		if (g_wmask.states[i].owner == 0 || o == NULL || !o->pub_mutex_initialized) {
+			continue;
+		}
+		os_mutex_lock(&o->pub_mutex);
+		const bool woven = o->pub_woven;
+		os_mutex_unlock(&o->pub_mutex);
+		// The handle and the order are set at the create and never change.
+		facts[n].order = g_wmask.states[i].owner;
+		facts[n].handle = o->window_id;
+		facts[n].own = weave_window_is_of(mc, o);
+		facts[n].woven = woven;
+		who[n] = o;
+		n++;
+	}
+	const struct comp_multi_weave_eye_answer ans =
+	    comp_multi_weave_eye_pick(facts, n, own->window_id, own->eye_by_order);
+	if (ans.index >= 0) {
+		struct multi_weave_linux *o = who[ans.index];
+		by_id = o->win_id;
+		by_handle = o->window_id;
+		// One call at a time per instance: under its window's lock.
+		if (os_mutex_trylock(&o->mutex) == 0) {
+			got =
+			    o->engine_initialized && o->dp != NULL && weave_window_dp_eyes(o->dp, at_timestamp_ns, out);
+			os_mutex_unlock(&o->mutex);
+		}
+		if (!got) {
+			os_mutex_lock(&o->pub_mutex);
+			if (o->pub_woven && o->pub_eyes.valid && o->pub_eyes.count > 0) {
+				*out = o->pub_eyes;
+				got = true;
+			}
+			os_mutex_unlock(&o->pub_mutex);
+		}
+	}
+	pthread_mutex_unlock(&g_wmask.lock);
+
+	// One line per change of who answers (human-rate: a window starts or stops
+	// being woven). Everything but "another session's window" is the rule from
+	// before, and is said only when it comes back.
+	const bool other = ans.index >= 0;
+	const uint8_t from = other ? (uint8_t)ans.from : 0u;
+	if (from != own->eye_from || ans.order != own->eye_by_order) {
+		own->eye_from = from;
+		own->eye_by_order = ans.order;
+		if (other) {
+			U_LOG_W(
+			    "weave(v27) window %u (handle 0x%" PRIx64
+			    "): the viewer for its locates is read from another session's window %u (handle 0x%" PRIx64
+			    "): %s",
+			    own->win_id, own->window_id, by_id, by_handle,
+			    ans.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW
+			        ? "that session weaves the same window"
+			        : "nobody weaves this window, that one is woven on the screen");
+		} else {
+			U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64
+			        "): its locates are answered by its own session again (%s)",
+			        own->win_id, own->window_id,
+			        ans.from == COMP_WEAVE_EYE_FROM_OWN
+			            ? "a window of it is woven"
+			            : "no other session's window object is woven: a display processor of its own, else "
+			              "the nominal viewer");
+		}
+	}
+	if (!got) {
+		out->valid = false;
+	}
+	return got;
+}
+
 bool
 comp_multi_weave_window_get_eyes(struct xrt_compositor *xc,
                                  uint32_t window_id,
@@ -6220,23 +6601,36 @@ comp_multi_weave_window_get_eyes(struct xrt_compositor *xc,
 	if (own == NULL || ww == NULL) {
 		return false;
 	}
-	// The window's own display processor, else any other this client has:
-	// every one of a client's is on the session screen (a window wholly on
-	// another screen is not woven, and its instance was still made for the
-	// session screen). One call at a time per instance: under its window's
-	// lock, which only this thread takes for long. An engine that is still
-	// coming up has no display processor yet.
-	for (uint32_t pass = 0; pass < 1 + XRT_WEAVE_MAX_WINDOWS; pass++) {
-		struct multi_weave_linux_window *win = pass == 0 ? own : &ww->win[pass - 1];
-		if ((pass > 0 && (win == own || !win->live)) || !win->st.mutex_initialized) {
-			continue;
-		}
-		struct multi_weave_linux *w = &win->st;
-		os_mutex_lock(&w->mutex);
-		const bool ok = w->engine_initialized && w->dp != NULL && weave_window_dp_eyes(w->dp, at_timestamp_ns, out);
-		os_mutex_unlock(&w->mutex);
-		if (ok) {
-			return true;
+	// The session that locates need not be the one that weaves: when no
+	// window of this client is woven, another session's woven window object
+	// for the same handle answers, else one on the session screen.
+	if (weave_window_cross_eyes(mc, &own->st, at_timestamp_ns, out)) {
+		return true;
+	}
+	// This client's own. Round 0: a window that is woven now, the asked one
+	// first (a window that is hidden or flat may have a display processor that
+	// follows nobody, while another of the client's is woven for a tracked
+	// viewer). Round 1, as before: the window's own display processor, else
+	// any other this client has. Every one of a client's is on the session
+	// screen (a window wholly on another screen is not woven, and its instance
+	// was still made for the session screen). One call at a time per
+	// instance: under its window's lock, which only this thread takes for
+	// long. An engine that is still coming up has no display processor yet.
+	for (uint32_t round = 0; round < 2; round++) {
+		for (uint32_t pass = 0; pass < 1 + XRT_WEAVE_MAX_WINDOWS; pass++) {
+			struct multi_weave_linux_window *win = pass == 0 ? own : &ww->win[pass - 1];
+			if ((pass > 0 && (win == own || !win->live)) || !win->st.mutex_initialized) {
+				continue;
+			}
+			struct multi_weave_linux *w = &win->st;
+			os_mutex_lock(&w->mutex);
+			const bool ok = (round == 1 || w->win_state == XRT_WEAVE_WINDOW_STATE_WOVEN) &&
+			                w->engine_initialized && w->dp != NULL &&
+			                weave_window_dp_eyes(w->dp, at_timestamp_ns, out);
+			os_mutex_unlock(&w->mutex);
+			if (ok) {
+				return true;
+			}
 		}
 	}
 	out->valid = false;

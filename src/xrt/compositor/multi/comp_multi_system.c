@@ -2778,7 +2778,8 @@ multi_apply_mode_key(struct multi_compositor *mc,
 		// objects flat until the user's next key ends it
 		// (comp_multi_weave_linux.c, weave_window_pre_submit).
 		if (mc->msc->user_display_2d != (d.want_3d ? 0 : 1)) {
-			U_LOG_W("weave(v27): the user's 2D/3D key chose %s; window objects are %s", d.want_3d ? "3D" : "2D",
+			U_LOG_W("weave(v27): the user's 2D/3D key chose %s; window objects are %s",
+			        d.want_3d ? "3D" : "2D",
 			        d.want_3d ? "woven again from their next submit" : "held flat (FLAT_DISPLAY_2D)");
 		}
 		mc->msc->user_display_2d = d.want_3d ? 0 : 1;

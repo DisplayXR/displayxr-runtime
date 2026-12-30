@@ -215,12 +215,15 @@ add_library(
 	u_visibility_mask.h
 	u_weave_screen_mask.c
 	u_weave_screen_mask.h
+	u_weave_window_gate.h
 	u_wl_window_list.c
 	u_wl_window_list.h
 	u_window_visibility.c
 	u_window_visibility.h
 	u_window_visibility_report.c
 	u_window_visibility_report.h
+	u_weave_desktop.c
+	u_weave_desktop.h
 	u_win32_com_guard.cpp
 	u_win32_com_guard.hpp
 	u_worker.c
@@ -253,6 +256,7 @@ if(WIN32)
 	target_link_libraries(aux_util PRIVATE shell32 advapi32 bcrypt wintrust crypt32 ole32 uuid)
 	# dwmapi: cloaked state + extended frame bounds for the lens visibility policy (#2671)
 	target_sources(aux_util PRIVATE u_window_visibility_win32.c)
+	target_sources(aux_util PRIVATE u_weave_desktop_win32.c u_weave_desktop_win32.h)
 	target_link_libraries(aux_util PRIVATE dwmapi)
 endif()
 

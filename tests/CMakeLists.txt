@@ -39,6 +39,7 @@ set(tests
     tests_dp_windowless_gl
     tests_dp_vk_snap_window_rect
     tests_weave_snap_grid
+    tests_weave_windows_scenario
     tests_lift_mailbox
     tests_sim_conversion
     tests_remote_conversion
@@ -83,6 +84,7 @@ set(tests
     tests_comp_late_pick
     tests_comp_residual_window
     tests_comp_weave_present_feedback
+    tests_comp_weave_pf_publish
     tests_comp_weave_stage_stats
     tests_comp_feedback_pace
     tests_comp_late_weave_depth
@@ -130,9 +132,11 @@ set(tests
     tests_aux_weave_flat
     tests_aux_weave_screen_mask
     tests_aux_wl_window_list
+    tests_comp_multi_weave_eye_pick
     tests_aux_display_mode_hold
     tests_aux_window_visibility
     tests_aux_window_visibility_report
+    tests_aux_weave_desktop
     tests_aux_mono_auto_2d
     tests_aux_tracking_any
     tests_comp_rear_budget
@@ -318,6 +322,9 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_failsafe_2d_policy tests_comp_eye_mode_policy tests_comp_app_snap_policy
 	     tests_comp_override_wish_policy
 	     tests_comp_wish_replay_policy
+	     tests_comp_mode_lease_policy
+	     tests_comp_weave_windows
+	     tests_comp_weave_mask_log
 	     tests_comp_panel_vote_policy
 	     tests_comp_primary_lens_policy
 	     tests_comp_client_present_policy
@@ -1821,6 +1828,12 @@ target_include_directories(tests_cli_option_parse PRIVATE ${PROJECT_SOURCE_DIR}/
 # lets its drift / staleness / mode-switch logic be tested on the host, where
 # those bugs are actually findable.
 target_include_directories(tests_comp_vblank_grid PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+# ADR-067 R8 -- desktop-Linux engine: whose display processor answers a locate for
+# a window object, over the Windows service's comp_weave_eye_cross_pick. Pure
+# headers, built everywhere (tests_comp_weave_windows is D3D11-only).
+target_include_directories(
+	tests_comp_multi_weave_eye_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+	)
 # #902 desktop Linux: window-system presentation feedback -> vblank grid.
 # Header-only decisions on top of the grid, same include path, nothing to link.
 target_include_directories(tests_comp_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
@@ -1835,6 +1848,8 @@ target_include_directories(tests_comp_residual_window PRIVATE ${PROJECT_SOURCE_D
 target_include_directories(
 	tests_comp_weave_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 )
+# XR_DXR_weave v24: the published prediction + display times (desktop-Linux route). Header-only.
+target_include_directories(tests_comp_weave_pf_publish PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # Android weave route: per-stage timing window + handler-thread nice ladder. Header-only.
 target_include_directories(tests_comp_weave_stage_stats PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: feedback pacing (wait / slip / backoff). Header-only.
@@ -2184,6 +2199,20 @@ if(XRT_HAVE_D3D11)
 	target_include_directories(
 		tests_comp_wish_replay_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
+	# browser-pvt#473 -- the panel lease, checked again when a queued mode
+	# transition is applied, and which queued ones merge. Pure header, no device.
+	target_include_directories(
+		tests_comp_mode_lease_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# ADR-067 R3 -- several weave windows on one session: the window table, what a
+	# submit for a window does, and the session's one list of areas. Pure header.
+	target_include_directories(
+		tests_comp_weave_windows PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# ADR-067 R4 -- the [weave_mask] diagnostic line. Pure header.
+	target_include_directories(
+		tests_comp_weave_mask_log PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
 	# #3105 -- when the shared panel DP stops asking for 3D over a flat client.
 	# Pure header, no device.
 	target_include_directories(
@@ -2517,6 +2546,52 @@ if(TARGET tests_oxr_lift_startup)
 		target_link_libraries(tests_oxr_lift_startup PRIVATE xrt-external-renderdoc)
 	endif()
 	add_dependencies(tests_oxr_lift_startup ipc_client ipc_shared)
+endif()
+
+# ADR-067 -- the service's REAL locate handler over a scripted weave engine. The
+# handler is compiled in with the engine calls renamed, so ipc_server's own copy
+# and the engines' code are never what the test asks. Needs a service with a weave
+# engine: the D3D11 one, or comp_multi's (macOS, desktop Linux).
+if(TARGET ipc_server
+   AND TARGET comp_multi
+   AND NOT ANDROID
+   AND NOT MINGW
+   AND (XRT_FEATURE_HYBRID_MODE OR NOT WIN32)
+	)
+	add_executable(
+		tests_ipc_weave_window_locate
+		tests_ipc_weave_window_locate.cpp tests_ipc_weave_window_locate_fake.c
+		tests_ipc_weave_window_locate_fake.h
+		${PROJECT_SOURCE_DIR}/src/xrt/ipc/server/ipc_server_handler.c
+		)
+	if(WIN32)
+		set(_engine comp_d3d11_service)
+		set(_calls is_d3d11_service weave_idle_released owns_window get_workspace_view_rig get_display_dimensions)
+	else()
+		set(_engine comp_multi)
+		set(_calls)
+	endif()
+	foreach(_c select enumerate get_published get_metrics get_eyes)
+		list(APPEND _calls weave_window_${_c})
+	endforeach()
+	foreach(_c ${_calls})
+		target_compile_definitions(tests_ipc_weave_window_locate PRIVATE ${_engine}_${_c}=wl_${_c})
+	endforeach()
+	target_compile_definitions(
+		tests_ipc_weave_window_locate PRIVATE $<TARGET_PROPERTY:ipc_server,COMPILE_DEFINITIONS>
+		)
+	target_include_directories(
+		tests_ipc_weave_window_locate PRIVATE $<TARGET_PROPERTY:ipc_server,INCLUDE_DIRECTORIES>
+		)
+	target_link_libraries(tests_ipc_weave_window_locate PRIVATE xrt-external-catch2 xrt-interfaces ipc_server comp_multi)
+	add_dependencies(tests_ipc_weave_window_locate ipc_server)
+	if(MSVC)
+		# As displayxr-service: a machine without Vulkan can run it.
+		target_link_options(tests_ipc_weave_window_locate PRIVATE "/DELAYLOAD:vulkan-1.dll")
+		target_link_libraries(tests_ipc_weave_window_locate PRIVATE delayimp)
+	endif()
+	add_test(NAME tests_ipc_weave_window_locate COMMAND tests_ipc_weave_window_locate --success)
+	set_tests_properties(tests_ipc_weave_window_locate PROPERTIES ENVIRONMENT "DXR_WEAVE_MULTI_WINDOW=1")
 endif()
 
 if(TARGET tests_oxr_weave_window)

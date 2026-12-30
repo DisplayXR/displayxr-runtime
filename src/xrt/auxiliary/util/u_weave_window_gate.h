@@ -1,0 +1,76 @@
+// Copyright 2026, The DisplayXR Project
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  XR_DXR_weave v27 (ADR-067), desktop-Linux engine: before a window
+ *         object's submit, is it woven, or which flat state does it report.
+ * @ingroup aux_util
+ *
+ * Pure, host-tested in `tests/tests_aux_weave_screen_mask.cpp` next to the
+ * screen mask it goes with (@ref u_weave_screen_mask.h). The Windows D3D11
+ * service decides the same question with its own facts
+ * (comp_weave_window_decide in comp_weave_windows.h); the state values are the
+ * shared ones of xrt_display_metrics.h.
+ */
+
+#pragma once
+
+#include <stdbool.h>
+
+#include "xrt/xrt_display_metrics.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ *
+ * A window object's submit: woven, or which flat state (desktop-Linux engine).
+ *
+ */
+
+/*!
+ * Is the display held in 2D by the runtime's own policy (ADR-067 R3,
+ * XR_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D_DXR)? Each input is one way the choice
+ * arrives; never the display processor's read-back of the panel.
+ *
+ * @param user_key_2d     the user's 2D/3D key last switched the display to 2D.
+ * @param controller_wish a workspace controller's hardware request: 1 = 3D,
+ *                        0 = 2D, -1 = none (no controller, or it asked nothing).
+ *
+ * A display that is merely in 2D (nobody declared a 3D area yet, or a display
+ * processor keeps its lens off for a reason of its own) is NOT held.
+ */
+static inline bool
+u_weave_display_held_2d(bool user_key_2d, int controller_wish)
+{
+	return user_key_2d || controller_wish == 0;
+}
+
+/*!
+ * Before a window object's submit: XRT_WEAVE_WINDOW_STATE_NONE = go on and
+ * weave; else the flat state to report (the window's areas then leave the
+ * screen's mask, except for NOT_READY, which was never in it). The more lasting
+ * reason wins: on no screen, hidden, display held in 2D, not ready.
+ */
+static inline enum xrt_weave_window_state_kind
+u_weave_window_gate(bool no_screen, bool hidden, bool display_2d, bool not_ready)
+{
+	if (no_screen) {
+		return XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
+	}
+	if (hidden) {
+		return XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
+	}
+	if (display_2d) {
+		return XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D;
+	}
+	if (not_ready) {
+		return XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY;
+	}
+	return XRT_WEAVE_WINDOW_STATE_NONE;
+}
+
+#ifdef __cplusplus
+}
+#endif

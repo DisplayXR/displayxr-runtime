@@ -4833,6 +4833,12 @@ locate_views_one(struct oxr_logger *log,
 	if (sess->eff_table.valid && active_mode_idx < 2 && sess->eff_table.slot[active_mode_idx].view_count > 0) {
 		active_view_count = sess->eff_table.slot[active_mode_idx].view_count;
 	}
+#ifdef OXR_HAVE_DXR_weave
+	// XR_DXR_weave v27: a window's views are the 3D mode's, whatever is active.
+	if (weave_window_id != 0) {
+		active_view_count = oxr_weave_window_view_count(sess, active_view_count);
+	}
+#endif
 
 #ifdef OXR_HAVE_DXR_display_info
 	// Auto-2D is presentation-only: the vk_native hold never touches the

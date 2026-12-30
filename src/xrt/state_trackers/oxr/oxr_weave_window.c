@@ -10,6 +10,7 @@
 
 #include "util/u_logging.h"
 #include "util/u_misc.h"
+#include "util/u_rendering_modes.h"
 #include "util/u_trace_marker.h"
 
 #include "xrt/xrt_display_metrics.h"
@@ -259,6 +260,20 @@ oxr_weave_window_locate_views(struct oxr_logger *log,
 	                                views);
 }
 
+uint32_t
+oxr_weave_window_view_count(struct oxr_session *sess, uint32_t active_view_count)
+{
+	// The table of the session's oldest weaving window knows a screen the head does
+	// not. A flat slot 1 there is that screen's; another window may be on a 3D one.
+	if (sess->eff_table.valid && sess->eff_table.slot[U_RENDERING_MODE_3D].view_count > 1) {
+		return sess->eff_table.slot[U_RENDERING_MODE_3D].view_count;
+	}
+	const struct xrt_device *head = GET_XDEV_BY_ROLE(sess->sys, head);
+	const uint32_t n =
+	    head != NULL ? u_rendering_modes_3d_view_count(head->rendering_modes, head->rendering_mode_count) : 0;
+	return n > 0 ? n : active_view_count;
+}
+
 xrt_result_t
 oxr_weave_window_locate_rig(struct oxr_session *sess,
                             uint32_t weave_window_id,
@@ -271,7 +286,9 @@ oxr_weave_window_locate_rig(struct oxr_session *sess,
 		return comp_ipc_client_compositor_locate_views_rig(&sess->xcn->base, rig, at_timestamp_ns, view_count,
 		                                                   out_info);
 	}
-	return comp_ipc_client_compositor_weave_window_locate_views(&sess->xcn->base, weave_window_id, rig,
+	struct ipc_view_rig_info window_rig = *rig;
+	window_rig.render_view_count = oxr_weave_window_view_count(sess, rig->render_view_count);
+	return comp_ipc_client_compositor_weave_window_locate_views(&sess->xcn->base, weave_window_id, &window_rig,
 	                                                            at_timestamp_ns, view_count, out_info);
 }
 

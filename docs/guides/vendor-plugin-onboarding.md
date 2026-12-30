@@ -315,6 +315,12 @@ If it doesn't, the user installs your vendor platform software separately — **
 
 Declare both bits if your SDK supports both modes; declare just one if not. A typical hardware DP is `MANAGED`-only. Declare `0` if your display has no eye tracker at all — sim-display does this (its positions are nominal, not tracked). The `default_eye_tracking_mode` field picks which mode the runtime uses for sessions that don't explicitly opt in.
 
+### If you weave, you track: do not tie tracking to your own lens request
+
+A display processor that is asked to weave is asked to weave for a viewer. It must report that viewer's eyes even if it never makes a lens request and never publishes a mask. Do not start your tracker at your first 3D lens request, and do not rest it only because your own lens is off: the runtime does not promise that the display processor that weaves is the one that switches the lens. With several 3D windows on one screen, each window has its own display processor, the screen's one mask is written through one of them, and the others get no lens call at all, yet each of them weaves and each needs the viewer.
+
+If your SDK does tie tracking to the lens (to let the camera rest for a surface that is 2D), implement the optional D3D11 slot `set_keep_tracking(xdp, keep)`: while the runtime has passed true, follow the viewer whatever your own lens request is; after false, your own rules apply again, so the camera can rest. The runtime sends it on change only, as the OR of its reasons (the display processor weaves a window; a 3D screen share is fed from the session), and takes it back when a window is hidden, covered, flat, silent or closed. If you apply the request at your next eye read, that is fine: the runtime reads your eyes once after every change. A display processor whose tracking never depends on its own lens leaves the slot NULL. Reference: [`xrt_plugin_iface.md`](../reference/xrt_plugin_iface.md) § *A DP that weaves tracks its viewer*.
+
 ### Eyes at a target time (`get_eye_positions_at`, optional)
 
 Every DP vtable carries an optional appended slot `get_eye_positions_at(xdp, target_ns, out)`

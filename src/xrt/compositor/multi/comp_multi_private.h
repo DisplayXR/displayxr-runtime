@@ -46,6 +46,10 @@
 #include "multi/comp_multi_weave_capture.h"
 #include "multi/comp_multi_weave_cursor.h"    // XR_DXR_cursor_depth v10: the weave-rect cursor
 #include "multi/comp_multi_weave_cursor_vk.h" // ... and its Vulkan pass
+#ifdef XRT_OS_LINUX_DESKTOP
+#include "util/comp_weave_pf_publish.h" // XR_DXR_weave v21-v23 on the present-owner route
+#include "xrt/xrt_display_metrics.h"
+#endif
 #elif defined(XRT_OS_ANDROID)
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
@@ -1344,6 +1348,15 @@ struct multi_compositor
 		uint64_t pub_window_id;                  //!< the bound window's id (0 on Wayland)
 		struct xrt_effective_mode_table pub_eff; //!< the table its window's apps are told
 		struct xrt_segment_metrics pub_segs;     //!< the last per-screen table (count 0 = one DP)
+		/*!
+		 * ADR-067 (window objects only): what a locate of ANOTHER session
+		 * needs of this window (comp_multi_weave_window_get_eyes). Was the
+		 * last submit woven, and the viewer its display processor gave with
+		 * that weave: the answer when this window's lock is busy (its client
+		 * is inside a submit).
+		 */
+		bool pub_woven;
+		struct xrt_eye_positions pub_eyes;
 		//! @}
 		uint64_t slot_clock;    //!< LRU tick, bumped per lookup.
 		bool size_probe_warned; //!< One-shot: lseek could not size an opaque fd.
@@ -1540,6 +1553,9 @@ struct multi_compositor
 		 * (comp_multi_weave_linux.c, "Bring-up on a thread of its own").
 		 * @{
 		 */
+		//! The first submit that could be woven has asked for the bring-up
+		//! (a window that is never submitted gets no display processor).
+		bool bringup_tried;
 		//! A bring-up thread was started for this window (joined at teardown).
 		bool bringup_started;
 		//! It has not handed its result over yet: a submit is answered
@@ -1553,6 +1569,44 @@ struct multi_compositor
 		bool win_was_listed;
 		//! One-shot logs per state change (the last state a WARN was written for).
 		uint8_t win_state_logged;
+		/*!
+		 * Whose display processor answered this window's last locate
+		 * (comp_multi_weave_window_get_eyes): enum comp_weave_eye_from, and
+		 * the creation order of the other session's window when it was one
+		 * (0 = none). For staying with it, and for one log line per change.
+		 * The client's own IPC thread only.
+		 */
+		uint8_t eye_from;
+		uint64_t eye_by_order;
+
+		/*!
+		 * @name XR_DXR_weave v21-v23: present feedback on the desktop-Linux route
+		 * The caller presents the woven output itself and reports when each
+		 * fence value reached the screen (comp_multi_weave_linux_present_feedback);
+		 * comp_weave_pf turns that into the weave->scanout horizon published to
+		 * the DP before each process_atlas, and into the display times handed
+		 * back with the submit (comp_multi_weave_linux_get_display_time).
+		 * Zeroed, and untouched, for a caller that never reports. Guarded by
+		 * the weave mutex. Per window, like the fence values the reports
+		 * name: a window object has its own (ADR-067), and a report or a
+		 * display time is for the client's current window.
+		 * @{
+		 */
+		struct comp_weave_pf pf;
+		bool pf_seen;                          //!< a report arrived on this session: publish from now on
+		bool pf_logged_first;                  //!< the one-time WARN for the first accepted report
+		bool pf_bad;                           //!< nothing in bounds now (WARN on the good->bad edge only)
+		bool pf_grid_logged;                   //!< the one-time WARN for the first grid-snapped horizon
+		bool pf_joins;                         //!< this submit joins the previous one's presented frame
+		uint64_t pf_last_log_ns;               //!< throttle of the periodic summary
+		uint64_t pf_start_ns;                  //!< this weave's start (monotonic ns), 0 = not reached
+		uint64_t pf_stated_ns;                 //!< the scan-out published for it, 0 = none
+		struct comp_weave_pf_statement pf_all; //!< what every predictor said for it
+		struct comp_weave_ndt pf_ndt;          //!< v23: the caller's frame intervals
+		//! v23: the display time published for the last weave, valid 0 = none
+		struct xrt_weave_display_time pf_display;
+		uint64_t pf_display_fence; //!< the fence value @ref pf_display belongs to, 0 = none
+		                           //! @}
 	} weave;
 
 	/*!
@@ -2222,11 +2276,14 @@ comp_multi_weave_window_get_metrics(struct xrt_compositor *xc, uint32_t window_i
 
 /*!
  * The viewer's eyes for the window's views at @p at_timestamp_ns, in the SESSION
- * screen's display space, from a display processor of this client that is on that
- * screen: the window's own, else any other this client has there. false = there is
- * none; the views are then framed for the nominal viewer. The eyes for another
- * screen travel in the published segments, never here. The client's own IPC
- * thread only.
+ * screen's display space, from a display processor on that screen. Which one is
+ * comp_weave_eye_cross_pick's answer (comp_multi_weave_eye_pick.h): a woven window
+ * of this client (the window's own first); else, because the session that locates
+ * need not be the one that weaves, another client's woven window object for the
+ * same window handle, else another client's woven window object on the screen;
+ * else, as before, any display processor this client has. false = there is none;
+ * the views are then framed for the nominal viewer. The eyes for another screen
+ * travel in the published segments, never here. The client's own IPC thread only.
  */
 bool
 comp_multi_weave_window_get_eyes(struct xrt_compositor *xc,
@@ -2625,6 +2682,33 @@ void
 comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc,
                                       const struct xrt_rendering_mode *modes,
                                       uint32_t count);
+
+/*!
+ * XR_DXR_weave v21 on desktop Linux: the caller reports when earlier woven
+ * frames of this session were presented (fence value -> first-pixel time on
+ * CLOCK_MONOTONIC, os_monotonic_get_ns). From then on every weave publishes
+ * the forward horizon to the DP's set_predicted_scanout slot (the Android
+ * engine's route, with the Windows knobs: grid by default, DXR_WEAVE_PF_QUEUE=1
+ * queue, DXR_WEAVE_PF_GRID=0 median, DXR_WEAVE_PRESENT_FEEDBACK=0 ignores the
+ * reports). Unusable entries are counted and dropped. With window objects
+ * (v27) the report is about the client's CURRENT window, whose fence values it
+ * names: every window has its own predictor.
+ */
+void
+comp_multi_weave_linux_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
+
+/*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR) on desktop Linux: the display
+ * time published to the DP for this session's last submit and the next
+ * submit's, in monotonic ns. False (and @p out zeroed) when that weave
+ * published nothing: no accepted report yet, none recently, or
+ * DXR_WEAVE_PRESENT_FEEDBACK=0. Call right after a successful submit. With
+ * window objects (v27) it is the CURRENT window's, so a window submit that
+ * wove answers for its own window; one that did not weave is refused by the
+ * engine before this is asked.
+ */
+bool
+comp_multi_weave_linux_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
 /*! @} */
 #endif // XRT_OS_LINUX_DESKTOP
 
