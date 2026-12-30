@@ -1,6 +1,6 @@
 # Rendering on weak devices
 
-**Status:** agreed design; first versions exist as drafts, no released app or page uses them. See *Where it lives*.
+**Status:** agreed design. The native controller is released; the web one is a draft. See *Where it lives*.
 
 An app or a page built with DisplayXR tools should keep up with the display on a weak device without code of its
 own. The user gets slightly softer 3D content instead of stutter. On a device that keeps up, nothing changes.
@@ -46,9 +46,9 @@ Every change reports `{scale, detail, previous, reason}`, so that a slow device 
 
 | Layer | Does | State |
 |---|---|---|
-| `displayxr-common` | a content-neutral controller in plain C++, taken from the splat viewer's `gs_adaptive_scale.h`; the app may supply one extra step below the floor | draft: displayxr-common#109 |
+| `displayxr-common` | a content-neutral controller in plain C++, taken from the splat viewer's `gs_adaptive_scale.h`; the app may supply one extra step below the floor | released in displayxr-common v2.45.0; the viewers move onto it |
 | Web SDK (`@displayxr/inline3d`) | the same controller, built into the SDK's own viewers; an event and a hook for pages that draw themselves | draft: displayxr-web#512; opt-in first, default after device tests |
-| Shared test cases (one JSON file in `displayxr-common`) | simulated devices with expected results; both versions must pass them | draft, in displayxr-common#109 |
+| Shared test cases (one JSON file in `displayxr-common`) | simulated devices with expected results; both versions must pass them | in displayxr-common v2.45.0 |
 | Runtime and browser | a recommendation for engines and pages that use neither library. Native: an optional output, compare `XR_META_recommended_layer_resolution`. Web: the standard `XRView.recommendedViewportScale` and `requestViewportScale()` | later, needs an ADR |
 
 The runtime cannot lower an app's resolution by itself, because the app draws the pixels. It can only recommend.
