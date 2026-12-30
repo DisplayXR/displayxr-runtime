@@ -15,8 +15,8 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
 3. **The content decides what goes first.** Meshes: render scale. Gaussian splats: render scale too, by default. The
    splat count is lowered at run time only for a scene whose lighter levels a person has looked at and accepted: levels
    made by dropping splats look blurry or leave dark specks. A tester with a slow tablet kept every splat at half scale
-   and about 20 frames a second over a quarter of the splats at about 30. A lighter version made with care is another
-   matter: the same tester preferred one to its full scene. Never save time with fewer views, a flat picture, less
+   over a quarter of the splats at a clearly higher frame rate. A lighter version made ahead of time is another matter
+   (see *A lighter splat scene*): the same tester preferred one to its full scene. Never save time with fewer views, a flat picture, less
    depth or tracking.
 4. **Lowering should pay (a goal, not yet a rule).** If the frame interval does not improve although work was removed,
    the GPU's pixels are not the limit (CPU, video decoding, a display paced at 30 Hz), and softer and still slow is the
@@ -52,6 +52,20 @@ Every change reports `{scale, detail, previous, reason}`, so that a slow device 
 | Runtime and browser | a recommendation for engines and pages that use neither library. Native: an optional output, compare `XR_META_recommended_layer_resolution`. Web: the standard `XRView.recommendedViewportScale` and `requestViewportScale()` | later, needs an ADR |
 
 The runtime cannot lower an app's resolution by itself, because the app draws the pixels. It can only recommend.
+
+## A lighter splat scene
+
+A second, smaller file next to the full scene does more for a weak device than anything at run time. With
+`splat-transform` 3.13.1 (3.6.1 left dark specks in bright skies), always from the full scene:
+
+```bash
+splat-transform -q -w scene.sog --decimate-adaptive 35% lite.ply
+splat-transform -q -w lite.ply --sog-extras extras.json scene-lite.sog
+```
+
+Decimation writes PLY only, hence two steps. `extras.json` is the `extras` object of the source's `meta.json`; without
+it the camera is lost. Evidence so far: scenes lifted from one photo and seen from near its camera, 35 % chosen against
+50 % and 25 % on six of them. A scene to walk around in may need more. Look at each result on a 3D display.
 
 ## What no library can fix
 
