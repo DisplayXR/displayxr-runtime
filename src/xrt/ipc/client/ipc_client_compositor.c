@@ -1502,10 +1502,14 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
                                                uint32_t *out_height,
                                                uint64_t *out_fence_value,
                                                struct xrt_eye_positions *out_eyes,
-                                               struct xrt_weave_woven_origin *out_origin)
+                                               struct xrt_weave_woven_origin *out_origin,
+                                               struct xrt_weave_display_time *out_display_time)
 {
 	if (out_origin != NULL) {
 		memset(out_origin, 0, sizeof(*out_origin));
+	}
+	if (out_display_time != NULL) {
+		memset(out_display_time, 0, sizeof(*out_display_time));
 	}
 	if (xc == NULL || in == NULL || out_release_fence_fd == NULL || out_have_output == NULL ||
 	    out_width == NULL || out_height == NULL || out_fence_value == NULL || out_eyes == NULL) {
@@ -1562,6 +1566,7 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
 	uint64_t fv = 0;
 	struct xrt_eye_positions eyes = {0};
 	struct ipc_weave_woven_origin origin = {0};
+	struct xrt_weave_display_time display_time = {0};
 	xrt_graphics_sync_handle_t release[1] = {XRT_GRAPHICS_SYNC_HANDLE_INVALID};
 	// Generated arg order: in args, in_handles (copied, not consumed), out args,
 	// then the out handles (the reply's release sync_file, received into
@@ -1571,11 +1576,11 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
 		struct xrt_weave_window_state window_state = {0};
 		xret = ipc_call_weave_window_submit_dmabuf(icc->ipc_c, icc->weave_window.scope_id, &args, &dmabuf,
 		                                           handles, handle_count, &have, &w, &h, &fv, &eyes, &origin,
-		                                           &window_state, release, 1);
+		                                           &display_time, &window_state, release, 1);
 		ipc_client_weave_window_submitted(&icc->weave_window, xret, &window_state);
 	} else {
 		xret = ipc_call_weave_submit_dmabuf(icc->ipc_c, &args, &dmabuf, handles, handle_count, &have, &w, &h,
-		                                    &fv, &eyes, &origin, release, 1);
+		                                    &fv, &eyes, &origin, &display_time, release, 1);
 	}
 	if (xret != XRT_SUCCESS) {
 		// The reply carries the result; a refused submit sends no fence, but
@@ -1602,6 +1607,9 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
 		out_origin->logical_y = origin.logical_y;
 		out_origin->logical_scale = origin.logical_scale;
 		out_origin->serial = origin.serial;
+	}
+	if (out_display_time != NULL) {
+		*out_display_time = display_time; // v23 (desktop Linux: v25), monotonic ns
 	}
 	return XRT_SUCCESS;
 }

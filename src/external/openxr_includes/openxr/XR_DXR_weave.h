@@ -209,9 +209,9 @@
  * uses either its one implicit window (xrWeaveBindWindowDXR, everything before
  * v27, unchanged) or window objects, never both. A caller gates on
  * extensionVersion >= 27 AND on resolving xrCreateWeaveWindowDXR, and keeps its
- * single window when the create reports XR_ERROR_FEATURE_UNSUPPORTED. Versions
- * 25 and 26 are RESERVED for other pending additions: extensionVersion >= 27
- * alone does not promise those.
+ * single window when the create reports XR_ERROR_FEATURE_UNSUPPORTED. Version 26
+ * is RESERVED for another pending addition: extensionVersion >= 27 alone does
+ * not promise it.
  *
  * An unreadable overlay refuses the submit on desktop Linux (SPEC_VERSION 16).
  * No new structure: from v16 the desktop-Linux engine, like the D3D11 service
@@ -295,9 +295,16 @@
  * already publishes to its display processor from v21/v22 present feedback, so
  * @c valid is XR_FALSE until a present report has been accepted, when the
  * reports stop, and on engines that do not act on present feedback (macOS,
- * desktop Linux); the caller then keeps its own horizon. Filled by the Windows
- * D3D11 service and the Android engine. A caller that does not chain the struct
- * sees no change.
+ * and desktop Linux before SPEC_VERSION 25); the caller then keeps its own
+ * horizon. Filled by the Windows D3D11 service, the Android engine and, from
+ * SPEC_VERSION 25, the desktop-Linux engine. A caller that does not chain the
+ * struct sees no change.
+ *
+ * Present feedback on desktop Linux (SPEC_VERSION 25). No new structure: the
+ * desktop-Linux engine now acts on XrWeaveSubmitPresentFeedbackDXR and fills
+ * XrWeaveOutputDisplayTimeDXR. Present times are CLOCK_MONOTONIC nanoseconds
+ * of the first pixel (wp_presentation `presented`, or VK_EXT_present_timing
+ * IMAGE_FIRST_PIXEL_OUT), never a CPU wake-up time.
  *
  * Android sync_file fences (SPEC_VERSION 20). No new structure: from v20 the
  * Android engine accepts v10's XrWeaveSubmitSyncDXR and XrWeaveOutputSyncDXR on
