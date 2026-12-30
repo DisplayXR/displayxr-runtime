@@ -418,6 +418,15 @@ consequence of ADR-027 Decision 6:
   and gives the other instances no lens call at all. The carrier is the oldest live window's
   instance; it changes make-before-break (publish to the new one, then clear the old one),
   and the arbiter publishes again after any instance on the screen is created or destroyed.
+- **"None" is published, not withdrawn.** When no window on the screen has a visible 3D area,
+  the carrier publishes an all-zero mask with its own generation (also on a screen that starts
+  with zero areas). An empty mask means "no 3D area"; the display processor decides what the
+  panel does with it. A clear means "this instance no longer speaks for the screen, back to the
+  display mode" and goes only to a former carrier (after the new one holds the mask) and at
+  teardown. Turning "no 3D area" into a clear would let a display processor that maps a clear to
+  its display mode keep the lens in 3D while every window declares nothing (seen on a DS1 in
+  R8). Desktop Linux: `u_wsm_sync_decide` (`u_weave_screen_mask.h`), host-tested in
+  `tests_aux_weave_screen_mask`.
 - **The same mask on every display processor.** The arbiter never asks whether a lens is
   per area. A partly covered window contributes its uncovered part. The grid condition of
   #2683 is dropped.

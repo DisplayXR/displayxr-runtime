@@ -1474,13 +1474,19 @@ values rise across all windows.
 | State | Meaning |
 |---|---|
 | `WOVEN` | The output holds this submit's weave. |
-| `FLAT_HIDDEN` | Minimised, cloaked or covered. |
+| `FLAT_HIDDEN` | Minimised, cloaked or covered. On native Wayland also: the desktop shell does not list the window now (a locked screen, a reloaded shell extension, an unmapped window). It can come back. |
 | `FLAT_NO_SCREEN` | On no screen that has a display processor. |
 | `FLAT_NOT_READY` | The display processor for its screen is coming up. |
 | `FLAT_BUDGET` | The runtime does not weave this window now. |
-| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. |
+| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. Reported only where the system can say so: on Windows (an HWND that is no longer a window). **Never on desktop Linux**: X11 gives the runtime no close signal for another process's window, and on native Wayland a window that leaves the shell's list is `FLAT_HIDDEN` (it may come back). There the app destroys the object itself when it closes the window. |
 | `FLAT_EMPTY` | The submit declared no 3D area. |
 | `FLAT_DISPLAY_2D` | The display is held in 2D by the user or a workspace controller. The areas stay declared; draw one view. 3D comes back by itself. |
+
+**A display the display processor keeps flat for its own reasons is not `FLAT_DISPLAY_2D`.** That
+state is reported only for the runtime's own policy: the 2D mode the user chose (the 2D/3D key) or a
+workspace controller's mode, never a read-back of the panel. When a display processor keeps the
+display 2D for a reason of its own, the runtime still weaves every window, always with both views
+and the true areas; giving a clean flat picture then is the display processor's job.
 
 For every state but `WOVEN` the submit returns `XR_SUCCESS`, hands out no texture and leaves the
 earlier output alone. The caller then shows **one view, flat**: never the side-by-side input and
@@ -1531,6 +1537,36 @@ several threads; the runtime runs them one at a time.
 - *The input fence* (v24) is one counter for the session. Its values rise across all windows.
 - *A window left without a woven submit for the weave-idle time* (hidden, for example) gives its
   display processor back. When it is submitted again it reports `FLAT_NOT_READY` until it is back.
+
+**What differs on desktop Linux** (the service weave engine):
+
+- *No 3D area is a declaration too.* While no window object on a screen has a visible 3D area
+  (all `FLAT_EMPTY`, hidden or held), the runtime hands the display processor an **all-zero**
+  mask, with a new generation, and also when the screen starts with zero areas. An empty mask
+  means "no 3D area"; a clear of the mask means "back to the display mode" and is sent only to a
+  display-processor instance that no longer writes the screen's mask (after the new writer has
+  it) and at teardown. What the panel does with an empty mask is the display processor's
+  decision.
+- *A window that is gone* is never reported: no `FLAT_GONE` (see the state table). An X11 window
+  that closes keeps the object; its submits report what the desktop shell says of it, and the app
+  destroys the object.
+- *A display held in 2D.* The hold is the 2D mode the user chose with the runtime's 2D/3D key (V,
+  or 0) or a workspace controller's 2D request, never the panel's read-back. While it holds, every
+  window object's submit stops before the weave, its areas leave the screen's mask, and it reports
+  `FLAT_DISPLAY_2D`. The first submit after the user picks 3D again (or the controller asks for 3D,
+  or goes away) is `WOVEN` and its areas are back in the mask. A session with window objects cannot
+  hold the display in 2D itself: its display-mode requests are ignored.
+- *A new window* is brought up off the session's thread too (by default), from its first submit
+  that could be woven; until it is there its submits report `FLAT_NOT_READY`. A window object that
+  is never submitted gets no display processor.
+- *A session that only locates.* A locate for a window object reads the viewer from a woven window
+  of its own session; when the session weaves none, from another session's woven window object
+  with the same `windowHandle`, else from another session's woven window object on the screen (a
+  screen has one viewer). Only when no window object of any session is woven are the views framed
+  for the nominal viewer.
+- *Present feedback and the display time* (v21, v23, v25) are per window, like the fence values
+  the reports name: a report is about the selected window's frames, and
+  `XrWeaveOutputDisplayTimeDXR` on a window's `WOVEN` submit is that window's.
 
 **Two sessions on one OS window.** An application may hold two sessions that name the same OS
 window, one that submits and one that tracks the window (snap, 2D regions, views). Each decides
@@ -1597,7 +1633,7 @@ it keeps such an overlay off the wire there instead.
 | 24 | `XrWeaveSubmitInputFenceDXR` (in, per submit) and `xrWeaveGetInputFenceDXR`: a fenced input ring on the Windows D3D11 service (§5b-input-fence). The caller rotates 2 or 3 inputs without keyed mutexes and signals a runtime-created shared fence after writing each; the runtime checks it once and never waits, reusing the previous output for an input that is not ready. Windows only. |
 | 25 | No new structure: v21's `XrWeaveSubmitPresentFeedbackDXR` is **acted on by the desktop-Linux engine** (`comp_multi_weave_linux_present_feedback`), with present times on `CLOCK_MONOTONIC` in nanoseconds (the first-pixel time: `wp_presentation` `presented`, or `VK_EXT_present_timing` `IMAGE_FIRST_PIXEL_OUT`). Each submit stamps its weave start against the `fenceValue` it returns; before `process_atlas` the engine hands the Vulkan display processor's `set_predicted_scanout` slot the vertical blank the weave is predicted to hit (the grid by default, `DXR_WEAVE_PF_QUEUE=1` the queue-aware target, `DXR_WEAVE_PF_GRID=0` the median), and v23's `XrWeaveOutputDisplayTimeDXR` is filled on the dma-buf and `OPAQUE_FD` submits. Kill switch `DXR_WEAVE_PRESENT_FEEDBACK=0` in the service's environment. Before v25 the desktop-Linux engine accepted the reports and ignored them, and returned `valid = XR_FALSE`. |
 
-| 25, 26 | Reserved for work in review when v27 was written. A runtime that reports 27 does not promise them: test for their entry points or structures. |
+| 26 | Reserved for work in review when v27 was written. A runtime that reports 27 does not promise it: test for its entry points or structures. |
 | 27 | `XrWeaveWindowDXR` (`xrCreateWeaveWindowDXR` / `xrDestroyWeaveWindowDXR`), `XrWeaveWindowSelectDXR`, `XrWeaveOutputWindowStateDXR`, `xrWeaveWindowSnapRectDXR`, `xrWeaveWindowSetScreenFlatRegionsDXR`: several weave windows on one session, each with its own output, areas and eyes (§5i, ADR-067). Off by default in the service while the engines gain it. |
 
 **v27 is a gate to send**, and the create has the last word: an older runtime skips the select and would weave the session's one window. A caller that never makes a window object needs no gate and sees no change.

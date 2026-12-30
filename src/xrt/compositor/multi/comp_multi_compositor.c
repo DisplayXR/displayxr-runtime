@@ -2276,9 +2276,9 @@ multi_compositor_get_predicted_eye_positions(struct multi_compositor *mc, struct
 	// path falls back to the nominal viewer and rig locates lose parallax while
 	// the weave itself visibly tracks the head. Same lock-free read trade as
 	// the weave-geometry metrics branch above.
-	if (mc->weave.dp != NULL) {
-		return EYES_PUBLISHED(mc->weave.dp,
-		                      xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, out_eye_pos));
+	if (MULTI_WEAVE(mc)->dp != NULL) {
+		return EYES_PUBLISHED(MULTI_WEAVE(mc)->dp, xrt_display_processor_get_predicted_eye_positions(
+		                                               MULTI_WEAVE(mc)->dp, out_eye_pos));
 	}
 #if defined(XRT_OS_MACOS) && defined(COMP_MULTI_WEAVE_HAVE_METAL)
 	// The macOS weave's Metal backend keeps its DP apart: `weave.dp` only ever
@@ -2331,8 +2331,8 @@ multi_compositor_get_eye_positions_at(struct multi_compositor *mc,
 		dp = mc->session_render.display_processor;
 	}
 #ifdef COMP_MULTI_HAVE_WEAVE
-	if (dp == NULL && mc->weave.dp != NULL) {
-		dp = mc->weave.dp;
+	if (dp == NULL && MULTI_WEAVE(mc)->dp != NULL) {
+		dp = MULTI_WEAVE(mc)->dp;
 	}
 #endif
 #ifdef COMP_MULTI_SHARED_SURFACE
@@ -2544,12 +2544,13 @@ multi_compositor_get_window_metrics(struct multi_compositor *mc, struct xrt_wind
 	// make. A torn read during a drag costs one frame of a stale rect, which the
 	// next locate corrects; taking the submit lock on the per-frame locate path
 	// would not.
-	if (mc->weave.have_geometry && mc->weave.win_w > 0 && mc->weave.win_h > 0 && mc->msc != NULL) {
+	if (MULTI_WEAVE(mc)->have_geometry && MULTI_WEAVE(mc)->win_w > 0 && MULTI_WEAVE(mc)->win_h > 0 &&
+	    mc->msc != NULL) {
 		const struct xrt_system_compositor_info *info = &mc->msc->base.info;
-		const int32_t win_x = mc->weave.win_x;
-		const int32_t win_y = mc->weave.win_y;
-		const uint32_t win_w = mc->weave.win_w;
-		const uint32_t win_h = mc->weave.win_h;
+		const int32_t win_x = MULTI_WEAVE(mc)->win_x;
+		const int32_t win_y = MULTI_WEAVE(mc)->win_y;
+		const uint32_t win_w = MULTI_WEAVE(mc)->win_w;
+		const uint32_t win_h = MULTI_WEAVE(mc)->win_h;
 
 		U_ZERO(out_metrics);
 
@@ -2622,8 +2623,8 @@ multi_compositor_get_window_metrics(struct multi_compositor *mc, struct xrt_wind
 		// Lifecycle only: one line the first time a weave session sources its
 		// metrics this way. The rect itself is re-published every frame, and
 		// comp_multi_weave_*::set_window_geometry already logs the changes.
-		if (!mc->weave.metrics_logged) {
-			mc->weave.metrics_logged = true;
+		if (!MULTI_WEAVE(mc)->metrics_logged) {
+			MULTI_WEAVE(mc)->metrics_logged = true;
 			U_LOG_W(
 			    "weave(#1116): window metrics from bound geometry %d,%d %ux%u "
 			    "(panel %ux%u, %.4fx%.4fm)",
@@ -2709,7 +2710,9 @@ multi_compositor_request_display_mode(struct multi_compositor *mc, bool enable_3
 	// is a weave client. Any other request is recorded below as the wish the
 	// shared surface converges on (the weave engine reads the same wish at its
 	// bring-up, so a pre-bind request from a present-owner is not lost).
-	if (mc != NULL && !mc->session_render.initialized && mc->weave.window_bound) {
+	// A client that weaves window objects (XR_DXR_weave v27) is a weave client
+	// too; the engine ignores its request (its windows' 3D areas are its say).
+	if (mc != NULL && !mc->session_render.initialized && (mc->weave.window_bound || mc->weave_windows != NULL)) {
 		return comp_multi_weave_linux_request_display_mode(mc, enable_3d);
 	}
 #endif

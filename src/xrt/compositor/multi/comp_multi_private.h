@@ -1191,7 +1191,7 @@ struct multi_compositor
 	 * hand back a release sync_file and wait the frame at the start of the
 	 * next submit (stage B). Implemented in comp_multi_weave_linux.c.
 	 */
-	struct
+	struct multi_weave_linux
 	{
 		bool mutex_initialized;
 		struct os_mutex mutex; //!< Serializes submits + teardown for this client.
@@ -1348,6 +1348,15 @@ struct multi_compositor
 		uint64_t pub_window_id;                  //!< the bound window's id (0 on Wayland)
 		struct xrt_effective_mode_table pub_eff; //!< the table its window's apps are told
 		struct xrt_segment_metrics pub_segs;     //!< the last per-screen table (count 0 = one DP)
+		/*!
+		 * ADR-067 (window objects only): what a locate of ANOTHER session
+		 * needs of this window (comp_multi_weave_window_get_eyes). Was the
+		 * last submit woven, and the viewer its display processor gave with
+		 * that weave: the answer when this window's lock is busy (its client
+		 * is inside a submit).
+		 */
+		bool pub_woven;
+		struct xrt_eye_positions pub_eyes;
 		//! @}
 		uint64_t slot_clock;    //!< LRU tick, bumped per lookup.
 		bool size_probe_warned; //!< One-shot: lseek could not size an opaque fd.
@@ -1498,6 +1507,78 @@ struct multi_compositor
 		uint32_t cursor_tex_w, cursor_tex_h;
 		struct comp_multi_weave_linux_slot cursor_slot; //!< the imported carrier
 		                                                //! @}
+		/*!
+		 * @name XR_DXR_weave v27 window object (ADR-067)
+		 * This state is one WINDOW's: the session's implicit window
+		 * (multi_compositor::weave: every field below stays zero, and no
+		 * code path of an implicit window acts on them) or one XrWeaveWindowDXR (a slot of
+		 * multi_compositor::weave_windows). Guarded by @ref mutex.
+		 * @{
+		 */
+		bool win_object;    //!< false = the implicit window
+		uint32_t win_id;    //!< the wire id (never reused in the client's life)
+		uint64_t win_order; //!< creation order across the service (the mask carrier rule)
+		uint32_t win_state; //!< enum xrt_weave_window_state_kind of the last submit
+		//! Bumped when the window moved, was resized or changed screen.
+		uint64_t win_geometry_generation;
+		//! How the last lookup found the window in the desktop shell's window
+		//! list (0 = not asked yet); the WARN fires on a change only.
+		uint8_t win_visibility_source;
+		/*!
+		 * The screen mask as THIS window's display processor was last given
+		 * it (comp_multi_weave_linux.c, "The screen mask"). Only the carrier
+		 * of a screen publishes; the image and staging buffer exist only for
+		 * a window that has been one.
+		 */
+		VkImage mask_image;
+		VkDeviceMemory mask_memory;
+		VkImageView mask_view;
+		VkBuffer mask_staging;
+		VkDeviceMemory mask_staging_memory;
+		void *mask_map;
+		uint32_t mask_w, mask_h;
+		VkCommandPool mask_pool; //!< its own: the mask may be written from a peer's thread
+		VkCommandBuffer mask_cmd;
+		VkFence mask_fence;
+		bool mask_first_use;
+		bool mask_published;         //!< this DP holds a published mask (an all-zero one too)
+		uint64_t mask_published_seq; //!< its content generation (0 after a clear)
+		bool mask_published_empty;   //!< the last publish was all zero: no 3D area on the screen
+		bool mask_logged;            //!< first publish and every empty/non-empty edge are a WARN
+		//! The per-instance vote of a display processor that has no mask slot:
+		//! 0 = none sent, 1 = 2D, 2 = 3D.
+		uint8_t mask_vote;
+		//! @}
+		/*!
+		 * @name A window object's engine bring-up off the submit path
+		 * (comp_multi_weave_linux.c, "Bring-up on a thread of its own").
+		 * @{
+		 */
+		//! The first submit that could be woven has asked for the bring-up
+		//! (a window that is never submitted gets no display processor).
+		bool bringup_tried;
+		//! A bring-up thread was started for this window (joined at teardown).
+		bool bringup_started;
+		//! It has not handed its result over yet: a submit is answered
+		//! FLAT_NOT_READY. Under @ref mutex.
+		bool bringup_busy;
+		pthread_t bringup_thread;
+		struct multi_compositor *bringup_mc;
+		//! @}
+		//! The desktop shell listed this window once (so "not listed any more"
+		//! means it is gone, not that it was never found).
+		bool win_was_listed;
+		//! One-shot logs per state change (the last state a WARN was written for).
+		uint8_t win_state_logged;
+		/*!
+		 * Whose display processor answered this window's last locate
+		 * (comp_multi_weave_window_get_eyes): enum comp_weave_eye_from, and
+		 * the creation order of the other session's window when it was one
+		 * (0 = none). For staying with it, and for one log line per change.
+		 * The client's own IPC thread only.
+		 */
+		uint8_t eye_from;
+		uint64_t eye_by_order;
 
 		/*!
 		 * @name XR_DXR_weave v21-v23: present feedback on the desktop-Linux route
@@ -1507,7 +1588,9 @@ struct multi_compositor
 		 * the DP before each process_atlas, and into the display times handed
 		 * back with the submit (comp_multi_weave_linux_get_display_time).
 		 * Zeroed, and untouched, for a caller that never reports. Guarded by
-		 * the weave mutex.
+		 * the weave mutex. Per window, like the fence values the reports
+		 * name: a window object has its own (ADR-067), and a report or a
+		 * display time is for the client's current window.
 		 * @{
 		 */
 		struct comp_weave_pf pf;
@@ -1526,8 +1609,76 @@ struct multi_compositor
 		uint64_t pf_display_fence; //!< the fence value @ref pf_display belongs to, 0 = none
 		                           //! @}
 	} weave;
+
+	/*!
+	 * XR_DXR_weave v27 (ADR-067): the window every comp_multi_weave_* entry
+	 * point of this client acts on. NULL = the implicit window (@ref weave),
+	 * which is all a session without window objects ever has; else a slot of
+	 * @ref weave_windows, set by comp_multi_weave_window_select. Written on the
+	 * client's IPC thread only; read through @ref multi_weave_linux_cur.
+	 */
+	struct multi_weave_linux *weave_cur;
+	//! The client's window objects (heap; NULL until its first create).
+	struct multi_weave_linux_windows *weave_windows;
 #endif
 };
+
+#ifdef XRT_OS_LINUX_DESKTOP
+/*!
+ * One XrWeaveWindowDXR of a desktop-Linux client: a whole weave engine state
+ * of its own (display processor, output, fences, import caches, geometry,
+ * capture, cursor, lift), exactly what the session's implicit window has.
+ */
+struct multi_weave_linux_window
+{
+	bool live;
+	struct multi_weave_linux st;
+};
+
+//! A desktop-Linux client's window objects. The block lives until the client's
+//! compositor is destroyed, so a slot's address stays valid for a reader on
+//! another thread (a peer session, the status row).
+struct multi_weave_linux_windows
+{
+	uint32_t next_id; //!< last id handed out (ids start at 1, never reused)
+	//! The processes the client's OS windows may belong to: the client, the
+	//! process that opened its connection, its parent (a multi-process
+	//! present-owner maps its windows from another process than it weaves in).
+	int32_t pids[3];
+	uint32_t pid_count;
+	bool mode_request_logged; //!< one-shot: a hardware mode request was ignored
+	bool mixing_logged;       //!< one-shot: an implicit-window call was refused
+	//! The hardware 2D/3D state this SESSION was last told (one event per
+	//! session, never per window): 0 = nothing told yet (3D is the default
+	//! every session starts from), 1 = 2D, 2 = 3D.
+	uint8_t hw_event_state;
+	//! The display processor's last answer to "is the panel 3D now"
+	//! (weave_mask_report): when it was read, for which mask state, whether
+	//! it could say, and what it said.
+	int64_t hw_read_ns;
+	bool hw_read_mask_3d;
+	bool hw_read_valid;
+	bool hw_read_3d;
+	//! A read that differs from what the session was told, waiting for the
+	//! next read to agree (u_weave_hw_confirm): 0 = none, 1 = 2D, 2 = 3D,
+	//! and when it was first read.
+	uint8_t hw_pending;
+	int64_t hw_pending_ns;
+	struct multi_weave_linux_window win[XRT_WEAVE_MAX_WINDOWS];
+};
+
+//! The weave state this client's calls act on (see multi_compositor::weave_cur).
+static inline struct multi_weave_linux *
+multi_weave_linux_cur(const struct multi_compositor *mc)
+{
+	return mc->weave_cur != NULL ? mc->weave_cur : (struct multi_weave_linux *)&mc->weave;
+}
+//! The window a weave entry point acts on: the client's current one.
+#define MULTI_WEAVE(mc) (multi_weave_linux_cur(mc))
+#elif defined(XRT_OS_MACOS) || defined(XRT_OS_ANDROID)
+//! One window per client on these engines: the implicit one.
+#define MULTI_WEAVE(mc) (&(mc)->weave)
+#endif
 
 /*!
  * Small helper go from @ref xrt_compositor to @ref multi_compositor.
@@ -1773,6 +1924,17 @@ struct multi_system_compositor
 	//! Service for creating per-session render targets (provided by comp_main)
 	struct comp_target_service *target_service;
 
+	/*!
+	 * ADR-067 R3: the user's 2D/3D key (V, '0' / '1') last switched the display
+	 * to 2D (1) or 3D (0). Not "the display is in 2D": it starts at 0, and a
+	 * display that is merely in 2D holds nobody. Holds the window objects of a
+	 * weave session flat (XR_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D) until the next
+	 * key. Written by the render thread's key check, read by weave clients'
+	 * submit threads: a plain int, last writer wins (as
+	 * shared_hw_3d_controller_wish).
+	 */
+	int user_display_2d;
+
 #ifdef XRT_OS_ANDROID
 	/*!
 	 * #563/#1039: last observed android_globals output-surface validity
@@ -2010,8 +2172,9 @@ multi_system_any_display_processor(struct xrt_system_compositor *xsysc);
 /*
  * XR_DXR_weave v27 (ADR-067): several weave windows per client.
  *
- * Implemented by comp_multi_weave_window.c, which refuses until the platform's
- * engine (work packages R8 Linux, R9 macOS, R10 Android) fills it in.
+ * Implemented by the desktop-Linux engine (comp_multi_weave_linux.c, work
+ * package R8); comp_multi_weave_window.c refuses for the engines that do not
+ * weave several windows yet (R9 macOS, R10 Android).
  *
  * Calling rules, the same for every engine:
  *
@@ -2119,11 +2282,14 @@ comp_multi_weave_window_get_metrics(struct xrt_compositor *xc, uint32_t window_i
 
 /*!
  * The viewer's eyes for the window's views at @p at_timestamp_ns, in the SESSION
- * screen's display space, from a display processor of this client that is on that
- * screen: the window's own, else any other this client has there. false = there is
- * none; the views are then framed for the nominal viewer. The eyes for another
- * screen travel in the published segments, never here. The client's own IPC
- * thread only.
+ * screen's display space, from a display processor on that screen. Which one is
+ * comp_weave_eye_cross_pick's answer (comp_multi_weave_eye_pick.h): a woven window
+ * of this client (the window's own first); else, because the session that locates
+ * need not be the one that weaves, another client's woven window object for the
+ * same window handle, else another client's woven window object on the screen;
+ * else, as before, any display processor this client has. false = there is none;
+ * the views are then framed for the nominal viewer. The eyes for another screen
+ * travel in the published segments, never here. The client's own IPC thread only.
  */
 bool
 comp_multi_weave_window_get_eyes(struct xrt_compositor *xc,
@@ -2501,6 +2667,18 @@ void
 comp_multi_weave_linux_set_capture_tag(struct xrt_compositor *xc, const char *tag);
 
 /*!
+ * XR_DXR_weave v27 (ADR-067): the processes this client's OS windows may belong
+ * to, for finding its window objects in the desktop shell's window list (which
+ * lists a window by its process and the token the app put on it). The IPC
+ * handler sets it before a window create: the client itself, the process that
+ * opened its connection and its parent, because a multi-process present-owner
+ * maps its windows from another process than it weaves in. Entries <= 0 are
+ * skipped; at most three are kept.
+ */
+void
+comp_multi_weave_linux_set_window_pids(struct xrt_compositor *xc, const int32_t *pids, uint32_t count);
+
+/*!
  * ADR-047 Amendment 10: the head device's presented table (its two slots),
  * set by the IPC handler before every submit — the engine needs it to tell a
  * window on the session screen apart (the head's table stands) and to fill a
@@ -2518,7 +2696,9 @@ comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc,
  * the forward horizon to the DP's set_predicted_scanout slot (the Android
  * engine's route, with the Windows knobs: grid by default, DXR_WEAVE_PF_QUEUE=1
  * queue, DXR_WEAVE_PF_GRID=0 median, DXR_WEAVE_PRESENT_FEEDBACK=0 ignores the
- * reports). Unusable entries are counted and dropped.
+ * reports). Unusable entries are counted and dropped. With window objects
+ * (v27) the report is about the client's CURRENT window, whose fence values it
+ * names: every window has its own predictor.
  */
 void
 comp_multi_weave_linux_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
@@ -2528,7 +2708,10 @@ comp_multi_weave_linux_present_feedback(struct xrt_compositor *xc, const struct 
  * time published to the DP for this session's last submit and the next
  * submit's, in monotonic ns. False (and @p out zeroed) when that weave
  * published nothing: no accepted report yet, none recently, or
- * DXR_WEAVE_PRESENT_FEEDBACK=0. Call right after a successful submit.
+ * DXR_WEAVE_PRESENT_FEEDBACK=0. Call right after a successful submit. With
+ * window objects (v27) it is the CURRENT window's, so a window submit that
+ * wove answers for its own window; one that did not weave is refused by the
+ * engine before this is asked.
  */
 bool
 comp_multi_weave_linux_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);

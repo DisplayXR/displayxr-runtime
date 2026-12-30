@@ -103,7 +103,10 @@ struct comp_multi_weave_capture
 {
 	//! This submit's intent (pending = this submit records + writes).
 	struct u_capture_intent intent;
-	//! The client's executable basename (the per-tag trigger), "" = none.
+	//! The client's executable basename (the per-tag trigger), "" = none. On
+	//! desktop Linux a window object (XR_DXR_weave v27) appends ".w<handle>",
+	//! the decimal window handle it was created with, so every window has its
+	//! own trigger and files: displayxr_atlas_trigger.<exe>.w<handle>.
 	char tag[64];
 	struct comp_multi_weave_capture_target target[COMP_MULTI_WEAVE_CAPTURE_STAGE_COUNT];
 };

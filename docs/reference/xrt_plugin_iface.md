@@ -200,7 +200,9 @@ xrt_dp_factory_gl_fn_t    create_dp_gl;
 xrt_dp_factory_metal_fn_t create_dp_metal;
 ```
 
-Construct the per-graphics-API display processor. Called per app session, per graphics API.
+Construct the per-graphics-API display processor. Called per app session, per graphics API, and in the service once per woven window: several instances of one plug-in can be alive in a process.
+
+**Threads: one call at a time per display processor, from any thread.** The runtime never makes two calls into the same DP instance at once. Successive calls may come from different threads: an instance may be created on one thread, weave on a second, get a `request_display_mode` or a zone mask from a third between two weaves, and be destroyed on a fourth. Calls into *different* instances run at the same time, the creation or destruction of one included while another weaves. So: guard whatever your instances share (an SDK context, the lens, the tracker), and if your backend has thread affinity, hand the work over inside the plug-in; never rely on the caller's thread. A slot that says "on the frame thread, before the next `process_atlas`" says when the call is made, not which OS thread makes it. Normative text: the *Threads* block on `struct xrt_display_processor` in `xrt_display_processor.h`.
 
 `NULL` means your plug-in doesn't support that graphics API on this platform — the runtime gracefully falls back to the sim-display DP for that API. **At least one** of the five must be non-NULL — a plug-in whose probe succeeds but offers no DP factory is rejected (it'd have nothing the compositor can drive).
 
@@ -223,6 +225,7 @@ Each factory's signature is owned by `xrt_display_processor_<api>.h` and is unch
 **Optional DP-vtable extensions a vendor can implement** (appended slots, gated by the DP `struct_size` per ADR-020 — an older plug-in simply doesn't have them):
 - `get_handoff_color_capability` / `set_atlas_encoding` — ADR-021 color contract.
 - `get_local_zone_caps` / `publish_local_zone_mask` / `clear_local_zone_mask` (D3D11, slots 12–14) — the local 2D/3D-zone hardware leg (#224, `docs/roadmap/local-3d-zones.md`): the runtime publishes the authored `XR_DXR_local_3d_zone` mask (R8 SRV + physical-pixel screen anchor, per frame while active) so switchable-lens panels can track per-window 3D. Report `zone_grid = 1×1` to OR-collapse to a global on/off panel — bit-compatible with today's `request_display_mode` arbitration. Caps struct: `xrt_display_zones.h`.
+  With several weave windows on one screen (`XR_DXR_weave` v27, ADR-067 §6.3) the mask is **per screen**: the union of every window's visible 3D areas, published to one instance per screen, anchored at the screen's rect in that screen's physical pixels (in the coordinate space the caller uses for its window geometry), and cleared on every other instance. The mask is then the only 3D wish such a session sends: its windows make no `request_display_mode` call, so a plug-in that drives its lens from `request_display_mode` alone must also take the mask as a vote (non-empty = 3D, clear = 2D).
 
 ### `destroy`
 
@@ -1217,6 +1220,14 @@ passes true while a 3D screen share (ADR-061 arm 2) is fed from the session and 
 shared window is then often covered or in the background, and a vendor that rests the tracking of a weaver
 whose lens it is not showing collapses the eye pair, so the share goes flat. A DP whose tracking never
 rests can leave it NULL.
+
+**The Vulkan vtable has no such slot, on purpose (ADR-067 R8).** On desktop Linux the Leia plug-in's weavers are
+routed externally: none of them votes the lens, all weavers of the process share one eye tracker and one
+tracking state, and rest is decided for the whole process, which never rests while the plug-in holds its
+tracker open. Every woven window therefore has a tracked viewer without a per-window keep call (read from
+the vendor runtime's weaver code, 1.39.1; a real-face check with two windows on a panel is still open).
+Add a Vulkan `set_keep_tracking` only if a Vulkan DP is found whose tracking follows a single display
+processor's own lens state.
 
 ## Frame-timing inputs are an offer, never a requirement
 

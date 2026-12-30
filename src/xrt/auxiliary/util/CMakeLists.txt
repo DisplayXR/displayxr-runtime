@@ -215,6 +215,9 @@ add_library(
 	u_visibility_mask.h
 	u_weave_screen_mask.c
 	u_weave_screen_mask.h
+	u_weave_window_gate.h
+	u_wl_window_list.c
+	u_wl_window_list.h
 	u_window_visibility.c
 	u_window_visibility.h
 	u_window_visibility_report.c
@@ -305,6 +308,10 @@ if(XRT_HAVE_LINUX AND NOT ANDROID)
 		target_include_directories(aux_util SYSTEM PRIVATE ${DBUS_INCLUDE_DIRS})
 		target_link_libraries(aux_util PRIVATE ${DBUS_LIBRARIES})
 	endif()
+	# The desktop shell's window list for several windows of one app (ADR-067
+	# R8): the process's one session-bus source (a stub without D-Bus). Its
+	# parser + lookup (u_wl_window_list.c) are pure and built everywhere.
+	target_sources(aux_util PRIVATE u_wl_window_list_source.c)
 endif()
 
 # Is basically used everywhere, unavoidable.

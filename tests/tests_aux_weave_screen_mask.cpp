@@ -11,6 +11,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/u_weave_screen_mask.h"
+#include "util/u_weave_window_gate.h"
 #include "util/u_weave_window_metrics.h"
 
 #include <cstring>
@@ -312,6 +313,320 @@ TEST_CASE("screen mask: one writer per screen, the oldest window that can carry"
 	REQUIRE_FALSE(u_wsm_screen_set(&s, 9999, &a, true, 0));
 	REQUIRE_FALSE(u_wsm_screen_set(&s, 0, &a, true, 0));
 	u_wsm_screen_fini(&s);
+}
+
+TEST_CASE("window gate: the display held in 2D by the user or a controller, never by a read-back")
+{
+	// The hold is the runtime's own policy: the user's key or a controller's 2D.
+	REQUIRE_FALSE(u_weave_display_held_2d(false, -1));
+	REQUIRE(u_weave_display_held_2d(true, -1));
+	REQUIRE(u_weave_display_held_2d(false, 0));
+	REQUIRE_FALSE(u_weave_display_held_2d(false, 1));
+	REQUIRE(u_weave_display_held_2d(true, 1)); // the user's 2D key under a controller's 3D
+
+	// The more lasting reason wins: no screen, hidden, held in 2D, not ready.
+	REQUIRE(u_weave_window_gate(false, false, false, false) == XRT_WEAVE_WINDOW_STATE_NONE);
+	REQUIRE(u_weave_window_gate(false, false, true, false) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE(u_weave_window_gate(false, false, true, true) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE(u_weave_window_gate(false, true, true, false) == XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN);
+	REQUIRE(u_weave_window_gate(true, true, true, true) == XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN);
+	REQUIRE(u_weave_window_gate(false, false, false, true) == XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY);
+	REQUIRE((int)XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D == 8);
+}
+
+TEST_CASE("window gate: 2D chosen takes the window's areas out of the mask; released puts them back")
+{
+	// What weave_window_pre_submit / _post_submit do with the screen's mask,
+	// replayed with the same calls: a held window reports nothing, a woven one
+	// its areas.
+	struct u_wsm_screen s = {};
+	REQUIRE(u_wsm_screen_set_size(&s, 200, 100, 2));
+	const int64_t forever = INT64_MAX;
+	const struct u_wsm_window none = {};
+	struct u_wsm_window a = window_with_area(0, 0, 60, 40);
+	struct u_wsm_window b = window_with_area(100, 0, 40, 40);
+
+	auto submit = [&](uint64_t owner, const struct u_wsm_window *areas, bool user_2d, int controller,
+	                  int64_t t) -> enum xrt_weave_window_state_kind {
+		const enum xrt_weave_window_state_kind g =
+		    u_weave_window_gate(false, false, u_weave_display_held_2d(user_2d, controller), false);
+		if (g != XRT_WEAVE_WINDOW_STATE_NONE) {
+			REQUIRE(u_wsm_screen_set(&s, owner, &none, true, t)); // pre_submit: out of the mask
+			(void)u_wsm_screen_elect(&s, t, forever);
+			return g;
+		}
+		REQUIRE(u_wsm_screen_set(&s, owner, areas, true, t)); // post_submit: the areas
+		(void)u_wsm_screen_elect(&s, t, forever);
+		return XRT_WEAVE_WINDOW_STATE_WOVEN;
+	};
+
+	// Two windows woven: both in the mask.
+	REQUIRE(submit(1, &a, false, -1, 10) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(submit(2, &b, false, -1, 10) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	const uint64_t hash_woven = s.hash;
+	REQUIRE(s.any);
+	REQUIRE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(u_wsm_screen_contributes(&s, 2));
+
+	// The user picks 2D: each window's next submit is state 8, its areas leave.
+	REQUIRE(submit(1, &a, true, -1, 20) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE_FALSE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(s.any); // window 2 has not submitted since
+	REQUIRE(submit(2, &b, true, -1, 20) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE_FALSE(s.any); // nothing 3D on the screen: the mask is cleared
+	REQUIRE(submit(1, &a, true, -1, 30) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D); // it keeps submitting
+
+	// The user picks 3D again: the next submit is WOVEN, the areas are back.
+	REQUIRE(submit(1, &a, false, -1, 40) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(submit(2, &b, false, -1, 40) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(s.hash == hash_woven);
+
+	// A workspace controller's 2D holds the same way, and its 3D (or leaving) ends it.
+	REQUIRE(submit(1, &a, false, 0, 50) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE_FALSE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(submit(1, &a, false, 1, 60) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(submit(1, &a, false, 0, 70) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE(submit(1, &a, false, -1, 80) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(s.hash == hash_woven);
+	u_wsm_screen_fini(&s);
+}
+
+TEST_CASE("mask sync: the carrier publishes every generation, an empty one too; a clear is only for a former carrier")
+{
+	using F = struct u_wsm_sync_facts;
+	// The carrier, nothing published yet, a mask with a 3D area: publish.
+	F f = {true, true, true, 1, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_PUBLISH);
+	// A screen that starts with zero 3D areas: the carrier publishes the EMPTY mask.
+	f = {true, true, false, 1, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_PUBLISH_EMPTY);
+	// Up to date: nothing, empty or not.
+	f = {true, true, false, 3, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	f = {true, true, true, 3, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	// The last 3D area went (a new generation): publish empty, never clear.
+	f = {true, true, false, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_PUBLISH_EMPTY);
+	// Not the carrier: holds nothing -> nothing; holds a mask -> clear, but
+	// only once the carrier holds one (make before break).
+	f = {false, true, true, 4, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	f = {false, true, true, 4, true, 3, false};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	f = {false, true, true, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_CLEAR);
+	f = {false, true, false, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_CLEAR);
+	// No screen: whoever holds a mask clears.
+	f = {true, false, false, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_CLEAR);
+	f = {true, false, false, 4, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+}
+
+TEST_CASE("mask sync: replay of two windows, empty start, last area gone, carrier change")
+{
+	// Two display-processor instances that take a mask, driven the way
+	// weave_mask_report drives them: the carrier first, then the others.
+	struct inst
+	{
+		uint64_t owner;
+		bool published;
+		uint64_t published_seq;
+		bool held_empty;
+		int publishes, empty_publishes, clears;
+	};
+	struct u_wsm_screen s = {};
+	REQUIRE(u_wsm_screen_set_size(&s, 200, 100, 2));
+	const int64_t forever = INT64_MAX;
+	const struct u_wsm_window none = {};
+	struct u_wsm_window a = window_with_area(0, 0, 60, 40);
+	inst i1 = {1, false, 0, false, 0, 0, 0};
+	inst i2 = {2, false, 0, false, 0, 0, 0};
+	std::vector<inst *> all = {&i1, &i2};
+	std::vector<int> lens_holders; // after each sync pass: how many instances hold a mask
+
+	auto holds = [&](uint64_t owner) {
+		for (inst *i : all) {
+			if (i->owner == owner) {
+				return i->published;
+			}
+		}
+		return true; // no such instance: nobody to wait for
+	};
+	auto sync_one = [&](inst *i) {
+		const bool is_carrier = s.carrier == i->owner;
+		const struct u_wsm_sync_facts f = {is_carrier,
+		                                   s.mask != nullptr,
+		                                   s.any,
+		                                   s.seq,
+		                                   i->published,
+		                                   i->published_seq,
+		                                   is_carrier || s.carrier == 0 || holds(s.carrier)};
+		switch (u_wsm_sync_decide(&f)) {
+		case U_WSM_SYNC_PUBLISH:
+			i->published = true;
+			i->published_seq = s.seq;
+			i->held_empty = false;
+			i->publishes++;
+			break;
+		case U_WSM_SYNC_PUBLISH_EMPTY:
+			// What is uploaded is the screen's own bytes: all zero.
+			REQUIRE(count_set(s.mask, s.mask_w * s.mask_h) == 0);
+			i->published = true;
+			i->published_seq = s.seq;
+			i->held_empty = true;
+			i->empty_publishes++;
+			break;
+		case U_WSM_SYNC_CLEAR:
+			i->published = false;
+			i->published_seq = 0;
+			i->clears++;
+			break;
+		case U_WSM_SYNC_NOTHING: break;
+		}
+		int n = 0;
+		for (inst *j : all) {
+			n += j->published ? 1 : 0;
+		}
+		lens_holders.push_back(n);
+	};
+	auto sync_all = [&]() {
+		for (int pass = 0; pass < 2; pass++) {
+			for (inst *i : all) {
+				if ((s.carrier == i->owner) == (pass == 0)) {
+					sync_one(i);
+				}
+			}
+		}
+	};
+	auto report = [&](uint64_t owner, const struct u_wsm_window *w, int64_t t) {
+		REQUIRE(u_wsm_screen_set(&s, owner, w, true, t));
+		(void)u_wsm_screen_elect(&s, t, forever);
+		sync_all();
+	};
+
+	// Both windows start with nothing declared: the carrier (the oldest)
+	// publishes the EMPTY mask; nobody clears.
+	report(1, &none, 10);
+	report(2, &none, 10);
+	REQUIRE(s.carrier == 1);
+	REQUIRE_FALSE(s.any);
+	REQUIRE(i1.published);
+	REQUIRE(i1.held_empty);
+	REQUIRE(i1.empty_publishes == 1);
+	REQUIRE(i2.published == false);
+	REQUIRE(i1.clears + i2.clears == 0);
+
+	// Window 2 declares a 3D area: the carrier publishes it.
+	report(2, &a, 20);
+	REQUIRE(s.any);
+	REQUIRE(i1.publishes == 1);
+	REQUIRE_FALSE(i1.held_empty);
+	const uint64_t seq_3d = s.seq;
+
+	// Its last area goes: a NEW generation, published empty, not a clear.
+	report(2, &none, 30);
+	REQUIRE_FALSE(s.any);
+	REQUIRE(s.seq != seq_3d);
+	REQUIRE(i1.held_empty);
+	REQUIRE(i1.empty_publishes == 2);
+	REQUIRE(i1.published_seq == s.seq);
+	REQUIRE(i1.clears == 0);
+
+	// The same report again: same generation, nothing sent.
+	const int calls = i1.publishes + i1.empty_publishes;
+	report(2, &none, 40);
+	REQUIRE(i1.publishes + i1.empty_publishes == calls);
+
+	// The carrier leaves while window 2 has a 3D area: window 2's instance
+	// publishes first, then window 1's clears (teardown), never zero holders.
+	report(2, &a, 50);
+	lens_holders.clear();
+	u_wsm_screen_remove(&s, 1);
+	REQUIRE(u_wsm_screen_elect(&s, 60, forever) == 2);
+	sync_all(); // window 1 is not the carrier any more
+	REQUIRE(i2.published);
+	REQUIRE(i2.publishes == 1);
+	REQUIRE_FALSE(i1.published);
+	REQUIRE(i1.clears == 1);
+	for (int n : lens_holders) {
+		REQUIRE(n >= 1);
+	}
+
+	// A former carrier whose successor has not taken the mask yet holds on.
+	struct u_wsm_screen s2 = {};
+	REQUIRE(u_wsm_screen_set_size(&s2, 200, 100, 2));
+	REQUIRE(u_wsm_screen_set(&s2, 5, &a, true, 0));
+	REQUIRE(u_wsm_screen_set(&s2, 6, &a, true, 0));
+	REQUIRE(u_wsm_screen_elect(&s2, 0, forever) == 5);
+	u_wsm_screen_remove(&s2, 5);
+	REQUIRE(u_wsm_screen_elect(&s2, 0, forever) == 6);
+	const struct u_wsm_sync_facts old_carrier = {false, true, s2.any, s2.seq, true, 1, false};
+	REQUIRE(u_wsm_sync_decide(&old_carrier) == U_WSM_SYNC_NOTHING);
+	u_wsm_screen_fini(&s2);
+	u_wsm_screen_fini(&s);
+}
+
+TEST_CASE("hardware state: a lens change is told only when two reads 250 ms apart agree")
+{
+	const int64_t ms = 1000 * 1000;
+	const int64_t q = U_WEAVE_HW_CONFIRM_NS;
+	REQUIRE(q == 250 * ms);
+
+	// What weave_mask_report does with each read: told = the session's state.
+	uint8_t told = 0; // nothing told yet: assumed 3D
+	uint8_t pending = 0;
+	int64_t pending_ns = 0;
+	int events = 0;
+	auto read = [&](bool is_3d, int64_t t) {
+		if (u_weave_hw_confirm(told, &pending, &pending_ns, is_3d, t, q)) {
+			told = is_3d ? 2 : 1;
+			events++;
+		}
+	};
+
+	// Bring-up: the lens reads off, then on (the weaver brought it up): no event.
+	read(false, 0);
+	read(true, 280 * ms);
+	REQUIRE(events == 0);
+	REQUIRE(told == 0);
+	read(true, 560 * ms);
+	REQUIRE(events == 0);
+
+	// A panel that really is 2D: off then off, 250 ms apart = one event.
+	told = 0;
+	pending = 0;
+	events = 0;
+	read(false, 0);
+	REQUIRE(events == 0);
+	read(false, 251 * ms);
+	REQUIRE(events == 1);
+	REQUIRE(told == 1);
+	read(false, 502 * ms); // stays 2D: nothing more
+	REQUIRE(events == 1);
+
+	// A second read of the same candidate too soon (a read on a mask change)
+	// does not count; the next one 250 ms after the first does.
+	read(true, 600 * ms);
+	read(true, 700 * ms);
+	REQUIRE(events == 1);
+	read(true, 851 * ms);
+	REQUIRE(events == 2);
+	REQUIRE(told == 2);
+
+	// A later real change = one event, and a flicker in between is never told.
+	read(false, 2000 * ms);
+	read(true, 2251 * ms); // flicker back: the candidate is dropped
+	read(false, 2502 * ms);
+	REQUIRE(events == 2);
+	read(false, 2753 * ms);
+	REQUIRE(events == 3);
+	REQUIRE(told == 1);
+	read(false, 3004 * ms);
+	REQUIRE(events == 3);
 }
 
 TEST_CASE("weave session: its implicit window or window objects, never both")

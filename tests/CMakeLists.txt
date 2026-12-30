@@ -131,6 +131,8 @@ set(tests
     tests_aux_display_live_rescale
     tests_aux_weave_flat
     tests_aux_weave_screen_mask
+    tests_aux_wl_window_list
+    tests_comp_multi_weave_eye_pick
     tests_aux_display_mode_hold
     tests_aux_window_visibility
     tests_aux_window_visibility_report
@@ -1826,6 +1828,12 @@ target_include_directories(tests_cli_option_parse PRIVATE ${PROJECT_SOURCE_DIR}/
 # lets its drift / staleness / mode-switch logic be tested on the host, where
 # those bugs are actually findable.
 target_include_directories(tests_comp_vblank_grid PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+# ADR-067 R8 -- desktop-Linux engine: whose display processor answers a locate for
+# a window object, over the Windows service's comp_weave_eye_cross_pick. Pure
+# headers, built everywhere (tests_comp_weave_windows is D3D11-only).
+target_include_directories(
+	tests_comp_multi_weave_eye_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+	)
 # #902 desktop Linux: window-system presentation feedback -> vblank grid.
 # Header-only decisions on top of the grid, same include path, nothing to link.
 target_include_directories(tests_comp_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)

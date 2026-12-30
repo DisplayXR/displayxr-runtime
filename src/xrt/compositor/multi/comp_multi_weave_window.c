@@ -3,8 +3,10 @@
 /*!
  * @file
  * @brief  XR_DXR_weave v27 (ADR-067) on the comp_multi weave engines: several
- *         weave windows per client. Not implemented yet: every entry point
- *         refuses, so an app keeps to its one implicit window. The contract is in
+ *         weave windows per client, for the engines that do not weave
+ *         several yet (macOS, Android): every entry point refuses, so an app
+ *         keeps to its one implicit window. Desktop Linux implements them in
+ *         comp_multi_weave_linux.c. The contract is in
  *         comp_multi_private.h.
  * @ingroup comp_multi
  */
@@ -13,7 +15,8 @@
 
 #include "multi/comp_multi_private.h"
 
-#ifdef COMP_MULTI_HAVE_WEAVE
+// Desktop Linux implements them in comp_multi_weave_linux.c (work package R8).
+#if defined(COMP_MULTI_HAVE_WEAVE) && !(defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID))
 
 xrt_result_t
 comp_multi_weave_window_create(struct xrt_compositor *xc,

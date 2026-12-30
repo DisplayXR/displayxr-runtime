@@ -2773,6 +2773,17 @@ multi_apply_mode_key(struct multi_compositor *mc,
 	const struct u_rendering_mode_key_decision d = u_rendering_modes_decide_key(
 	    have_table ? head->rendering_modes : NULL, have_table ? head->rendering_mode_count : 0,
 	    have_table ? head->hmd->active_rendering_mode_index : 0, toggle, (int32_t)selected, qwerty_force_2d, 0);
+	if (d.action == U_RENDERING_MODE_KEY_APPLY || d.action == U_RENDERING_MODE_KEY_HARDWARE_ONLY) {
+		// ADR-067 R3: the user's own choice. It holds a weave session's window
+		// objects flat until the user's next key ends it
+		// (comp_multi_weave_linux.c, weave_window_pre_submit).
+		if (mc->msc->user_display_2d != (d.want_3d ? 0 : 1)) {
+			U_LOG_W("weave(v27): the user's 2D/3D key chose %s; window objects are %s",
+			        d.want_3d ? "3D" : "2D",
+			        d.want_3d ? "woven again from their next submit" : "held flat (FLAT_DISPLAY_2D)");
+		}
+		mc->msc->user_display_2d = d.want_3d ? 0 : 1;
+	}
 	switch (d.action) {
 	case U_RENDERING_MODE_KEY_APPLY:
 		head->hmd->active_rendering_mode_index = d.target;
@@ -8320,17 +8331,19 @@ multi_compositor_status_get_client(struct xrt_system_compositor *xsysc,
 		// XR_DXR_weave present-owner state: written under weave.mutex by the
 		// client's submits; read here unlocked, the same torn-read trade
 		// multi_compositor_get_window_metrics makes (a stale rect for one read).
-		out->weave_owner = mc->weave.window_bound || mc->weave.dp != NULL || mc->weave.have_geometry;
+		out->weave_owner =
+		    MULTI_WEAVE(mc)->window_bound || MULTI_WEAVE(mc)->dp != NULL || MULTI_WEAVE(mc)->have_geometry;
 		if (out->weave_owner) {
-			out->has_dp = mc->weave.dp != NULL;
-			out->woven = out->has_dp && mc->weave.woven_serial > 0 && !mc->weave.hw_2d_confirmed &&
-			             !mc->weave.mono_active;
-			if (mc->weave.have_geometry && mc->weave.win_w > 0 && mc->weave.win_h > 0) {
+			out->has_dp = MULTI_WEAVE(mc)->dp != NULL;
+			out->woven = out->has_dp && MULTI_WEAVE(mc)->woven_serial > 0 &&
+			             !MULTI_WEAVE(mc)->hw_2d_confirmed && !MULTI_WEAVE(mc)->mono_active;
+			if (MULTI_WEAVE(mc)->have_geometry && MULTI_WEAVE(mc)->win_w > 0 &&
+			    MULTI_WEAVE(mc)->win_h > 0) {
 				weave_geom = true;
-				wx = mc->weave.win_x;
-				wy = mc->weave.win_y;
-				ww = mc->weave.win_w;
-				wh = mc->weave.win_h;
+				wx = MULTI_WEAVE(mc)->win_x;
+				wy = MULTI_WEAVE(mc)->win_y;
+				ww = MULTI_WEAVE(mc)->win_w;
+				wh = MULTI_WEAVE(mc)->win_h;
 			}
 		}
 		break;
