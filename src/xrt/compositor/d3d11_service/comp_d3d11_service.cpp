@@ -18240,6 +18240,16 @@ pipeline_panel_vote_tick(struct d3d11_service_system *sys,
 		st.wish_standing = holder->zone_published;
 		st.wish_flat = holder->wish_flat;
 		st.last_submit_ns = svc_win_lead(holder)->weave_last_submit_ns.load(std::memory_order_acquire);
+		// ADR-067: the lead may be a window that was never submitted, or the
+		// implicit one, once the display processors are given back.
+		st.window_objects = comp_weave_window_table_uses_objects(&holder->weave_tab);
+		for (uint32_t i = 0; st.window_objects && i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			if (svc_win_slot_used(holder, i)) {
+				const int64_t ns =
+				    holder->weave_win[i].weave_last_submit_ns.load(std::memory_order_acquire);
+				st.last_submit_ns = ns > st.last_submit_ns ? ns : st.last_submit_ns;
+			}
+		}
 	}
 	const bool yield = comp_panel_vote_must_yield(&st, (int64_t)os_monotonic_get_ns());
 	struct xrt_display_processor_d3d11 *dp = mc->display_processor;

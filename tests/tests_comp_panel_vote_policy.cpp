@@ -129,6 +129,41 @@ TEST_CASE("comp_panel_vote: only for a client that switches the lens itself", "[
 	}
 }
 
+TEST_CASE("comp_panel_vote: a window's own display processor goes before the panel's", "[comp_panel_vote]")
+{
+	// A flat page of a session with window objects: the wish was withdrawn, the
+	// panel request is held.
+	comp_panel_vote_state s = weaving_3d();
+	s.window_objects = true;
+	s.wish_standing = false;
+	s.last_submit_ns = NOW - 5000 * MS;
+	REQUIRE(comp_panel_vote_must_yield(&s, NOW));
+
+	// Weave-idle gives the window's display processor back first: no blink.
+	s.has_own_dp = false;
+	s.own_dp_takes_wish = false;
+	CHECK(comp_panel_vote_must_yield(&s, NOW));
+
+	// It weaves again and the next display processor is being made.
+	s.last_submit_ns = NOW - 10 * MS;
+	CHECK_FALSE(comp_panel_vote_must_yield(&s, NOW));
+
+	// A wish of another window stands.
+	s.last_submit_ns = NOW - 5000 * MS;
+	s.wish_standing = true;
+	CHECK_FALSE(comp_panel_vote_must_yield(&s, NOW));
+
+	// Never wove.
+	s.wish_standing = false;
+	s.last_submit_ns = 0;
+	CHECK_FALSE(comp_panel_vote_must_yield(&s, NOW));
+
+	// Without window objects it weaves on the panel's: its request stays.
+	s.last_submit_ns = NOW - 5000 * MS;
+	s.window_objects = false;
+	CHECK_FALSE(comp_panel_vote_must_yield(&s, NOW));
+}
+
 TEST_CASE("comp_panel_vote: a wish is flat only when it certainly is", "[comp_panel_vote]")
 {
 	const xrt_rect window = rect(0, 0, 3840, 2064);
