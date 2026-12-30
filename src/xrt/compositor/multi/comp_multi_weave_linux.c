@@ -4502,7 +4502,8 @@ static struct
 	} states[U_WSM_MAX_ENTRIES];
 } g_wmask = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-//! The mask image + staging of one window (its queue work is done).
+//! The mask image + staging of one window. All queue work that may read the
+//! image must be done: see weave_mask_release_in_use.
 static void
 weave_mask_release(struct vk_bundle *vk, struct multi_weave_linux *w)
 {
@@ -4522,10 +4523,30 @@ weave_mask_release(struct vk_bundle *vk, struct multi_weave_linux *w)
 	w->mask_w = w->mask_h = 0;
 }
 
+/*!
+ * Release a mask image that a display processor may still be reading. A DP may
+ * record work that reads the mask view inside publish_local_zone_mask and
+ * submit it on the runtime's queue in that call, collecting its fence later
+ * (the Leia plug-in's "any 3D cell" reduction, displayxr-leia-plugin#706).
+ * Waiting for this window's own last upload does not cover that work, so the
+ * queue the DP submits on (the bundle's main queue, under the queue lock the
+ * runtime and the plug-in share) is drained first. A mask image is replaced
+ * only on a screen-size change and freed at teardown: both are rare, so a full
+ * queue wait costs nothing.
+ */
+static void
+weave_mask_release_in_use(struct vk_bundle *vk, struct multi_weave_linux *w)
+{
+	if (w->mask_image != VK_NULL_HANDLE) {
+		weave_queue_wait_idle(vk);
+	}
+	weave_mask_release(vk, w);
+}
+
 static void
 weave_mask_fini(struct vk_bundle *vk, struct multi_weave_linux *w)
 {
-	weave_mask_release(vk, w);
+	weave_mask_release_in_use(vk, w);
 	if (w->mask_fence != VK_NULL_HANDLE) {
 		vk->vkDestroyFence(vk->device, w->mask_fence, NULL);
 		w->mask_fence = VK_NULL_HANDLE;
@@ -4566,9 +4587,10 @@ weave_mask_ensure(struct vk_bundle *vk, struct multi_weave_linux *w, uint32_t ma
 			return false;
 		}
 	}
-	// The last upload was waited for, and a display processor samples the mask
-	// only in work this window's own lock orders: nothing reads the old image.
-	weave_mask_release(vk, w);
+	// The old image (a screen-size change): the last upload was waited for, but
+	// work the display processor submitted in publish_local_zone_mask may
+	// still read it, so its queue drains first.
+	weave_mask_release_in_use(vk, w);
 	VkExtent2D extent = {.width = mask_w, .height = mask_h};
 	if (vk_create_image_simple(vk, extent, VK_FORMAT_R8_UNORM,
 	                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &w->mask_memory,
