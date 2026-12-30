@@ -919,6 +919,12 @@ struct multi_compositor
 		int32_t win_display_id;
 		bool geometry_dirty; //!< Log the change once, not per frame.
 		bool metrics_logged; //!< One-shot log of the first metrics report (#1116).
+		//! The panel's extent as the platform reports it now (0 = not known),
+		//! for the orientation it is held in: the rect alone cannot tell (#3190).
+		//! Client's IPC thread only, see comp_multi_weave_android_window_metrics.
+		uint32_t panel_live_w, panel_live_h;
+		uint64_t panel_live_ns; //!< When it was last asked for (0 = never).
+		bool panel_live_stale;  //!< The rect changed since.
 		//! @}
 
 		//! Full panel extent in the CURRENT rotation (overlay extent + inset),
@@ -2329,6 +2335,22 @@ comp_multi_weave_set_window_geometry(struct xrt_compositor *xc,
                                      uint32_t client_w,
                                      uint32_t client_h,
                                      int32_t display_id);
+
+#ifdef XRT_OS_ANDROID
+/*!
+ * Where an Android XR_DXR_weave present-owner's window sits on the panel, for
+ * the per-window Kooima (ipc_try_get_oop_view_poses, #3190): the bound geometry,
+ * the very rect the weave feeds the DP phase slot, against the panel in the
+ * orientation it is held in now. The Android counterpart of
+ * comp_multi_weave_macos_window_on_panel. Call it on the client's IPC thread.
+ *
+ * False, and the caller then frames as before, when no geometry was bound, the
+ * window is on another display than the panel, or the panel's physical size is
+ * not known.
+ */
+bool
+comp_multi_weave_android_window_metrics(struct multi_compositor *mc, struct xrt_window_metrics *out);
+#endif // XRT_OS_ANDROID
 
 /*!
  * @p flat_rect_count / @p flat_rects (spec v8, browser#88) name the regions of

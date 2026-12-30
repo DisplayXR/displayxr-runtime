@@ -519,6 +519,38 @@ android_custom_surface_get_display_metrics(struct _JavaVM *vm,
 }
 
 bool
+android_custom_surface_get_display_real_size(
+    struct _JavaVM *vm, void *context, int32_t display_id, uint32_t *out_width, uint32_t *out_height)
+{
+	if (vm == nullptr || context == nullptr) {
+		return false;
+	}
+	jni::init(vm);
+
+	try {
+		Context ctx((jobject)context);
+		DisplayManager dm = DisplayManager(ctx.getSystemService(Context::DISPLAY_SERVICE()));
+		Display display = dm.getDisplay(display_id);
+		if (display.isNull()) {
+			return false;
+		}
+		jni::Object size = jni::Class("android/graphics/Point").newInstance();
+		display.object().call<void>("getRealSize(Landroid/graphics/Point;)V", size);
+		const int w = size.get<int>("x");
+		const int h = size.get<int>("y");
+		if (w <= 0 || h <= 0) {
+			return false;
+		}
+		*out_width = (uint32_t)w;
+		*out_height = (uint32_t)h;
+		return true;
+	} catch (std::exception const &e) {
+		U_LOG_E("Could not get the size of display %d: %s", (int)display_id, e.what());
+		return false;
+	}
+}
+
+bool
 android_custom_surface_can_draw_overlays(struct _JavaVM *vm, void *context)
 {
 	jni::init(vm);
