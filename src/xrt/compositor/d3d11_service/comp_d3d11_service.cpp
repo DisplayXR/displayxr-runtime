@@ -10,6 +10,8 @@
 #include "comp_d3d11_service.h"
 #include "comp_eye_dp_policy.h"
 #include "comp_failsafe_2d_policy.h"
+#include "comp_mode_lease_policy.h"
+#include "comp_weave_windows.h"
 #include "comp_app_snap_policy.h"
 #include "comp_eye_mode_policy.h"
 #include "comp_override_wish_policy.h"
@@ -39,7 +41,10 @@
 #include "util/u_color_encoding.h"
 #include "util/u_logging.h"
 #include "util/u_file.h"
+#include "util/u_debug.h"
 #include "util/u_window_visibility.h"
+#include "util/u_weave_desktop_win32.h"
+#include "comp_weave_mask_log.h" // ADR-067 R4: the [weave_mask] diagnostic line
 #include "util/u_window_visibility_report.h"
 #include "util/u_setting.h"
 #include "util/u_weave_scope.h"
@@ -165,8 +170,10 @@ struct svc_weave_pf_route
 #include <cmath>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <map>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include <sddl.h>
 
@@ -656,6 +663,596 @@ struct svc_lift_cursor
 	bool logged = false;
 };
 
+//! ADR-067 R2: the index of a client's implicit weave window.
+#define SVC_WEAVE_WINDOW_IMPLICIT 0
+//! ADR-067 R2: weave windows per client. One for now (the implicit window).
+#define SVC_WEAVE_WINDOW_COUNT COMP_WEAVE_WINDOW_SLOTS
+
+/*!
+ * ADR-067 (#3059), work package R2: the weave state of ONE window of a client.
+ *
+ * Until ADR-067 a client had exactly one woven window, so this state sat
+ * directly in the client: part in its render block
+ * (@ref d3d11_client_render_resources), part in @ref d3d11_service_compositor.
+ * It is the same state, field for field and under the same locks; only its
+ * address changed. A client still has exactly one window, the implicit one
+ * (@ref SVC_WEAVE_WINDOW_IMPLICIT): the one weave_bind_window binds, and for a
+ * client that never binds, the window of its render block. Every client has
+ * it, also one that never weaves (the view size and the zone wish rects of an
+ * ordinary session live here too).
+ *
+ * Reach it with @ref svc_win_cur. Each call of svc_win_cur is a place that still
+ * assumes one window per client.
+ *
+ * Lifetime: value-initialised with the client (`new d3d11_service_compositor()`),
+ * torn down field by field where the client's state was before:
+ * fini_client_render_resources for what came from the render block,
+ * compositor_destroy for the rest. There is no separate reset: the idle release
+ * and a rebind reset the fields they always did, in place.
+ *
+ * Locks, stated per group below. They are the client's and the system's, not
+ * the window's: `sys->render_mutex`, `sys->immediate_ctx_mutex`,
+ * `c->seg_mutex`. The one lock in here is @ref weave_dp_mutex.
+ * "Own thread" is the client's IPC thread: one connection, calls in order.
+ */
+/*!
+ * ADR-067: who answered a locate last when no window of the asking session is
+ * woven (comp_weave_eye_cross_pick): for staying with it, and for one log line
+ * per change. All zero = the session's own rule, nothing logged. Under
+ * render_mutex.
+ */
+struct svc_eye_cross_state
+{
+	uint32_t from{0};                                         //!< enum comp_weave_eye_from; 0 also stands for "own"
+	const struct d3d11_service_compositor *client{nullptr}; //!< compared only, never used
+	uint32_t window_id{0};
+};
+
+struct svc_weave_window
+{
+	/*
+	 * -- Bound window. @ref weave_hwnd is written by weave_bind_window under
+	 *    render_mutex, and read on the client's own thread and, under
+	 *    render_mutex, by the render thread and by other clients' threads (the
+	 *    snap-owner and zone-screen searches). The dead-window latch and the
+	 *    owner pid are the client's own thread's, no lock. --
+	 */
+
+	//! XR_DXR_weave (#625) — ADDITIVE window-bound synchronous weave service.
+	//! Distinct from the steady swap-chain path above: a present-owner hands a
+	//! pre-weave SBS texture + a window-relative rect and the DP weaves the
+	//! sub-rect into weave_output_texture (its RTV bound as the process_atlas
+	//! target), confined via canvas_offset/size. The caller imports
+	//! weave_output_texture + weave_fence (exported once) and presents itself.
+	//! Allocated lazily on the first weave_submit, re-allocated on resize.
+	//! weave_hwnd is the bound window for DP phase-snap. The fence is
+	//! service-signals / caller-waits (like transparent_output_fence) and bumps
+	//! once per submit.
+	HWND                                 weave_hwnd;
+
+	//! browser-pvt#378: the bound present-owner window has stopped being a
+	//! window (closed, or its handle now names another process's window). Set by
+	//! svc_weave_bound_window_dead() on the client's own IPC thread, cleared by
+	//! the next weave_bind_window on that same thread — the only two writers and
+	//! readers, so no lock and no atomic. While set, weave_submit and the sticky
+	//! screen-flat latch REFUSE (XRT_ERROR_WEAVE_REFUSED), so a client that never
+	//! rebinds trips its own failure streak and reconnects, instead of weaving
+	//! for a dead rect forever. `weave_hwnd_pid` is the window's owner at bind
+	//! time (0 = unknown): Windows recycles HWND values, so IsWindow alone could
+	//! call a reused handle alive.
+	DWORD weave_hwnd_pid = 0;
+	bool weave_hwnd_dead = false;
+
+	/*
+	 * -- Own display processor. @ref weave_dp_mutex guards @ref weave_dp
+	 *    between its create on the client's own thread (outside render_mutex)
+	 *    and its release by the render thread (try_lock only). Every use of
+	 *    the display processor is under render_mutex. The fields beside it are
+	 *    written where it is created or destroyed (so under weave_dp_mutex) or
+	 *    by a weave (under render_mutex). --
+	 */
+
+	/*!
+	 * #1172 — THIS CLIENT's own display processor on the INGEST (render) device.
+	 *
+	 * Created only for a presenter kind that is structurally ineligible for the
+	 * output-device split (`CLIENT_TEXTURE`, `SELF`) while the split is active,
+	 * and bound to this client's OWN window — never the service window, never a
+	 * window the panel DP holds, so the one-weaver-per-HWND rule is respected by
+	 * construction. Everything this client weaves (its atlas, its shared input,
+	 * its zone wish mask) lives on `sys->device`; the shared panel DP does not,
+	 * whenever an ELIGIBLE presenter currently owns the panel. See
+	 * @ref svc_client_weave_dp.
+	 *
+	 * Created and destroyed on the CLIENT's own thread, never under
+	 * `render_mutex` — creating a DP calls into the vendor SDK, and doing that
+	 * under the render lock is the #925 wedge class. NULL means "use the panel
+	 * DP", which is every other client and every split-off session.
+	 */
+	struct xrt_display_processor_d3d11 *weave_dp;
+
+	//! #1172: the HWND @ref weave_dp was created against (NULL if none).
+	HWND weave_dp_hwnd;
+
+	//! #1172: the factory already refused / no window yet — do not retry per frame.
+	bool weave_dp_refused;
+
+	//! #1172: last `client_presents` pushed to @ref weave_dp; -1 = unknown.
+	int weave_dp_client_presents;
+
+	//! #1172: last encoding pushed to @ref weave_dp; -1 = unknown (#1016 rule).
+	int weave_dp_encoding;
+
+	/*!
+	 * ADR-060 R2: @ref weave_dp was made WINDOWLESS for its screen
+	 * (`create_dp_d3d11_for_screen`, window NULL) and declared
+	 * XRT_DP_SCANOUT_FLAG_PHASE_FROM_PRESENT_ORIGIN. It then holds no window
+	 * (the vendor never touches another process's HWND), and every weave of
+	 * this client feeds it `set_present_origin` from the service's own read of
+	 * @ref weave_dp_hwnd, relative to @ref weave_dp_screen_x / _y — the screen
+	 * the DP was bound to. False = the window-bound DP (the pre-R2 path).
+	 */
+	bool weave_dp_windowless;
+
+	//! ADR-060 R2: desktop origin of the screen the windowless @ref weave_dp is bound to.
+	int32_t weave_dp_screen_x;
+	int32_t weave_dp_screen_y;
+
+	//! ADR-060 R2: last origin pushed (WARN on the first only; INFO on change).
+	bool weave_dp_origin_valid;
+	int32_t weave_dp_origin_x;
+	int32_t weave_dp_origin_y;
+
+	//! #939: one-shot, per CLIENT — this client wanted an ingest DP of its own,
+	//! did not get one, and a workspace is up, so its weave is SKIPPED rather
+	//! than fall back to the shared panel DP. Once, not per frame: the condition
+	//! is sticky (`weave_dp_refused`) and the frames are 60+/s.
+	std::atomic<bool> weave_dp_missing_logged{false};
+
+	//! Weave-idle release: guards the window's `weave_dp` between its lazy create in
+	//! svc_ensure_client_weave_dp (IPC thread, deliberately OUTSIDE render_mutex)
+	//! and the idle release (render thread). The render thread only ever
+	//! try_locks it, so it can never wait on a vendor DP create (#925).
+	std::mutex weave_dp_mutex;
+
+	/*
+	 * -- Woven origin (XR_DXR_weave v12). The client's own thread only:
+	 *    weave_submit, then its IPC reply. --
+	 */
+
+	/*!
+	 * ADR-060 R3 (XR_DXR_weave v12 §5e on Windows): the window origin THIS
+	 * submit fed the windowless DP's phase, desktop-absolute device px —
+	 * pending until the submit is accepted, then latched with a serial. Only a
+	 * windowless DP reports one: a window-bound vendor weaver reads the window
+	 * itself, so a value the service read would be a different, earlier read.
+	 * Written and read on the client's own thread (weave_submit, then its IPC
+	 * reply).
+	 */
+	bool weave_origin_pending;
+	int32_t weave_origin_pending_x;
+	int32_t weave_origin_pending_y;
+	bool weave_woven_valid;
+	int32_t weave_woven_x;
+	int32_t weave_woven_y;
+	uint64_t weave_woven_serial; //!< of the last latched origin; 0 = none yet
+	uint64_t weave_woven_next;   //!< monotonic counter behind weave_woven_serial
+
+	/*
+	 * -- Output and fence. Created, resized and written by weave_submit under
+	 *    render_mutex (the GPU work also under immediate_ctx_mutex). The export
+	 *    getters read the handles on the client's own thread. --
+	 */
+
+	wil::com_ptr<ID3D11Texture2D>        weave_output_texture;
+	wil::com_ptr<ID3D11RenderTargetView> weave_output_rtv;
+	HANDLE                                weave_output_handle; //!< NT handle for IPC export
+	wil::com_ptr<ID3D11Fence>            weave_fence;
+	HANDLE                                weave_fence_handle;  //!< NT handle for IPC export
+	uint64_t                              weave_fence_value;   //!< signaled once per submit
+
+	uint32_t                              weave_output_w;
+	uint32_t                              weave_output_h;
+	//! v24: the output holds a weave at its size (a skipped submit may stand it in).
+	bool weave_output_woven;
+	//! v24: a frame's first submit was skipped: its later submits are skipped too.
+	bool weave_frame_skip;
+	//! v24: a frame's first submit went on to weave, so the output no longer
+	//! holds a complete frame until its last chunk is woven.
+	bool weave_frame_woven;
+
+	//! #1058 frame-boundary tracking for the woven-OUTPUT clear. The output is
+	//! cleared once per frame, on the frame's FIRST submit; spec-v5
+	//! `firstChunk` says so authoritatively when the caller sets it, and
+	//! `weave_saw_frame_first` records that it ever has. A caller that never
+	//! sets it drives the legacy one-submit-per-element path, where the frame
+	//! boundary is inferred from the set of INPUT HANDLES woven since the last
+	//! clear (an element submits at most once per frame, so the first repeat
+	//! starts the next frame). See the decision block in weave_submit.
+	bool                                   weave_saw_frame_first;
+	uint32_t                               weave_gen_count;
+	HANDLE                                 weave_gen_inputs[WEAVE_OUTPUT_GEN_MAX_INPUTS];
+
+	/*
+	 * -- Present feedback of the present-owner route. Under render_mutex. The
+	 *    client-presents route (`render.weave_pf_cp`) stays with the client;
+	 *    @ref weave_pf_reports may point at either. --
+	 */
+
+	//! XR_DXR_weave v21/v22: the caller's present feedback, turned into the
+	//! forward horizon of each weave. One predictor per output route (the
+	//! present-owner weave route and the ADR-029 client-presents route), so
+	//! the two never mix fences or present times. All under render_mutex.
+	struct svc_weave_pf_route             weave_pf_weave;      //!< XR_DXR_weave present-owner route
+
+	//! The route that recorded last: reports go to it (a session runs one route).
+	struct svc_weave_pf_route            *weave_pf_reports;
+
+	/*
+	 * -- Atlas and crop scratch. weave_submit only, under render_mutex and
+	 *    immediate_ctx_mutex. --
+	 */
+
+	//! Spec-v3 batched weave (#625): ONE window-sized 2x1 SBS atlas the batch
+	//! rects are stretch-blitted into (each rect's L|R halves land at the
+	//! rect's own position within the L|R tiles), then ONE process_atlas call
+	//! weaves the whole window. One weave per frame is the SR weaver's design
+	//! contract — per-rect weave() calls at N× the frame rate progressively
+	//! degrade the SDK's predictor (each weave() pushes a predicted position
+	//! to its listener streams; see the #96 investigation) — and it also
+	//! keeps the DP's weave geometry constant. (2*win_w) x win_h.
+	wil::com_ptr<ID3D11Texture2D>          weave_sbs_tex;
+	wil::com_ptr<ID3D11RenderTargetView>   weave_sbs_rtv;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_sbs_srv;
+	uint32_t                               weave_sbs_w; //!< one view's width (== win_w)
+	uint32_t                               weave_sbs_h;
+
+	//! Spec-v6 N-view crop staging (#774). When the caller's worst-case-sized
+	//! atlas is LARGER than the active mode's atlas, the packed region (tiles
+	//! contiguous from the top-left) is copied here at exactly
+	//! tile_columns*content_view_w x tile_rows*content_view_h before the DP
+	//! handoff — ADR-030 crop-before-DP. Because the packing is contiguous the
+	//! crop is ONE box copy, not the per-tile gather the xrEndFrame path needs.
+	//! Unused when the atlas already fills the mode exactly (zero-copy).
+	wil::com_ptr<ID3D11Texture2D>          weave_crop_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_crop_srv;
+
+	uint32_t                               weave_crop_w;
+	uint32_t                               weave_crop_h;
+
+	DXGI_FORMAT                            weave_crop_format;
+
+	//! v6 path: RTV on weave_crop_tex, so lifted views can be written into
+	//! the crop before the weave (a lift frame never takes the zero-copy path).
+	wil::com_ptr<ID3D11RenderTargetView>   weave_crop_rtv;
+
+	/*
+	 * -- Imported inputs. weave_submit only, under render_mutex. The input
+	 *    fence (`render.weave_in_fence*`) stays with the client. --
+	 */
+
+	//! Cached import of the caller's pre-weave input texture, keyed by the
+	//! shared-handle value. The caller reuses one shared input across frames,
+	//! so re-running OpenSharedResource + CreateShaderResourceView every
+	//! submit is pure per-frame overhead (and driver-side state churn on long
+	//! sessions). A new handle value (input re-created on resize) re-opens;
+	//! the cache lives in the per-client render struct, so a reconnecting
+	//! client can never see another client's (or a dead) texture.
+	HANDLE                                 weave_input_handle_cached;
+	bool                                   weave_input_cached_is_dxgi;
+	wil::com_ptr<ID3D11Texture2D>          weave_input_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_input_srv;
+	wil::com_ptr<IDXGIKeyedMutex>          weave_input_km;
+
+	//! v24 fenced inputs (no keyed mutex), cached by texture identity like the
+	//! single cache above; the caller rotates up to WEAVE_IN_RING_MAX of them.
+	HANDLE weave_in_ring_handle[WEAVE_IN_RING_MAX];
+	bool weave_in_ring_is_dxgi[WEAVE_IN_RING_MAX];
+	wil::com_ptr<ID3D11Texture2D> weave_in_ring_tex[WEAVE_IN_RING_MAX];
+	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
+	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
+	uint32_t weave_in_ring_imports; //!< imports so far, to bound their WARN
+
+	/*
+	 * -- Overlay. The import cache and the route: weave_submit, under
+	 *    render_mutex. The `_next` values and @ref weave_overlay_dirty: the
+	 *    client's own thread, no lock (set by an IPC call, consumed at the top
+	 *    of the next submit). --
+	 */
+
+	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
+	//! so the next woven submit cannot be "unchanged" against it.
+	bool weave_overlay_dirty;
+
+	//! Cached import of the caller's v4 overlay atlas (browser#18), keyed by the
+	//! shared-handle value exactly like weave_input_* above. A window-sized
+	//! premultiplied-alpha RGBA atlas the runtime composites OVER the woven
+	//! output (premul "over") after process_atlas, before the fence signal. The
+	//! caller reuses one shared overlay across frames, so OpenSharedResource +
+	//! SRV run only when the handle value changes (overlay re-created on resize).
+	HANDLE                                 weave_overlay_handle_cached;
+	bool                                   weave_overlay_cached_is_dxgi;
+	wil::com_ptr<ID3D11Texture2D>          weave_overlay_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_overlay_srv;
+	wil::com_ptr<IDXGIKeyedMutex>          weave_overlay_km;
+	//! Last overlay route logged (ADR-027 Amendment): true = the DP took it
+	//! into the weave via set_overlay_2d, false = the runtime's post-weave blit.
+	bool                                   weave_overlay_in_dp;
+	bool                                   weave_overlay_route_logged;
+	//! XR_DXR_weave v14: the next submit's overlay is unchanged (set by
+	//! comp_d3d11_service_weave_set_overlay_unchanged, consumed by the submit).
+	bool                                   weave_overlay_unchanged_next;
+	//! XR_DXR_weave v15: the next submit's overlay lens-filter strength [0,1];
+	//! negative = the DP's default. Consumed (reset to -1) by the submit.
+	float                                  weave_overlay_filter_strength_next;
+
+	/*
+	 * -- Lifted rects and their depth cursor. The client's own thread, no lock
+	 *    (staged by an IPC call, consumed by the next submit); the cursor's GPU
+	 *    work runs inside that submit, under render_mutex. --
+	 */
+
+	//! XR_DXR_lift (ADR-042): the lift-flagged rects of this client's NEXT
+	//! weave submit (comp_d3d11_service_lift_set_weave_rects), consumed and
+	//! cleared by that submit. Same IPC thread as the submit — no lock.
+	uint32_t                               lift_rect_count;
+	uint64_t                               lift_owner;
+	struct xrt_lift_weave_rect      lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
+
+	//! XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift bindings of the
+	//! last weave submit got the depth cursor (bit = binding index), and each
+	//! lifted stream's cursor state.
+	uint32_t                               lift_cursor_mask;
+	//! Why the last lifted-rect cursor was / was not drawn (logged on change).
+	int                                    lift_cursor_reason;
+	struct svc_lift_cursor                 lift_cursor[XRT_LIFT_WEAVE_RECTS_MAX];
+
+	/*
+	 * -- Weave-rect cursor. The client's own thread, no lock; the sprite's GPU
+	 *    work runs inside the submit, under render_mutex. --
+	 */
+
+	/*!
+	 * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): the weave-rect cursor.
+	 * Same IPC thread as the submit (one connection), so no lock. Nothing here
+	 * is touched by a client that never chains XrCursorDepthWeaveRequestDXR.
+	 * @{
+	 */
+	//! The request staged for the NEXT submit (comp_d3d11_service_weave_set_cursor_request).
+	struct xrt_weave_cursor_request        wc_req_next = {};
+	bool                                   wc_req_next_valid = false;
+	//! What the last submit drew (comp_d3d11_service_weave_get_cursor_state).
+	struct xrt_weave_cursor_state          wc_out = {};
+	//! One filter + HYBRID anchor per client (one pointer per window).
+	struct u_cursor_weave_state            wc_state = {};
+	//! The callers' last depth per rect index (500 ms, u_cursor_weave_memo).
+	struct u_cursor_weave_memo             wc_memo[XRT_WEAVE_CURSOR_MAX_RECTS] = {};
+	uint64_t                               wc_last_req_ns = 0;
+	//! Why the last weave-rect cursor was / was not drawn (logged on change).
+	int                                    wc_reason = 0;
+	//! The held sprite: its generation (0 = none) and kind (XrCursorDepthWeaveSpriteKindDXR).
+	uint64_t                               wc_sprite_gen = 0;
+	uint32_t                               wc_sprite_kind = 0;
+	uint64_t                               wc_sprite_os_cursor = 0;
+	//! OS_CURSOR carrier: the caller's HCURSOR rasterised (comp_cursor_look).
+	struct comp_cursor_look                wc_look = {};
+	uint64_t                               wc_look_uploaded = 0; //!< wc_look.generation in wc_sprite_tex
+	//! The held sprite's pixels (OS_CURSOR raster or TEXTURE copy), TYPELESS
+	//! with a non-decoding and a decoding view.
+	wil::com_ptr<ID3D11Texture2D>          wc_sprite_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv;
+	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv_srgb;
+	uint32_t                               wc_sprite_w = 0, wc_sprite_h = 0;
+	float                                  wc_sprite_hot_x = 0.0f, wc_sprite_hot_y = 0.0f; //!< px
+	float                                  wc_sprite_size_m = 0.0f;
+	//! TEXTURE carrier staged by comp_d3d11_service_weave_set_cursor_sprite_texture (owned).
+	HANDLE                                 wc_tex_handle = nullptr;
+	bool                                   wc_tex_is_dxgi = false;
+	struct xrt_weave_cursor_sprite_texture wc_tex_info = {};
+	//! @}
+
+	/*
+	 * -- Segments of a window that spans screens. The manager, its fill and
+	 *    its device: under render_mutex. The offered list, the rebuild flag and
+	 *    the published tables: under the client's `seg_mutex`, which stays with
+	 *    the client. --
+	 */
+
+	/*!
+	 * ADR-060 R2: the screen list the IPC server OFFERED at weave_bind_window
+	 * (heap copy, under @ref seg_mutex). Inert until this client's weave DP
+	 * turns out windowless: then it becomes @ref seg_screens (pin 0), so the
+	 * split rule holds — a windowless vendor weaver interlaces everything it is
+	 * handed, so a window reaching a 2D monitor must be cut per screen by the
+	 * runtime. A client whose DP stayed window-bound never uses it.
+	 */
+	struct xrt_screen_list *weave_offered_screens;
+
+	/*!
+	 * Multi-screen M6 for a present-owner (#1884, ADR-047 Amendment 4): an
+	 * XR_DXR_weave caller's bound window, when it spans monitors, is woven per
+	 * screen by weave_submit — a segment manager of its own, separate from the
+	 * direct pipeline's above, because the woven handback lives on the RENDER
+	 * device (`sys->device`, where the #1172 ingest DP is), not the output
+	 * device, and because the two paths run on different threads. Built from
+	 * the same opt-in screen list (`seg_screens`), so a client that never sent
+	 * `compositor_segments_enable` is never segmented here either.
+	 *
+	 * Threads. `weave_segs`, `weave_seg_outcomp` and `weave_seg_device` belong
+	 * to weave_submit / the weave snap, which both hold render_mutex;
+	 * compositor_destroy frees them under it too. `weave_seg_rebuild` and
+	 * `weave_seg_pub` / `weave_seg_out` are guarded by `seg_mutex` (the list is
+	 * written by any IPC thread; the table is read by `weave_get_segments`).
+	 */
+	bool weave_seg_rebuild; //!< a new list arrived: rebuild the weave manager on the next submit
+	//! #2579: the last submit's zone wish was withheld from the DP that weaves
+	//! the primary screen, because the window is wholly on another one
+	//! (service_weave_publish_wish). Under render_mutex.
+	bool weave_wish_withheld;
+	struct comp_d3d11_segments *weave_segs;
+	struct comp_d3d11_outcomp *weave_seg_outcomp; //!< flat-2D fill, on @ref weave_seg_device
+	ID3D11Device *weave_seg_device;
+	//! The last accepted submit's table, eyes zeroed: the change-only generation source.
+	struct xrt_segment_metrics weave_seg_pub;
+	//! The same table with every segment's eyes, as the submit predicted them.
+	struct xrt_segment_metrics weave_seg_out;
+	//! When @ref weave_seg_out was last published (monotonic ns). A zone-scoped
+	//! locate frames an element from it only while it is fresh
+	//! (SVC_SEG_PUB_FRESH_NS): a window whose weaves stopped keeps its session's
+	//! own framing (comp_d3d11_service_get_zone_weave_screen).
+	int64_t weave_seg_out_ns;
+
+	/*
+	 * -- View size that follows the window's screen. Under the client's
+	 *    `seg_mutex`. --
+	 */
+
+	/*!
+	 * ADR-047 Amendment 10 — the view size follows the window's screen, for
+	 * this IPC client: the covered screens after the dwell and the effective
+	 * rendering-mode table its app is told, computed from where its window is
+	 * — the direct pipeline's app window, the present-owner's bound window
+	 * (weave_submit), or the workspace tile's footprint (ADR-052 D2). The IPC
+	 * main loop copies @ref view_eff into the client's shared memory
+	 * (comp_d3d11_service_get_published_table). All under `seg_mutex`;
+	 * @ref view_size is heap (several KB), made on first use.
+	 */
+	struct comp_segments_view_size *view_size;
+	struct xrt_effective_mode_table view_eff;
+	int64_t view_eff_ns; //!< when @ref view_eff was last recomputed (0 = never)
+
+	/*
+	 * -- Weave-idle release. The stamp is atomic (written by the submit, read by
+	 *    the render thread); the two latches are the render thread's, under
+	 *    render_mutex. --
+	 */
+
+	//! Weave-idle release: monotonic ns of this present-owner's last
+	//! xrWeaveSubmitDXR (0 = never). Written by the submit (IPC thread), read by
+	//! the render thread — see pipeline_weave_idle_release_if_due.
+	std::atomic<int64_t> weave_last_submit_ns{0};
+	//! Weave-idle release: the DPs were released because this present-owner
+	//! stopped weaving. Render thread only, under render_mutex.
+	bool weave_idle_released = false;
+	//! Weave-idle release: the release also retired a panel DP that lived on
+	//! the service window (the #1172/#939 ingest-DP case), so the resume must
+	//! put one back there. Render thread only, under render_mutex.
+	bool weave_idle_rebind_panel = false;
+
+	/*
+	 * -- Declared 3D and 2D areas (the dirty-check copies behind the wish mask,
+	 *    and the sticky screen-space flat regions). Under render_mutex. The
+	 *    mask's textures, its publish state and the watchdog stay with the
+	 *    client until they move to the screen (ADR-067 section 6.3). --
+	 */
+
+	struct xrt_rect wish_rects[XRT_MAX_LAYERS]; //!< last rasterized ON (3D) rects (dirty check)
+	uint32_t wish_rect_count;
+
+	/*
+	 * -- XR_DXR_weave v8 (browser#88): per-region hardware wish on the weave
+	 *    path. Reuses the client's wish mask (the raster, the staged SRV, the
+	 *    publish channel) and only adds the SUBTRACTIVE (flat) half plus the
+	 *    mask-resolution bookkeeping the per-scroll-frame re-raster needs. --
+	 */
+
+	//! Last rasterized FLAT (physically-2D) rects: wish = union(ON) - union(flat).
+	//! Dirty-tracked alongside wish_rects — a scroll changes only this list.
+	//! Sized for BOTH sources at once (@ref WEAVE_WISH_MAX_FLAT_RECTS) so a client
+	//! using its full per-submit and sticky budgets never has flat rects silently
+	//! dropped — dropping one leaves that region 3D, which is the safe direction
+	//! but still not what the caller asked for.
+	struct xrt_rect wish_flat_rects[WEAVE_WISH_MAX_FLAT_RECTS];
+	uint32_t wish_flat_rect_count;
+
+	//! STICKY screen-space flat regions (xrWeaveSetScreenFlatRegionsDXR).
+	//! ABSOLUTE PHYSICAL SCREEN px, latched until the next call — converted to
+	//! window-relative and merged into the flat list at raster time.
+	struct xrt_rect weave_screen_flat_rects[IPC_WEAVE_SET_SCREEN_FLAT_RECTS_MAX];
+	uint32_t weave_screen_flat_rect_count;
+	//! #939: while os_monotonic < this, the sticky latch above is NOT merged into
+	//! the published wish. Set by pipeline_rearm_focus_wish when this slot regains
+	//! the panel — a latch it carries at that moment was set while another
+	//! client's window covered it (the browser flattens the whole panel when its
+	//! tab is occluded) and the client re-evaluates ~300 ms after it is uncovered,
+	//! but its first submits publish the stale whole-panel flat and the vendor
+	//! evaluates that to a 2D verdict. Cleared by the client's next
+	//! xrWeaveSetScreenFlatRegionsDXR, or by expiry. 0 = none.
+	int64_t weave_screen_flat_suspended_until_ns;
+
+	//! Window dims the cached raster was SCALED FROM. The mask is published at
+	//! the DP's preferred resolution, not the window's, so a resize changes the
+	//! scale factors while leaving the raw rects identical — without this the
+	//! dirty check would miss it.
+	uint32_t wish_win_w;
+	uint32_t wish_win_h;
+
+	/*
+	 * -- XR_DXR_weave v27 (ADR-067 R3): the window as an object. The implicit
+	 *    window never uses these. @ref obj_dp is atomic: the bring-up worker
+	 *    writes it. The declared areas (obj_contributes .. obj_h) are written
+	 *    and read under render_mutex. The rest is the client's own thread's. --
+	 */
+	//! enum comp_weave_window_dp_state: this window's display processor bring-up.
+	std::atomic<int> obj_dp{COMP_WEAVE_WINDOW_DP_NONE};
+	//! The bring-up worker. Joined before the next one starts and before the window goes.
+	std::thread obj_dp_thread;
+	//! When the last bring-up was started (0 = never): the retry back-off.
+	int64_t obj_dp_started_ns{0};
+	//! The first submit that found the display processor ready has run its client-side steps.
+	bool obj_adopted{false};
+	//! enum xrt_weave_window_state_kind: what the last submit did.
+	std::atomic<uint32_t> obj_state{XRT_WEAVE_WINDOW_STATE_NONE};
+	//! Where the window was at its last submit, and the generation the caller sees.
+	//! Written under the client's seg_mutex: other clients' threads read it.
+	struct comp_weave_window_geometry obj_geom
+	{
+	};
+	//! When a submit last passed the gate: per-window idle release.
+	std::atomic<int64_t> obj_last_woven_ns{0};
+	//! ADR-067: its display processor is asked to keep following the viewer while
+	//! the window is woven, whichever window writes the screen's mask. Under render_mutex.
+	struct comp_weave_window_tracking obj_track
+	{
+	};
+	//! Why the request last ended, for its log line.
+	const char *obj_track_off{"none"};
+	//! ADR-067: whose display processor answers this window's locates while no
+	//! window of this session is woven (another session weaves it). Under render_mutex.
+	struct svc_eye_cross_state obj_eye_cross{};
+	//! The areas of the last woven submit, for the session's mask.
+	bool obj_contributes{false};
+	struct xrt_rect obj_rects[COMP_WEAVE_UNION_RECTS_PER_WINDOW]{};
+	uint32_t obj_rect_count{0};
+	struct xrt_rect obj_flat[IPC_WEAVE_SUBMIT_FLAT_RECTS_MAX]{};
+	uint32_t obj_flat_count{0};
+	//! The submits of a frame add up: a frame with more tiles than one submit
+	//! carries comes in several (comp_weave_window_frame_note).
+	struct comp_weave_window_frame obj_frame
+	{
+	};
+	int32_t obj_x{0};
+	int32_t obj_y{0};
+	uint32_t obj_w{0};
+	uint32_t obj_h{0};
+	//! ADR-067 R4: its name in the service's desktop tracker (0 = not in it).
+	//! Smaller = older, over all sessions. Written under render_mutex at create.
+	uint64_t obj_owner{0};
+	//! Refusals of its display processor in a row (comp_weave_window_refused_wait_ns).
+	std::atomic<uint32_t> obj_dp_refusals{0};
+	//! The bring-up about to start asks a factory again that refused before.
+	std::atomic<bool> obj_dp_retry{false};
+};
+
+// ADR-067 R2: a window holds a mutex, atomics and COM references. It is made
+// and destroyed with its client, in place: never copied, never moved, and
+// never cleared with memset the way the render block is at init.
+static_assert(!std::is_copy_constructible<svc_weave_window>::value, "svc_weave_window must not be copyable");
+static_assert(!std::is_move_constructible<svc_weave_window>::value, "svc_weave_window must not be movable");
+static_assert(!std::is_trivially_copyable<svc_weave_window>::value, "svc_weave_window must not be memset or memcpy'd");
+static_assert(std::is_default_constructible<svc_weave_window>::value, "svc_weave_window is value-initialised with its client");
+static_assert(SVC_WEAVE_WINDOW_IMPLICIT < SVC_WEAVE_WINDOW_COUNT, "every client has its implicit window");
+
 struct d3d11_client_render_resources
 {
 	//! Dedicated-thread window (NULL if using external HWND)
@@ -853,75 +1450,6 @@ struct d3d11_client_render_resources
 	//! Generic D3D11 display processor (vendor-agnostic weaving)
 	struct xrt_display_processor_d3d11 *display_processor;
 
-	/*!
-	 * #1172 — THIS CLIENT's own display processor on the INGEST (render) device.
-	 *
-	 * Created only for a presenter kind that is structurally ineligible for the
-	 * output-device split (`CLIENT_TEXTURE`, `SELF`) while the split is active,
-	 * and bound to this client's OWN window — never the service window, never a
-	 * window the panel DP holds, so the one-weaver-per-HWND rule is respected by
-	 * construction. Everything this client weaves (its atlas, its shared input,
-	 * its zone wish mask) lives on `sys->device`; the shared panel DP does not,
-	 * whenever an ELIGIBLE presenter currently owns the panel. See
-	 * @ref svc_client_weave_dp.
-	 *
-	 * Created and destroyed on the CLIENT's own thread, never under
-	 * `render_mutex` — creating a DP calls into the vendor SDK, and doing that
-	 * under the render lock is the #925 wedge class. NULL means "use the panel
-	 * DP", which is every other client and every split-off session.
-	 */
-	struct xrt_display_processor_d3d11 *weave_dp;
-
-	//! #1172: the HWND @ref weave_dp was created against (NULL if none).
-	HWND weave_dp_hwnd;
-
-	//! #1172: the factory already refused / no window yet — do not retry per frame.
-	bool weave_dp_refused;
-
-	//! #1172: last `client_presents` pushed to @ref weave_dp; -1 = unknown.
-	int weave_dp_client_presents;
-
-	//! #1172: last encoding pushed to @ref weave_dp; -1 = unknown (#1016 rule).
-	int weave_dp_encoding;
-
-	/*!
-	 * ADR-060 R2: @ref weave_dp was made WINDOWLESS for its screen
-	 * (`create_dp_d3d11_for_screen`, window NULL) and declared
-	 * XRT_DP_SCANOUT_FLAG_PHASE_FROM_PRESENT_ORIGIN. It then holds no window
-	 * (the vendor never touches another process's HWND), and every weave of
-	 * this client feeds it `set_present_origin` from the service's own read of
-	 * @ref weave_dp_hwnd, relative to @ref weave_dp_screen_x / _y — the screen
-	 * the DP was bound to. False = the window-bound DP (the pre-R2 path).
-	 */
-	bool weave_dp_windowless;
-
-	//! ADR-060 R2: desktop origin of the screen the windowless @ref weave_dp is bound to.
-	int32_t weave_dp_screen_x;
-	int32_t weave_dp_screen_y;
-
-	//! ADR-060 R2: last origin pushed (WARN on the first only; INFO on change).
-	bool weave_dp_origin_valid;
-	int32_t weave_dp_origin_x;
-	int32_t weave_dp_origin_y;
-
-	/*!
-	 * ADR-060 R3 (XR_DXR_weave v12 §5e on Windows): the window origin THIS
-	 * submit fed the windowless DP's phase, desktop-absolute device px —
-	 * pending until the submit is accepted, then latched with a serial. Only a
-	 * windowless DP reports one: a window-bound vendor weaver reads the window
-	 * itself, so a value the service read would be a different, earlier read.
-	 * Written and read on the client's own thread (weave_submit, then its IPC
-	 * reply).
-	 */
-	bool weave_origin_pending;
-	int32_t weave_origin_pending_x;
-	int32_t weave_origin_pending_y;
-	bool weave_woven_valid;
-	int32_t weave_woven_x;
-	int32_t weave_woven_y;
-	uint64_t weave_woven_serial; //!< of the last latched origin; 0 = none yet
-	uint64_t weave_woven_next;   //!< monotonic counter behind weave_woven_serial
-
 	//! HUD overlay (runtime-owned windows only)
 	struct u_hud *hud;
 
@@ -997,67 +1525,12 @@ struct d3d11_client_render_resources
 	//! texture is replaced when the window changes size, the fence is not.
 	uint64_t transparent_output_first_value;
 
-	//! XR_DXR_weave (#625) — ADDITIVE window-bound synchronous weave service.
-	//! Distinct from the steady swap-chain path above: a present-owner hands a
-	//! pre-weave SBS texture + a window-relative rect and the DP weaves the
-	//! sub-rect into weave_output_texture (its RTV bound as the process_atlas
-	//! target), confined via canvas_offset/size. The caller imports
-	//! weave_output_texture + weave_fence (exported once) and presents itself.
-	//! Allocated lazily on the first weave_submit, re-allocated on resize.
-	//! weave_hwnd is the bound window for DP phase-snap. The fence is
-	//! service-signals / caller-waits (like transparent_output_fence) and bumps
-	//! once per submit.
-	HWND                                 weave_hwnd;
-	wil::com_ptr<ID3D11Texture2D>        weave_output_texture;
-	wil::com_ptr<ID3D11RenderTargetView> weave_output_rtv;
-	HANDLE                                weave_output_handle; //!< NT handle for IPC export
-	wil::com_ptr<ID3D11Fence>            weave_fence;
-	HANDLE                                weave_fence_handle;  //!< NT handle for IPC export
-	uint64_t                              weave_fence_value;   //!< signaled once per submit
 	//! XR_DXR_weave v21/v22: the caller's present feedback, turned into the
 	//! forward horizon of each weave. One predictor per output route (the
 	//! present-owner weave route and the ADR-029 client-presents route), so
 	//! the two never mix fences or present times. All under render_mutex.
-	struct svc_weave_pf_route             weave_pf_weave;      //!< XR_DXR_weave present-owner route
 	struct svc_weave_pf_route             weave_pf_cp;         //!< ADR-029 client-presents route
-	//! The route that recorded last: reports go to it (a session runs one route).
-	struct svc_weave_pf_route            *weave_pf_reports;
-	uint32_t                              weave_output_w;
-	uint32_t                              weave_output_h;
-	//! v24: the output holds a weave at its size (a skipped submit may stand it in).
-	bool weave_output_woven;
-	//! v24: a frame's first submit was skipped: its later submits are skipped too.
-	bool weave_frame_skip;
-	//! v24: a frame's first submit went on to weave, so the output no longer
-	//! holds a complete frame until its last chunk is woven.
-	bool weave_frame_woven;
-	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
-	//! so the next woven submit cannot be "unchanged" against it.
-	bool weave_overlay_dirty;
 
-	//! Spec-v3 batched weave (#625): ONE window-sized 2x1 SBS atlas the batch
-	//! rects are stretch-blitted into (each rect's L|R halves land at the
-	//! rect's own position within the L|R tiles), then ONE process_atlas call
-	//! weaves the whole window. One weave per frame is the SR weaver's design
-	//! contract — per-rect weave() calls at N× the frame rate progressively
-	//! degrade the SDK's predictor (each weave() pushes a predicted position
-	//! to its listener streams; see the #96 investigation) — and it also
-	//! keeps the DP's weave geometry constant. (2*win_w) x win_h.
-	wil::com_ptr<ID3D11Texture2D>          weave_sbs_tex;
-	wil::com_ptr<ID3D11RenderTargetView>   weave_sbs_rtv;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_sbs_srv;
-	uint32_t                               weave_sbs_w; //!< one view's width (== win_w)
-	uint32_t                               weave_sbs_h;
-
-	//! Spec-v6 N-view crop staging (#774). When the caller's worst-case-sized
-	//! atlas is LARGER than the active mode's atlas, the packed region (tiles
-	//! contiguous from the top-left) is copied here at exactly
-	//! tile_columns*content_view_w x tile_rows*content_view_h before the DP
-	//! handoff — ADR-030 crop-before-DP. Because the packing is contiguous the
-	//! crop is ONE box copy, not the per-tile gather the xrEndFrame path needs.
-	//! Unused when the atlas already fills the mode exactly (zero-copy).
-	wil::com_ptr<ID3D11Texture2D>          weave_crop_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_crop_srv;
 	//! #2289: the client's executable basename, the tag of its per-client
 	//! capture trigger (`%TEMP%\displayxr_atlas_trigger.<tag>`); "" = the
 	//! global trigger only. Set per submit from the IPC handler, like the
@@ -1073,8 +1546,6 @@ struct d3d11_client_render_resources
 	char                                   weave_capture_poll_paths[4][MAX_PATH];
 	bool                                   weave_capture_poll_built;
 	int64_t                                weave_capture_poll_last_ns;
-	uint32_t                               weave_crop_w;
-	uint32_t                               weave_crop_h;
 
 	//! Per-view dims of the LAST DP handoff (0 until the first commit).
 	//! This is the authoritative "what is actually in the atlas" figure — it
@@ -1085,112 +1556,9 @@ struct d3d11_client_render_resources
 	//! comp_d3d11_service_capture_frame).
 	uint32_t                               last_dp_content_w;
 	uint32_t                               last_dp_content_h;
-	DXGI_FORMAT                            weave_crop_format;
 
-	//! Cached import of the caller's pre-weave input texture, keyed by the
-	//! shared-handle value. The caller reuses one shared input across frames,
-	//! so re-running OpenSharedResource + CreateShaderResourceView every
-	//! submit is pure per-frame overhead (and driver-side state churn on long
-	//! sessions). A new handle value (input re-created on resize) re-opens;
-	//! the cache lives in the per-client render struct, so a reconnecting
-	//! client can never see another client's (or a dead) texture.
-	HANDLE                                 weave_input_handle_cached;
-	bool                                   weave_input_cached_is_dxgi;
-	wil::com_ptr<ID3D11Texture2D>          weave_input_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_input_srv;
-	wil::com_ptr<IDXGIKeyedMutex>          weave_input_km;
-
-	//! #1058 frame-boundary tracking for the woven-OUTPUT clear. The output is
-	//! cleared once per frame, on the frame's FIRST submit; spec-v5
-	//! `firstChunk` says so authoritatively when the caller sets it, and
-	//! `weave_saw_frame_first` records that it ever has. A caller that never
-	//! sets it drives the legacy one-submit-per-element path, where the frame
-	//! boundary is inferred from the set of INPUT HANDLES woven since the last
-	//! clear (an element submits at most once per frame, so the first repeat
-	//! starts the next frame). See the decision block in weave_submit.
-	bool                                   weave_saw_frame_first;
-	uint32_t                               weave_gen_count;
-	HANDLE                                 weave_gen_inputs[WEAVE_OUTPUT_GEN_MAX_INPUTS];
 	//! One-shot: this client has been reported as using the legacy path (#1058).
 	bool                                   weave_legacy_warned;
-
-	//! XR_DXR_lift (ADR-042): the lift-flagged rects of this client's NEXT
-	//! weave submit (comp_d3d11_service_lift_set_weave_rects), consumed and
-	//! cleared by that submit. Same IPC thread as the submit — no lock.
-	uint32_t                               lift_rect_count;
-	uint64_t                               lift_owner;
-	struct xrt_lift_weave_rect      lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
-	//! v6 path: RTV on weave_crop_tex, so lifted views can be written into
-	//! the crop before the weave (a lift frame never takes the zero-copy path).
-	wil::com_ptr<ID3D11RenderTargetView>   weave_crop_rtv;
-	//! XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift bindings of the
-	//! last weave submit got the depth cursor (bit = binding index), and each
-	//! lifted stream's cursor state.
-	uint32_t                               lift_cursor_mask;
-	//! Why the last lifted-rect cursor was / was not drawn (logged on change).
-	int                                    lift_cursor_reason;
-	struct svc_lift_cursor                 lift_cursor[XRT_LIFT_WEAVE_RECTS_MAX];
-
-	/*!
-	 * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): the weave-rect cursor.
-	 * Same IPC thread as the submit (one connection), so no lock. Nothing here
-	 * is touched by a client that never chains XrCursorDepthWeaveRequestDXR.
-	 * @{
-	 */
-	//! The request staged for the NEXT submit (comp_d3d11_service_weave_set_cursor_request).
-	struct xrt_weave_cursor_request        wc_req_next = {};
-	bool                                   wc_req_next_valid = false;
-	//! What the last submit drew (comp_d3d11_service_weave_get_cursor_state).
-	struct xrt_weave_cursor_state          wc_out = {};
-	//! One filter + HYBRID anchor per client (one pointer per window).
-	struct u_cursor_weave_state            wc_state = {};
-	//! The callers' last depth per rect index (500 ms, u_cursor_weave_memo).
-	struct u_cursor_weave_memo             wc_memo[XRT_WEAVE_CURSOR_MAX_RECTS] = {};
-	uint64_t                               wc_last_req_ns = 0;
-	//! Why the last weave-rect cursor was / was not drawn (logged on change).
-	int                                    wc_reason = 0;
-	//! The held sprite: its generation (0 = none) and kind (XrCursorDepthWeaveSpriteKindDXR).
-	uint64_t                               wc_sprite_gen = 0;
-	uint32_t                               wc_sprite_kind = 0;
-	uint64_t                               wc_sprite_os_cursor = 0;
-	//! OS_CURSOR carrier: the caller's HCURSOR rasterised (comp_cursor_look).
-	struct comp_cursor_look                wc_look = {};
-	uint64_t                               wc_look_uploaded = 0; //!< wc_look.generation in wc_sprite_tex
-	//! The held sprite's pixels (OS_CURSOR raster or TEXTURE copy), TYPELESS
-	//! with a non-decoding and a decoding view.
-	wil::com_ptr<ID3D11Texture2D>          wc_sprite_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv;
-	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv_srgb;
-	uint32_t                               wc_sprite_w = 0, wc_sprite_h = 0;
-	float                                  wc_sprite_hot_x = 0.0f, wc_sprite_hot_y = 0.0f; //!< px
-	float                                  wc_sprite_size_m = 0.0f;
-	//! TEXTURE carrier staged by comp_d3d11_service_weave_set_cursor_sprite_texture (owned).
-	HANDLE                                 wc_tex_handle = nullptr;
-	bool                                   wc_tex_is_dxgi = false;
-	struct xrt_weave_cursor_sprite_texture wc_tex_info = {};
-	//! @}
-
-	//! Cached import of the caller's v4 overlay atlas (browser#18), keyed by the
-	//! shared-handle value exactly like weave_input_* above. A window-sized
-	//! premultiplied-alpha RGBA atlas the runtime composites OVER the woven
-	//! output (premul "over") after process_atlas, before the fence signal. The
-	//! caller reuses one shared overlay across frames, so OpenSharedResource +
-	//! SRV run only when the handle value changes (overlay re-created on resize).
-	HANDLE                                 weave_overlay_handle_cached;
-	bool                                   weave_overlay_cached_is_dxgi;
-	wil::com_ptr<ID3D11Texture2D>          weave_overlay_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_overlay_srv;
-	wil::com_ptr<IDXGIKeyedMutex>          weave_overlay_km;
-	//! Last overlay route logged (ADR-027 Amendment): true = the DP took it
-	//! into the weave via set_overlay_2d, false = the runtime's post-weave blit.
-	bool                                   weave_overlay_in_dp;
-	bool                                   weave_overlay_route_logged;
-	//! XR_DXR_weave v14: the next submit's overlay is unchanged (set by
-	//! comp_d3d11_service_weave_set_overlay_unchanged, consumed by the submit).
-	bool                                   weave_overlay_unchanged_next;
-	//! XR_DXR_weave v15: the next submit's overlay lens-filter strength [0,1];
-	//! negative = the DP's default. Consumed (reset to -1) by the submit.
-	float                                  weave_overlay_filter_strength_next;
 
 	//! XR_DXR_weave v24: the caller-signalled input fence (created on its first
 	//! export, kept for the session) and the value the next submit's input is
@@ -1199,14 +1567,6 @@ struct d3d11_client_render_resources
 	HANDLE weave_in_fence_handle;
 	uint64_t weave_in_fence_value_next;
 	uint64_t weave_in_fence_value_last; //!< values must strictly increase
-	//! v24 fenced inputs (no keyed mutex), cached by texture identity like the
-	//! single cache above; the caller rotates up to WEAVE_IN_RING_MAX of them.
-	HANDLE weave_in_ring_handle[WEAVE_IN_RING_MAX];
-	bool weave_in_ring_is_dxgi[WEAVE_IN_RING_MAX];
-	wil::com_ptr<ID3D11Texture2D> weave_in_ring_tex[WEAVE_IN_RING_MAX];
-	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
-	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
-	uint32_t weave_in_ring_imports; //!< imports so far, to bound their WARN
 
 	//! DXR_WEAVE_GPU_TIMING=1 diagnostic (ADR-027 Amendment perf A/B; "2D under
 	//! the lens" P0 instrumentation). Per weave_submit: a disjoint + kWeaveTs
@@ -1382,7 +1742,7 @@ struct d3d11_service_compositor
 	//! The service admitted this client as a weave PRESENT-OWNER
 	//! (`xrt_session_info::is_present_owner`). Set once at creation, before the
 	//! client takes a slot, so it is known 0.3 to 0.6 s earlier than
-	//! `render.weave_hwnd`, which only the window bind sets (#3100). Ask
+	//! the window's `weave_hwnd`, which only the window bind sets (#3100). Ask
 	//! client_is_present_owner(), not either of them alone.
 	bool declared_present_owner;
 
@@ -1505,15 +1865,6 @@ struct d3d11_service_compositor
 	struct xrt_screen_list *seg_screens;             //!< heap copy; NULL = segmentation not enabled
 	struct xrt_system_compositor_info *seg_sys_info; //!< heap copy (the DP registry)
 	uint64_t seg_pinned_display_id;
-	/*!
-	 * ADR-060 R2: the screen list the IPC server OFFERED at weave_bind_window
-	 * (heap copy, under @ref seg_mutex). Inert until this client's weave DP
-	 * turns out windowless: then it becomes @ref seg_screens (pin 0), so the
-	 * split rule holds — a windowless vendor weaver interlaces everything it is
-	 * handed, so a window reaching a 2D monitor must be cut per screen by the
-	 * runtime. A client whose DP stayed window-bound never uses it.
-	 */
-	struct xrt_screen_list *weave_offered_screens;
 	bool seg_rebuild; //!< a new list arrived: rebuild the manager on the next weave
 	struct comp_d3d11_segments *segments;
 	struct comp_d3d11_outcomp *seg_outcomp; //!< flat-2D fill, on @ref seg_device
@@ -1552,54 +1903,6 @@ struct d3d11_service_compositor
 	bool seg_route_painting;
 	struct comp_segments_content seg_content_painted;
 	struct comp_segments_content pipe_seg_content;
-
-	/*!
-	 * Multi-screen M6 for a present-owner (#1884, ADR-047 Amendment 4): an
-	 * XR_DXR_weave caller's bound window, when it spans monitors, is woven per
-	 * screen by weave_submit — a segment manager of its own, separate from the
-	 * direct pipeline's above, because the woven handback lives on the RENDER
-	 * device (`sys->device`, where the #1172 ingest DP is), not the output
-	 * device, and because the two paths run on different threads. Built from
-	 * the same opt-in screen list (`seg_screens`), so a client that never sent
-	 * `compositor_segments_enable` is never segmented here either.
-	 *
-	 * Threads. `weave_segs`, `weave_seg_outcomp` and `weave_seg_device` belong
-	 * to weave_submit / the weave snap, which both hold render_mutex;
-	 * compositor_destroy frees them under it too. `weave_seg_rebuild` and
-	 * `weave_seg_pub` / `weave_seg_out` are guarded by `seg_mutex` (the list is
-	 * written by any IPC thread; the table is read by `weave_get_segments`).
-	 */
-	bool weave_seg_rebuild; //!< a new list arrived: rebuild the weave manager on the next submit
-	//! #2579: the last submit's zone wish was withheld from the DP that weaves
-	//! the primary screen, because the window is wholly on another one
-	//! (service_weave_publish_wish). Under render_mutex.
-	bool weave_wish_withheld;
-	struct comp_d3d11_segments *weave_segs;
-	struct comp_d3d11_outcomp *weave_seg_outcomp; //!< flat-2D fill, on @ref weave_seg_device
-	ID3D11Device *weave_seg_device;
-	//! The last accepted submit's table, eyes zeroed: the change-only generation source.
-	struct xrt_segment_metrics weave_seg_pub;
-	//! The same table with every segment's eyes, as the submit predicted them.
-	struct xrt_segment_metrics weave_seg_out;
-	//! When @ref weave_seg_out was last published (monotonic ns). A zone-scoped
-	//! locate frames an element from it only while it is fresh
-	//! (SVC_SEG_PUB_FRESH_NS): a window whose weaves stopped keeps its session's
-	//! own framing (comp_d3d11_service_get_zone_weave_screen).
-	int64_t weave_seg_out_ns;
-
-	/*!
-	 * ADR-047 Amendment 10 — the view size follows the window's screen, for
-	 * this IPC client: the covered screens after the dwell and the effective
-	 * rendering-mode table its app is told, computed from where its window is
-	 * — the direct pipeline's app window, the present-owner's bound window
-	 * (weave_submit), or the workspace tile's footprint (ADR-052 D2). The IPC
-	 * main loop copies @ref view_eff into the client's shared memory
-	 * (comp_d3d11_service_get_published_table). All under `seg_mutex`;
-	 * @ref view_size is heap (several KB), made on first use.
-	 */
-	struct comp_segments_view_size *view_size;
-	struct xrt_effective_mode_table view_eff;
-	int64_t view_eff_ns; //!< when @ref view_eff was last recomputed (0 = never)
 
 	/*!
 	 * ADR-052 D2 — per-screen views of a WORKSPACE tile (a placed slot of the
@@ -1666,34 +1969,12 @@ struct d3d11_service_compositor
 	std::atomic<int64_t> client_texture_last_skip_ns{0};
 	std::atomic<int64_t> client_texture_last_ok_ns{0};
 
-	//! #939: one-shot, per CLIENT — this client wanted an ingest DP of its own,
-	//! did not get one, and a workspace is up, so its weave is SKIPPED rather
-	//! than fall back to the shared panel DP. Once, not per frame: the condition
-	//! is sticky (`weave_dp_refused`) and the frames are 60+/s.
-	std::atomic<bool> weave_dp_missing_logged{false};
-
-	//! Weave-idle release: monotonic ns of this present-owner's last
-	//! xrWeaveSubmitDXR (0 = never). Written by the submit (IPC thread), read by
-	//! the render thread — see pipeline_weave_idle_release_if_due.
-	std::atomic<int64_t> weave_last_submit_ns{0};
-	//! Weave-idle release: the DPs were released because this present-owner
-	//! stopped weaving. Render thread only, under render_mutex.
-	bool weave_idle_released = false;
-	//! Weave-idle release: the release also retired a panel DP that lived on
-	//! the service window (the #1172/#939 ingest-DP case), so the resume must
-	//! put one back there. Render thread only, under render_mutex.
-	bool weave_idle_rebind_panel = false;
 	//! A mode request from this client was denied because there was no panel
 	//! DP (reason NO_DISPLAY_PROCESSOR). In practice: it asked while it was
 	//! weave-idle released, just before the submit that brings the DP back.
 	//! Set by service_apply_pending_mode (any thread). The render thread clears
 	//! it once the panel DP is bound again and replays the standing wish (#964).
 	std::atomic<bool> mode_denied_no_dp{false};
-	//! Weave-idle release: guards `render.weave_dp` between its lazy create in
-	//! svc_ensure_client_weave_dp (IPC thread, deliberately OUTSIDE render_mutex)
-	//! and the idle release (render thread). The render thread only ever
-	//! try_locks it, so it can never wait on a vendor DP create (#925).
-	std::mutex weave_dp_mutex;
 
 	//! #964: pacing state for this client's presenter when it is an APP_HWND —
 	//! a foreign, frequently occluded window the render thread must never
@@ -1771,6 +2052,34 @@ struct d3d11_service_compositor
 
 	//! Per-client render resources (window, swap chain, display processor)
 	struct d3d11_client_render_resources render;
+
+	//! ADR-067 R2: this client's weave windows. Entry @ref SVC_WEAVE_WINDOW_IMPLICIT is
+	//! the implicit window, and the only one for now. See @ref svc_win_cur.
+	struct svc_weave_window weave_win[SVC_WEAVE_WINDOW_COUNT];
+
+	//! ADR-067 R3: which of @ref weave_win are live window objects and which one
+	//! this client's calls act on. `current` is this client's own thread's; the
+	//! rest changes under render_mutex. All zero = the implicit window only.
+	struct comp_weave_window_table weave_tab;
+	//! ADR-067 R3: slot of the window whose display processor makes this
+	//! session's lens calls: the oldest live window object that has one. 0
+	//! without window objects. Written under render_mutex.
+	std::atomic<uint32_t> weave_carrier{0};
+	//! ADR-067: slot of the window whose display processor answers for the
+	//! session's viewer (svc_win_eye_lead). 0 = none picked. Under render_mutex.
+	uint32_t weave_eye_lead{0};
+	//! ADR-067: the same as svc_weave_window::obj_eye_cross for this session's
+	//! locates without a window. Under render_mutex.
+	struct svc_eye_cross_state eye_cross{};
+	//! ADR-067: the reasons a window object was refused that were already
+	//! logged (comp_weave_create_refusal_log_due). The client's own IPC thread.
+	uint32_t weave_create_refused_seen{0};
+	//! ADR-067 R3: the display processor the session's union mask stands on
+	//! (NULL = none), the key of the union rastered last, and the union itself
+	//! (scratch, too large for a stack). render_mutex.
+	struct xrt_display_processor_d3d11 *weave_union_dp;
+	uint64_t weave_union_key;
+	struct comp_weave_union weave_union;
 
 	//! True if the client's atlas content is Y-flipped (GL clients)
 	bool atlas_flip_y;
@@ -1917,6 +2226,12 @@ struct d3d11_service_compositor
 	//! 3D -> 2D -> 3D on every focus trade. See pipeline_apply_deferred_rearm.
 	std::atomic<int64_t> rearm_hw2d_due_ns{0};
 
+	//! A re-armed wish is still in `pending_*`: this client was replacing its
+	//! own display processor (@ref weave_dp_mutex) when the render thread came to
+	//! apply it. Retried every tick while the client holds the panel. Render
+	//! thread only.
+	bool rearm_apply_owed = false;
+
 	//! #815: the app's standing HARDWARE override, latched from the last
 	//! xrRequestDisplayModeDXR this client made. -1 = none / 0 = 2D / 1 = 3D.
 	//!
@@ -2028,8 +2343,6 @@ struct d3d11_service_compositor
 	 * so the term never fires there.
 	 */
 	ID3D11Device *wish_mask_device;
-	struct xrt_rect wish_rects[XRT_MAX_LAYERS]; //!< last rasterized ON (3D) rects (dirty check)
-	uint32_t wish_rect_count;
 	uint64_t zone_publish_seq;  //!< mask content generation (bumped per re-raster)
 	bool zone_published;        //!< a mask is live at the DP (clear on non-zones frames / teardown)
 	bool zone_mask_dp_rejected; //!< DP rejected the publish — tier-1 hardware request owns the panel
@@ -2055,44 +2368,6 @@ struct d3d11_service_compositor
 	//! meaningful with `zone_published`. Under render_mutex.
 	bool wish_flat = false;
 
-	/*
-	 * ── XR_DXR_weave v8 (browser#88): per-region hardware wish on the weave
-	 *    path. Reuses everything above — the raster, the staged SRV, the publish
-	 *    channel — and only adds the SUBTRACTIVE (flat) half plus the mask-
-	 *    resolution bookkeeping the per-scroll-frame re-raster needs. ──
-	 */
-
-	//! Last rasterized FLAT (physically-2D) rects: wish = union(ON) - union(flat).
-	//! Dirty-tracked alongside wish_rects — a scroll changes only this list.
-	//! Sized for BOTH sources at once (@ref WEAVE_WISH_MAX_FLAT_RECTS) so a client
-	//! using its full per-submit and sticky budgets never has flat rects silently
-	//! dropped — dropping one leaves that region 3D, which is the safe direction
-	//! but still not what the caller asked for.
-	struct xrt_rect wish_flat_rects[WEAVE_WISH_MAX_FLAT_RECTS];
-	uint32_t wish_flat_rect_count;
-
-	//! STICKY screen-space flat regions (xrWeaveSetScreenFlatRegionsDXR).
-	//! ABSOLUTE PHYSICAL SCREEN px, latched until the next call — converted to
-	//! window-relative and merged into the flat list at raster time.
-	struct xrt_rect weave_screen_flat_rects[IPC_WEAVE_SET_SCREEN_FLAT_RECTS_MAX];
-	uint32_t weave_screen_flat_rect_count;
-	//! #939: while os_monotonic < this, the sticky latch above is NOT merged into
-	//! the published wish. Set by pipeline_rearm_focus_wish when this slot regains
-	//! the panel — a latch it carries at that moment was set while another
-	//! client's window covered it (the browser flattens the whole panel when its
-	//! tab is occluded) and the client re-evaluates ~300 ms after it is uncovered,
-	//! but its first submits publish the stale whole-panel flat and the vendor
-	//! evaluates that to a 2D verdict. Cleared by the client's next
-	//! xrWeaveSetScreenFlatRegionsDXR, or by expiry. 0 = none.
-	int64_t weave_screen_flat_suspended_until_ns;
-
-	//! Window dims the cached raster was SCALED FROM. The mask is published at
-	//! the DP's preferred resolution, not the window's, so a resize changes the
-	//! scale factors while leaving the raw rects identical — without this the
-	//! dirty check would miss it.
-	uint32_t wish_win_w;
-	uint32_t wish_win_h;
-
 	//! Cached @ref xrt_dp_local_zone_caps. get_local_zone_caps is a vtable call
 	//! into the vendor, so it is taken ONCE per client (first publish) and never
 	//! per submit.
@@ -2111,6 +2386,200 @@ struct d3d11_service_compositor
 	//! XR_DXR_cursor_depth v7 over IPC (ADR-046 Amendment 3 point 6).
 	struct svc_client_cursor_measure cursor_measure;
 };
+
+/*!
+ * The weave window client @p c's own calls act on NOW: its implicit window, or
+ * the window object it selected last (XR_DXR_weave v27, ADR-067). For the
+ * client's own IPC thread. Never NULL for a non-NULL @p c.
+ */
+static inline struct svc_weave_window *
+svc_win_cur(struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[c->weave_tab.current];
+}
+
+//! @copydoc svc_win_cur
+static inline const struct svc_weave_window *
+svc_win_cur(const struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[c->weave_tab.current];
+}
+
+/*!
+ * ADR-067 R3: the window that stands for client @p c wherever one window has to
+ * (the lens, the presenter, the panel lease): its implicit window, or for a
+ * session with window objects the oldest live one that has a display processor.
+ * For the render thread and other clients, under render_mutex.
+ */
+static inline struct svc_weave_window *
+svc_win_lead(struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[c->weave_carrier.load(std::memory_order_acquire)];
+}
+
+//! @copydoc svc_win_lead
+static inline const struct svc_weave_window *
+svc_win_lead(const struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[c->weave_carrier.load(std::memory_order_acquire)];
+}
+
+/*!
+ * ADR-067 R3: the client's weave-idle state (weave_idle_released,
+ * weave_idle_rebind_panel) is one per client, whatever windows it has. It lives
+ * in the implicit slot.
+ */
+static inline struct svc_weave_window *
+svc_win_idle(struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT];
+}
+
+//! ADR-067 R3: is slot @p i of @p c in use: the implicit window, or a live window object?
+static inline bool
+svc_win_slot_used(const struct d3d11_service_compositor *c, uint32_t i)
+{
+	return i == COMP_WEAVE_WINDOW_IMPLICIT || c->weave_tab.id[i] != 0;
+}
+
+//! ADR-067 R3: is @p ww a window object of @p c (false: its implicit window)?
+static inline bool
+svc_win_is_object(const struct d3d11_service_compositor *c, const struct svc_weave_window *ww)
+{
+	return ww != &c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT];
+}
+
+/*
+ * ADR-067 R3: the OS windows that are live weave window objects, in any
+ * session. Read without a lock by a sibling session's display-mode request
+ * (service_apply_pending_mode), so it is a flat list of atomics: room for every
+ * client's every window.
+ */
+static std::atomic<HWND> s_svc_object_hwnds[256];
+
+//! Add (@p live) or remove one entry for @p h.
+static inline void
+svc_object_hwnd_note(HWND h, bool live)
+{
+	for (auto &e : s_svc_object_hwnds) {
+		HWND expected = live ? nullptr : h;
+		if (e.compare_exchange_strong(expected, live ? h : nullptr)) {
+			return;
+		}
+	}
+}
+
+//! Is @p h the OS window of a live weave window object of any session?
+static inline bool
+svc_object_hwnd_is_live(HWND h)
+{
+	if (h == nullptr) {
+		return false;
+	}
+	for (auto &e : s_svc_object_hwnds) {
+		if (e.load(std::memory_order_acquire) == h) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*!
+ * ADR-067: the window whose display processor answers when client @p c as a
+ * whole asks for its viewer: the oldest that is woven now and has one, staying
+ * put while that window is woven (comp_weave_eye_lead_pick). With no woven
+ * window, and without window objects, it is svc_win_lead as before. Apart from
+ * svc_win_lead (lens calls, presenter, lease) and from the writer of a screen's
+ * mask on purpose. Caller holds render_mutex.
+ */
+static inline struct svc_weave_window *
+svc_win_eye_lead(struct d3d11_service_compositor *c)
+{
+	const uint32_t fallback = c->weave_carrier.load(std::memory_order_acquire);
+	if (!comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		c->weave_eye_lead = 0;
+		return &c->weave_win[fallback];
+	}
+	struct comp_weave_eye_lead_slot slots[COMP_WEAVE_WINDOW_SLOTS] = {};
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		const struct svc_weave_window *ww = &c->weave_win[i];
+		slots[i].live = c->weave_tab.id[i] != 0;
+		slots[i].dp_ready = ww->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY;
+		slots[i].woven = (ww->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+		slots[i].born = c->weave_tab.born[i];
+	}
+	const uint32_t pick = comp_weave_eye_lead_pick(slots, COMP_WEAVE_WINDOW_SLOTS, c->weave_eye_lead, fallback);
+	if (pick != c->weave_eye_lead) {
+		c->weave_eye_lead = pick;
+		U_LOG_W("[weave_tracking] '%s': the session's viewer is read from window=0x%llx (%s)", c->slot_app_name,
+		        (unsigned long long)(uintptr_t)c->weave_win[pick].weave_hwnd,
+		        slots[pick].woven ? "woven" : "no window is woven");
+	}
+	return &c->weave_win[pick];
+}
+
+/*!
+ * ADR-067 R3: choose the window that makes the session's lens calls. One
+ * writer: no other window's display processor is given a lens call. Caller
+ * holds render_mutex.
+ */
+static inline void
+svc_objects_pick_carrier(struct d3d11_service_compositor *c, uint32_t skip_slot)
+{
+	// @p skip_slot: a window that is about to lose its display processor (0 = none).
+	uint32_t pick = c->weave_tab.lead;
+	uint64_t born = 0;
+	bool have = false;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (c->weave_tab.id[i] == 0 || i == skip_slot ||
+		    c->weave_win[i].obj_dp.load(std::memory_order_acquire) != COMP_WEAVE_WINDOW_DP_READY) {
+			continue;
+		}
+		if (!have || c->weave_tab.born[i] < born) {
+			have = true;
+			born = c->weave_tab.born[i];
+			pick = i;
+		}
+	}
+	c->weave_carrier.store(pick, std::memory_order_release);
+}
+
+/*!
+ * ADR-067 R3: a window object's display processor @p dp is about to be
+ * destroyed. If the session's mask stands on it, the mask goes first, and
+ * nothing remembers the pointer. Caller holds render_mutex.
+ */
+static inline void
+svc_objects_dp_going_away(struct d3d11_service_compositor *c, struct xrt_display_processor_d3d11 *dp)
+{
+	if (dp == nullptr) {
+		return;
+	}
+	if (c->weave_union_dp == dp) {
+		if (c->zone_published) {
+			xrt_display_processor_d3d11_clear_local_zone_mask(dp);
+			c->zone_published = false;
+			comp_wish_replay_disarm(&c->wish_replay);
+			c->wish_watchdog_submits = 0;
+			c->wish_watchdog_armed = false;
+		}
+		c->weave_union_dp = nullptr;
+		c->weave_union_key = 0;
+	}
+	struct xrt_display_processor_d3d11 *asked = dp;
+	(void)c->weave_asked_3d_dp.compare_exchange_strong(asked, nullptr);
+}
+
+//! ADR-067 R2: window @p index of client @p c, or NULL when it has none there.
+static inline struct svc_weave_window *
+svc_client_weave_window(struct d3d11_service_compositor *c, uint32_t index)
+{
+	return (c != nullptr && index < SVC_WEAVE_WINDOW_COUNT) ? &c->weave_win[index] : nullptr;
+}
+
+//! ADR-067 R3: every window object of a client goes with its compositor.
+static void
+svc_objects_destroy_all(struct d3d11_service_system *sys, struct d3d11_service_compositor *c);
 
 /*!
  * D3D11 service compositor semaphore (timeline fence).
@@ -2256,7 +2725,14 @@ struct ws_command
 	bool mode_want_3d;        //!< hardware state to request
 	bool mode_skip_dp;        //!< don't touch the DP (vendor already moved / a zone wish drives it)
 	const char *mode_tag;     //!< string literal only — the log tag
-	                          /*! @} */
+	//! browser-pvt#473: `xc` needed the panel lease to queue this, so the lease
+	//! is checked again when it is applied (comp_mode_lease_policy.h).
+	bool mode_lease_required;
+	//! What the client asked for, for the denial event if it is dropped then.
+	//! 0xFFFFFFFF / -1 = not a client request, no event.
+	uint32_t mode_req_content;
+	int mode_req_hw;
+	/*! @} */
 };
 
 //! Ring capacity. Drain runs at render cadence (~70 Hz) and the only
@@ -2505,6 +2981,10 @@ struct d3d11_service_system
 	//! True when display is in 3D mode (weaver active). False = 2D passthrough.
 	bool hardware_display_3d;
 
+	//! ADR-067 R3: the user's 2D/3D key last switched the display to 2D. Not
+	//! "the display is in 2D": it starts there, and that holds nobody.
+	std::atomic<bool> user_display_2d{false};
+
 	//! Workspace mode: multi-compositor with shared window for all clients.
 	//! Read from base.info.workspace_mode on first client connect.
 	//!
@@ -2596,6 +3076,44 @@ struct d3d11_service_system
 	//! Timestamp of last workspace render (monotonic ns). Used to throttle renders
 	//! to ~1 per VSync, reducing torn-atlas reads from concurrent client blits.
 	uint64_t last_workspace_render_ns;
+
+	/*!
+	 * @name ADR-067 R4 - one desktop tracker for every woven window object.
+	 *
+	 * Made with the first window object, so only with DXR_WEAVE_MULTI_WINDOW
+	 * on. It knows which part of each window object other windows cover and
+	 * holds one 3D-area mask per screen. The two atomics are read by a
+	 * client's submit with nothing held; the rest is under render_mutex.
+	 * @{
+	 */
+	std::atomic<struct u_weave_desktop_win32 *> weave_desk{nullptr};
+	//! The screen whose mask the window objects' display processors are handed.
+	//! 0 = not known: sessions then publish their own mask, as before R4.
+	std::atomic<uint64_t> weave_desk_screen{0};
+	std::atomic<uint64_t> weave_desk_next_owner{1};
+	//! That screen's mask as last uploaded, on @ref weave_desk_device.
+	wil::com_ptr<ID3D11Texture2D> weave_desk_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_desk_srv;
+	ID3D11Device *weave_desk_device{nullptr};
+	uint32_t weave_desk_w{0};
+	uint32_t weave_desk_h{0};
+	uint64_t weave_desk_seq{0}; //!< the tracker's generation in the texture; 0 = none
+	struct u_wv_rect weave_desk_rect
+	{
+	}; //!< the screen, desktop px
+	std::vector<uint8_t> weave_desk_buf;
+	//! DXR_WEAVE_MASK_LOG: the state the last [weave_mask] line spoke for, when
+	//! it was written, and whether the tracker was asked to come back for a
+	//! state that had to wait. Guarded by render_mutex.
+	uint32_t weave_desk_div{0};
+	bool weave_desk_log_written{false};
+	bool weave_desk_log_any{false};
+	uint64_t weave_desk_log_seq{0};
+	HWND weave_desk_log_writer{nullptr};
+	int64_t weave_desk_log_ns{0};
+	bool weave_desk_log_waiting{false};
+	std::vector<uint8_t> weave_desk_log_scratch;
+	/*! @} */
 
 	/*!
 	 * @name Phase 3 — `[RENDER]` diagnostic.
@@ -3723,6 +4241,18 @@ service_ws_cmd_submit(struct d3d11_service_system *sys, const struct ws_command 
 	service_ws_cmd_apply(sys, cmd);
 }
 
+static struct comp_mode_transition_key
+ws_cmd_mode_key(const struct ws_command *cmd)
+{
+	struct comp_mode_transition_key k = {};
+	k.requester = cmd->xc;
+	k.target_idx = cmd->mode_target_idx;
+	k.want_3d = cmd->mode_want_3d;
+	k.skip_dp = cmd->mode_skip_dp;
+	k.lease_required = cmd->mode_lease_required;
+	return k;
+}
+
 static bool
 service_ws_cmd_push(struct d3d11_service_system *sys, const struct ws_command *cmd)
 {
@@ -3760,12 +4290,24 @@ service_ws_cmd_push(struct d3d11_service_system *sys, const struct ws_command *c
 	// the render thread drains, and re-asserting the same target is pure
 	// vendor-SDK churn — each one is a synchronous lens hint.
 	if (cmd->type == WS_CMD_MODE_TRANSITION) {
-		for (uint32_t i = 0; i < sys->ws_cmd_count; i++) {
-			const struct ws_command *q = &sys->ws_cmd_ring[(sys->ws_cmd_head + i) % WS_CMD_QUEUE_CAP];
-			if (q->type == WS_CMD_MODE_TRANSITION && q->mode_target_idx == cmd->mode_target_idx &&
-			    q->mode_want_3d == cmd->mode_want_3d && q->mode_skip_dp == cmd->mode_skip_dp) {
+		// Only the NEWEST queued transition counts (browser-pvt#473): merging
+		// into an older one put this request in front of an opposite one queued
+		// in between. The rule is comp_mode_transition_merge().
+		for (uint32_t i = sys->ws_cmd_count; i-- > 0;) {
+			struct ws_command *q = &sys->ws_cmd_ring[(sys->ws_cmd_head + i) % WS_CMD_QUEUE_CAP];
+			if (q->type != WS_CMD_MODE_TRANSITION) {
+				continue;
+			}
+			const struct comp_mode_transition_key newest = ws_cmd_mode_key(q);
+			const struct comp_mode_transition_key next = ws_cmd_mode_key(cmd);
+			const enum comp_mode_merge merge = comp_mode_transition_merge(&newest, &next);
+			if (merge == COMP_MODE_MERGE_KEEP_UNCONDITIONAL) {
+				q->mode_lease_required = false;
+			}
+			if (merge != COMP_MODE_MERGE_NONE) {
 				return true; // already queued — nothing to add
 			}
+			break;
 		}
 	}
 
@@ -4454,7 +4996,7 @@ svc_presenter_segments(const struct d3d11_service_compositor *c)
 		return nullptr;
 	}
 	if (c->presenter == PRESENTER_SELF) {
-		return c->weave_segs;
+		return svc_win_lead(c)->weave_segs;
 	}
 	return svc_kind_shows_app_window(c->presenter) ? c->segments : nullptr;
 }
@@ -6087,7 +6629,7 @@ apply_mode_transition(struct d3d11_service_system *sys,
 static inline bool
 client_is_present_owner(const struct d3d11_service_compositor *c)
 {
-	return comp_client_is_present_owner(c->declared_present_owner, c->render.weave_hwnd != nullptr);
+	return comp_client_is_present_owner(c->declared_present_owner, svc_win_lead(c)->weave_hwnd != nullptr);
 }
 
 /*!
@@ -6359,8 +6901,8 @@ svc_client_wants_ingest_dp(struct d3d11_service_system *sys, struct d3d11_servic
 static inline struct xrt_display_processor_d3d11 *
 svc_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
 {
-	if (c != nullptr && c->render.weave_dp != nullptr && !service_device_removed(sys)) {
-		return c->render.weave_dp;
+	if (c != nullptr && svc_win_lead(c)->weave_dp != nullptr && !service_device_removed(sys)) {
+		return svc_win_lead(c)->weave_dp;
 	}
 	return panel_dp(sys, c);
 }
@@ -6391,7 +6933,7 @@ svc_weave_dp_device_ok(struct d3d11_service_system *sys,
 	if (sys == nullptr || dp == nullptr || !sys->split_active) {
 		return true; // both halves are the app device while the split is off
 	}
-	if (c != nullptr && dp == c->render.weave_dp) {
+	if (c != nullptr && dp == svc_win_cur(c)->weave_dp) {
 		return true; // built on sys->device by construction
 	}
 	struct d3d11_multi_compositor *mc = sys->multi_comp;
@@ -6441,19 +6983,21 @@ svc_weave_windowless_enabled(void)
  * itself (its own pin stands) or nothing was offered. Client thread.
  */
 static void
-svc_weave_activate_offered_screens(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+svc_weave_activate_offered_screens(struct d3d11_service_system *sys,
+                                   struct d3d11_service_compositor *c,
+                                   struct svc_weave_window *ww)
 {
-	if (c == nullptr || !c->render.weave_dp_windowless) {
+	if (c == nullptr || !ww->weave_dp_windowless) {
 		return;
 	}
 	struct xrt_screen_list *list = nullptr;
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		if (c->seg_screens != nullptr || c->weave_offered_screens == nullptr) {
+		if (c->seg_screens != nullptr || ww->weave_offered_screens == nullptr) {
 			return;
 		}
-		list = c->weave_offered_screens;
-		c->weave_offered_screens = nullptr;
+		list = ww->weave_offered_screens;
+		ww->weave_offered_screens = nullptr;
 	}
 	U_LOG_W(
 	    "ADR-060 R2: windowless present-owner %p — segmenting its window per screen (%u screens; a 2D "
@@ -6482,7 +7026,9 @@ svc_weave_activate_offered_screens(struct d3d11_service_system *sys, struct d3d1
  * @return the DP, or NULL ⟹ the caller makes the window-bound one as before.
  */
 static struct xrt_display_processor_d3d11 *
-svc_make_windowless_weave_dp(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+svc_make_windowless_weave_dp(struct d3d11_service_system *sys,
+                             struct d3d11_service_compositor *c,
+                             struct svc_weave_window *ww)
 {
 	if (!svc_weave_windowless_enabled()) {
 		return nullptr;
@@ -6532,8 +7078,8 @@ svc_make_windowless_weave_dp(struct d3d11_service_system *sys, struct d3d11_serv
 		xrt_display_processor_d3d11_destroy(&dp);
 		return nullptr;
 	}
-	c->render.weave_dp_screen_x = e->screen_left;
-	c->render.weave_dp_screen_y = e->screen_top;
+	ww->weave_dp_screen_x = e->screen_left;
+	ww->weave_dp_screen_y = e->screen_top;
 	return dp;
 }
 
@@ -6555,31 +7101,31 @@ svc_seg_window_rect(HWND hwnd, struct comp_seg_rect *out);
 static void
 svc_weave_push_present_origin(struct d3d11_service_compositor *c, struct xrt_display_processor_d3d11 *dp, HWND wnd)
 {
-	if (c == nullptr || dp == nullptr || dp != c->render.weave_dp || !c->render.weave_dp_windowless) {
+	if (c == nullptr || dp == nullptr || dp != svc_win_cur(c)->weave_dp || !svc_win_cur(c)->weave_dp_windowless) {
 		return;
 	}
 	struct comp_seg_rect win = {};
 	if (!svc_seg_window_rect(wnd, &win)) {
 		return; // the window is gone or zero-sized: keep the last origin
 	}
-	const int32_t x = win.x - c->render.weave_dp_screen_x;
-	const int32_t y = win.y - c->render.weave_dp_screen_y;
+	const int32_t x = win.x - svc_win_cur(c)->weave_dp_screen_x;
+	const int32_t y = win.y - svc_win_cur(c)->weave_dp_screen_y;
 	xrt_display_processor_d3d11_set_present_origin(dp, x, y);
 	// R3: what this weave was phased for, latched once the submit is accepted.
-	c->render.weave_origin_pending = true;
-	c->render.weave_origin_pending_x = win.x;
-	c->render.weave_origin_pending_y = win.y;
-	if (!c->render.weave_dp_origin_valid) {
+	svc_win_cur(c)->weave_origin_pending = true;
+	svc_win_cur(c)->weave_origin_pending_x = win.x;
+	svc_win_cur(c)->weave_origin_pending_y = win.y;
+	if (!svc_win_cur(c)->weave_dp_origin_valid) {
 		U_LOG_W(
 		    "ADR-060 R2: windowless weave DP phased from present origin (%d,%d) — window %p at (%d,%d), "
 		    "screen at (%d,%d)",
-		    x, y, (void *)wnd, win.x, win.y, c->render.weave_dp_screen_x, c->render.weave_dp_screen_y);
-	} else if (x != c->render.weave_dp_origin_x || y != c->render.weave_dp_origin_y) {
+		    x, y, (void *)wnd, win.x, win.y, svc_win_cur(c)->weave_dp_screen_x, svc_win_cur(c)->weave_dp_screen_y);
+	} else if (x != svc_win_cur(c)->weave_dp_origin_x || y != svc_win_cur(c)->weave_dp_origin_y) {
 		U_LOG_I("ADR-060 R2: present origin -> (%d,%d)", x, y);
 	}
-	c->render.weave_dp_origin_valid = true;
-	c->render.weave_dp_origin_x = x;
-	c->render.weave_dp_origin_y = y;
+	svc_win_cur(c)->weave_dp_origin_valid = true;
+	svc_win_cur(c)->weave_dp_origin_x = x;
+	svc_win_cur(c)->weave_dp_origin_y = y;
 }
 
 //! Defined with the eye queries.
@@ -6606,46 +7152,49 @@ svc_conv_eyes_retire(const struct xrt_display_processor_d3d11 *dp);
  * client rebinds to a different window.
  */
 static void
-svc_ensure_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+svc_ensure_client_weave_dp(struct d3d11_service_system *sys,
+                           struct d3d11_service_compositor *c,
+                           struct svc_weave_window *ww,
+                           bool on_client_thread)
 {
 	if (!svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys)) {
 		return;
 	}
 	// Weave-idle release: the render thread may free weave_dp when this client
 	// stops weaving; hold it off for the whole check-or-create below.
-	std::lock_guard<std::mutex> weave_dp_guard(c->weave_dp_mutex);
+	std::lock_guard<std::mutex> weave_dp_guard(ww->weave_dp_mutex);
 
-	HWND hwnd = c->render.weave_hwnd != nullptr ? c->render.weave_hwnd : c->render.hwnd;
+	HWND hwnd = ww->weave_hwnd != nullptr ? ww->weave_hwnd : c->render.hwnd;
 	if (hwnd == nullptr || !IsWindow(hwnd)) {
 		return; // no window yet — the bind has not happened; retry next submit
 	}
-	if (c->render.weave_dp != nullptr) {
-		if (c->render.weave_dp_hwnd == hwnd) {
+	if (ww->weave_dp != nullptr) {
+		if (ww->weave_dp_hwnd == hwnd) {
 			return; // already ours, on the right window
 		}
-		if (c->render.weave_dp_windowless) {
+		if (ww->weave_dp_windowless) {
 			// ADR-060 R2: a windowless DP holds no window, so a rebind is just a
 			// new window to read the origin from — no destroy, no vendor call.
 			U_LOG_W(
 			    "ADR-060 R2: client window moved %p -> %p — the windowless weave DP follows it in place",
-			    (void *)c->render.weave_dp_hwnd, (void *)hwnd);
-			c->render.weave_dp_hwnd = hwnd;
-			c->render.weave_dp_origin_valid = false;
+			    (void *)ww->weave_dp_hwnd, (void *)hwnd);
+			ww->weave_dp_hwnd = hwnd;
+			ww->weave_dp_origin_valid = false;
 			return;
 		}
 		// Rebound to a different window: one weaver per HWND means destroy
 		// before recreate, never two live against the same client.
 		U_LOG_W("#1172 weave DP: client window moved %p -> %p — recreating its ingest DP",
-		        (void *)c->render.weave_dp_hwnd, (void *)hwnd);
-		svc_conv_eyes_retire(c->render.weave_dp); // it may have answered eye queries (#3100)
-		xrt_display_processor_d3d11_destroy(&c->render.weave_dp);
+		        (void *)ww->weave_dp_hwnd, (void *)hwnd);
+		svc_conv_eyes_retire(ww->weave_dp); // it may have answered eye queries (#3100)
+		xrt_display_processor_d3d11_destroy(&ww->weave_dp);
 		c->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
-		c->render.weave_dp_hwnd = nullptr;
-		c->render.weave_dp_refused = false;
-		c->render.weave_dp_windowless = false;
-		c->render.weave_dp_origin_valid = false;
+		ww->weave_dp_hwnd = nullptr;
+		ww->weave_dp_refused = false;
+		ww->weave_dp_windowless = false;
+		ww->weave_dp_origin_valid = false;
 	}
-	if (c->render.weave_dp_refused) {
+	if (ww->weave_dp_refused) {
 		return;
 	}
 
@@ -6675,7 +7224,7 @@ svc_ensure_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_servic
 	}
 
 	if (dxr_test_weave_ingest_dp_arm() == 2) {
-		c->render.weave_dp_refused = true;
+		ww->weave_dp_refused = true;
 		U_LOG_W(
 		    "DXR_TEST_FORCE_WEAVE_INGEST_DP=2: refusing this client's ingest DP (test) — the weave "
 		    "must now be SKIPPED, not run on the panel DP");
@@ -6683,35 +7232,39 @@ svc_ensure_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_servic
 	}
 
 	// ADR-060 R2: a DP that needs no window, when the plug-in can make one.
-	c->render.weave_dp = svc_make_windowless_weave_dp(sys, c);
-	if (c->render.weave_dp != nullptr) {
-		c->render.weave_dp_windowless = true;
-		c->render.weave_dp_origin_valid = false;
-		c->render.weave_dp_hwnd = hwnd;
-		c->render.weave_dp_client_presents = -1;
-		c->render.weave_dp_encoding = -1;
-		(void)xrt_display_processor_d3d11_set_transparent_background(c->render.weave_dp, true, true);
+	ww->weave_dp = svc_make_windowless_weave_dp(sys, c, ww);
+	if (ww->weave_dp != nullptr) {
+		ww->weave_dp_windowless = true;
+		ww->weave_dp_origin_valid = false;
+		ww->weave_dp_hwnd = hwnd;
+		ww->weave_dp_client_presents = -1;
+		ww->weave_dp_encoding = -1;
+		(void)xrt_display_processor_d3d11_set_transparent_background(ww->weave_dp, true, true);
 		U_LOG_W(
 		    "[pipeline] this client weaves on its OWN WINDOWLESS display processor (ADR-060 R2: dp=%p, window "
 		    "%p read for its origin only, never handed to the vendor; device=%p)",
-		    (void *)c->render.weave_dp, (void *)hwnd, (void *)sys->device.get());
-		svc_weave_activate_offered_screens(sys, c);
+		    (void *)ww->weave_dp, (void *)hwnd, (void *)sys->device.get());
+		// ADR-067 R3: a client-side step; a window object's worker leaves it to the
+		// submit that finds the display processor ready.
+		if (on_client_thread) {
+			svc_weave_activate_offered_screens(sys, c, ww);
+		}
 		return;
 	}
 
 	void *dp_fac = comp_dp_factory_for_window(&sys->base.info, COMP_DP_PRIMARY_MONITOR, COMP_DP_API_D3D11);
 	if (dp_fac == nullptr) {
-		c->render.weave_dp_refused = true;
+		ww->weave_dp_refused = true;
 		U_LOG_W(
 		    "#1172 weave DP: no D3D11 display-processor factory — this client cannot weave while the "
 		    "panel DP is on the scanout device");
 		return;
 	}
 	auto factory = (xrt_dp_factory_d3d11_fn_t)dp_fac;
-	xrt_result_t dp_ret = factory(sys->device.get(), sys->context.get(), hwnd, &c->render.weave_dp);
-	if (dp_ret != XRT_SUCCESS || c->render.weave_dp == nullptr) {
-		c->render.weave_dp = nullptr;
-		c->render.weave_dp_refused = true;
+	xrt_result_t dp_ret = factory(sys->device.get(), sys->context.get(), hwnd, &ww->weave_dp);
+	if (dp_ret != XRT_SUCCESS || ww->weave_dp == nullptr) {
+		ww->weave_dp = nullptr;
+		ww->weave_dp_refused = true;
 		U_LOG_W(
 		    "#1172 weave DP: factory refused for hwnd=%p (error %d) — this client's weave will be "
 		    "SKIPPED rather than run on the scanout device",
@@ -6719,18 +7272,18 @@ svc_ensure_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_servic
 		return;
 	}
 
-	c->render.weave_dp_hwnd = hwnd;
-	c->render.weave_dp_windowless = false;
+	ww->weave_dp_hwnd = hwnd;
+	ww->weave_dp_windowless = false;
 	// #1016: a fresh DP's state is unknown; the weave sites assert both.
-	c->render.weave_dp_client_presents = -1;
-	c->render.weave_dp_encoding = -1;
+	ww->weave_dp_client_presents = -1;
+	ww->weave_dp_encoding = -1;
 	// Every ineligible presenter is client-presents by definition (that is WHY
 	// it is ineligible), so the alpha-gate policy is settled at create time.
-	(void)xrt_display_processor_d3d11_set_transparent_background(c->render.weave_dp, true, true);
+	(void)xrt_display_processor_d3d11_set_transparent_background(ww->weave_dp, true, true);
 	U_LOG_W(
 	    "[pipeline] this client weaves on its OWN display processor on the RENDER device "
 	    "(split=0 reason=%s dp=%p hwnd=%p device=%p)",
-	    COMP_SPLIT_REASON_WEAVE_ON_INGEST, (void *)c->render.weave_dp, (void *)hwnd, (void *)sys->device.get());
+	    COMP_SPLIT_REASON_WEAVE_ON_INGEST, (void *)ww->weave_dp, (void *)hwnd, (void *)sys->device.get());
 }
 
 /*!
@@ -6743,17 +7296,17 @@ svc_client_weave_dp_assert_state(struct d3d11_service_compositor *c,
                                  struct xrt_display_processor_d3d11 *dp,
                                  enum xrt_atlas_encoding encoding)
 {
-	if (c == nullptr || dp == nullptr || dp != c->render.weave_dp) {
+	if (c == nullptr || dp == nullptr || dp != svc_win_cur(c)->weave_dp) {
 		return; // the panel DP has its own asserters
 	}
-	if (c->render.weave_dp_client_presents != 1) {
+	if (svc_win_cur(c)->weave_dp_client_presents != 1) {
 		if (xrt_display_processor_d3d11_set_transparent_background(dp, true, true)) {
-			c->render.weave_dp_client_presents = 1;
+			svc_win_cur(c)->weave_dp_client_presents = 1;
 		}
 	}
-	if (c->render.weave_dp_encoding != (int)encoding) {
+	if (svc_win_cur(c)->weave_dp_encoding != (int)encoding) {
 		xrt_display_processor_d3d11_set_atlas_encoding(dp, encoding);
-		c->render.weave_dp_encoding = (int)encoding;
+		svc_win_cur(c)->weave_dp_encoding = (int)encoding;
 	}
 }
 
@@ -6769,7 +7322,9 @@ svc_client_weave_dp_assert_state(struct d3d11_service_compositor *c,
  * callers now ENQUEUE on the S3 ring and the drain at the top of
  * `multi_compositor_render` applies it, on the render thread, under the lock.
  *
- * Returns true when the transition was applied OR accepted for application.
+ * Returns true when the transition was applied OR accepted for application. One
+ * queued with @p lease_required may still be dropped at the drain, if the lease
+ * has moved by then; the client then gets the denial event.
  * Callers that latch a one-shot on the result (deferred-3D, zones tier-1) want
  * exactly that: the request is theirs, made once, whatever the DP later says.
  * The DP's verdict is no longer available synchronously — the lease and veto
@@ -6781,6 +7336,11 @@ svc_client_weave_dp_assert_state(struct d3d11_service_compositor *c,
  *
  * @param skip_dp pass no DP: the hardware is already where we want it (vendor
  *        follow) or a published zone wish owns the panel instead.
+ * @param lease_required the caller only got here because @p c holds the panel
+ *        lease. The lease can move before the drain, so it is checked again
+ *        there (browser-pvt#473).
+ * @param req_content, req_hw the client's own request, for the denial event if
+ *        that check drops it; the defaults mean "no event".
  */
 static bool
 service_request_mode_transition(struct d3d11_service_system *sys,
@@ -6788,7 +7348,10 @@ service_request_mode_transition(struct d3d11_service_system *sys,
                                 uint32_t target_idx,
                                 bool want_3d,
                                 bool skip_dp,
-                                const char *tag)
+                                const char *tag,
+                                bool lease_required = false,
+                                uint32_t req_content = 0xFFFFFFFFu,
+                                int req_hw = -1)
 {
 	if (sys == nullptr) {
 		return false;
@@ -6813,6 +7376,9 @@ service_request_mode_transition(struct d3d11_service_system *sys,
 	cmd.mode_want_3d = want_3d;
 	cmd.mode_skip_dp = skip_dp;
 	cmd.mode_tag = tag; // string literal — outlives the ring
+	cmd.mode_lease_required = lease_required;
+	cmd.mode_req_content = req_content;
+	cmd.mode_req_hw = req_hw;
 	service_ws_cmd_submit(sys, &cmd);
 	return true;
 }
@@ -8328,7 +8894,7 @@ weave_close_cached(HANDLE h, bool is_dxgi);
 
 //! XR_DXR_cursor_depth v8: drop the weave-rect cursor's held sprite.
 static void
-svc_weave_cursor_release_sprite(struct d3d11_client_render_resources *res)
+svc_weave_cursor_release_sprite(struct svc_weave_window *res)
 {
 	res->wc_sprite_srv.reset();
 	res->wc_sprite_srv_srgb.reset();
@@ -8445,10 +9011,89 @@ static void
 svc_conv_eyes_retire(const struct xrt_display_processor_d3d11 *dp);
 
 /*!
+ * Release what a weave window owns: its display processor, output and fence,
+ * inputs, scratch, overlay and cursor carriers (ADR-067 R3: moved out of
+ * fini_client_render_resources, statements unchanged, so that a window object
+ * can go while its client stays). No lens call: the lens is the session's.
+ */
+static void
+svc_weave_window_fini(struct svc_weave_window *ww)
+{
+	/*
+	 * #1172 — LIFECYCLE. This client's own ingest-device DP dies WITH the
+	 * client, and nothing else moves: no `request_display_mode` (the panel's
+	 * lens belongs to the panel DP, and yanking it to 2D because a browser
+	 * closed would be a regression for every other client), no panel-DP retire,
+	 * no split state change. The split was decided once at system create and
+	 * stays exactly where it is — a present-owner connecting or disconnecting
+	 * is not a Stage A input, which is the whole point of putting the DP here
+	 * instead of refusing the split.
+	 */
+	svc_conv_eyes_retire(ww->weave_dp);
+	xrt_display_processor_d3d11_destroy(&ww->weave_dp);
+	ww->weave_dp_hwnd = nullptr;
+	ww->weave_dp_refused = false;
+	ww->weave_dp_client_presents = -1;
+	ww->weave_dp_encoding = -1;
+	ww->weave_dp_windowless = false;
+	ww->weave_dp_origin_valid = false;
+
+	// #625 weave service: close the source NT handles + release resources.
+	if (ww->weave_output_handle != nullptr) {
+		CloseHandle(ww->weave_output_handle);
+		ww->weave_output_handle = nullptr;
+	}
+	if (ww->weave_fence_handle != nullptr) {
+		CloseHandle(ww->weave_fence_handle);
+		ww->weave_fence_handle = nullptr;
+	}
+	ww->weave_output_rtv.reset();
+	ww->weave_output_texture.reset();
+	ww->weave_fence.reset();
+	ww->weave_sbs_srv.reset();
+	ww->weave_sbs_rtv.reset();
+	ww->weave_sbs_tex.reset();
+	weave_close_cached(ww->weave_input_handle_cached, ww->weave_input_cached_is_dxgi);
+	ww->weave_input_handle_cached = nullptr;
+	ww->weave_input_km.reset();
+	ww->weave_input_srv.reset();
+	ww->weave_input_tex.reset();
+	for (uint32_t i = 0; i < WEAVE_IN_RING_MAX; i++) {
+		weave_close_cached(ww->weave_in_ring_handle[i], ww->weave_in_ring_is_dxgi[i]);
+		ww->weave_in_ring_handle[i] = nullptr;
+		ww->weave_in_ring_srv[i].reset();
+		ww->weave_in_ring_tex[i].reset();
+	}
+	// #1058: the frame-boundary state keys off handle VALUES, which the OS
+	// recycles — never let a reconnecting client inherit a dead client's set.
+	ww->weave_saw_frame_first = false;
+	ww->weave_gen_count = 0;
+	ww->lift_rect_count = 0;
+	ww->weave_crop_rtv.reset();
+	// XR_DXR_cursor_depth v8: the weave-rect cursor's sprite and staged carrier.
+	svc_weave_cursor_release_sprite(ww);
+	if (ww->wc_tex_handle != nullptr) {
+		weave_close_cached(ww->wc_tex_handle, ww->wc_tex_is_dxgi);
+		ww->wc_tex_handle = nullptr;
+	}
+	ww->wc_req_next_valid = false;
+	ww->wc_out = {};
+	ww->wc_state = {};
+	for (auto &m : ww->wc_memo) {
+		m = {};
+	}
+	weave_close_cached(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi);
+	ww->weave_overlay_handle_cached = nullptr;
+	ww->weave_overlay_km.reset();
+	ww->weave_overlay_srv.reset();
+	ww->weave_overlay_tex.reset();
+}
+
+/*!
  * Clean up per-client render resources.
  */
 static void
-fini_client_render_resources(struct d3d11_client_render_resources *res)
+fini_client_render_resources(struct d3d11_client_render_resources *res, struct svc_weave_window *ww)
 {
 	if (res == nullptr) {
 		return;
@@ -8460,30 +9105,14 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 
 	// Auto-switch to 2D mode before destroying display processor
 	if (res->display_processor != nullptr) {
-		DP_REQUEST_DISPLAY_MODE(
-		    res->display_processor, false);
+		DP_REQUEST_DISPLAY_MODE(res->display_processor, false);
 		svc_conv_eyes_retire(res->display_processor);
 	}
 	xrt_display_processor_d3d11_destroy(&res->display_processor);
 
-	/*
-	 * #1172 — LIFECYCLE. This client's own ingest-device DP dies WITH the
-	 * client, and nothing else moves: no `request_display_mode` (the panel's
-	 * lens belongs to the panel DP, and yanking it to 2D because a browser
-	 * closed would be a regression for every other client), no panel-DP retire,
-	 * no split state change. The split was decided once at system create and
-	 * stays exactly where it is — a present-owner connecting or disconnecting
-	 * is not a Stage A input, which is the whole point of putting the DP here
-	 * instead of refusing the split.
-	 */
-	svc_conv_eyes_retire(res->weave_dp);
-	xrt_display_processor_d3d11_destroy(&res->weave_dp);
-	res->weave_dp_hwnd = nullptr;
-	res->weave_dp_refused = false;
-	res->weave_dp_client_presents = -1;
-	res->weave_dp_encoding = -1;
-	res->weave_dp_windowless = false;
-	res->weave_dp_origin_valid = false;
+	// ADR-067 R3: everything the client's weave window owns, in one place, so a
+	// window object can be torn down alone.
+	svc_weave_window_fini(ww);
 
 	res->back_buffer_rtv.reset();
 	res->crop_srv.reset();
@@ -8538,33 +9167,6 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	res->transparent_weave_scratch_rtv.reset();
 	res->transparent_weave_scratch.reset();
 	res->transparent_output_texture.reset();
-
-	// #625 weave service: close the source NT handles + release resources.
-	if (res->weave_output_handle != nullptr) {
-		CloseHandle(res->weave_output_handle);
-		res->weave_output_handle = nullptr;
-	}
-	if (res->weave_fence_handle != nullptr) {
-		CloseHandle(res->weave_fence_handle);
-		res->weave_fence_handle = nullptr;
-	}
-	res->weave_output_rtv.reset();
-	res->weave_output_texture.reset();
-	res->weave_fence.reset();
-	res->weave_sbs_srv.reset();
-	res->weave_sbs_rtv.reset();
-	res->weave_sbs_tex.reset();
-	weave_close_cached(res->weave_input_handle_cached, res->weave_input_cached_is_dxgi);
-	res->weave_input_handle_cached = nullptr;
-	res->weave_input_km.reset();
-	res->weave_input_srv.reset();
-	res->weave_input_tex.reset();
-	for (uint32_t i = 0; i < WEAVE_IN_RING_MAX; i++) {
-		weave_close_cached(res->weave_in_ring_handle[i], res->weave_in_ring_is_dxgi[i]);
-		res->weave_in_ring_handle[i] = nullptr;
-		res->weave_in_ring_srv[i].reset();
-		res->weave_in_ring_tex[i].reset();
-	}
 	if (res->weave_in_fence_handle != nullptr) {
 		CloseHandle(res->weave_in_fence_handle);
 		res->weave_in_fence_handle = nullptr;
@@ -8572,30 +9174,7 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	res->weave_in_fence.reset();
 	res->weave_in_fence_value_next = 0;
 	res->weave_in_fence_value_last = 0;
-	// #1058: the frame-boundary state keys off handle VALUES, which the OS
-	// recycles — never let a reconnecting client inherit a dead client's set.
-	res->weave_saw_frame_first = false;
-	res->weave_gen_count = 0;
 	res->weave_legacy_warned = false;
-	res->lift_rect_count = 0;
-	res->weave_crop_rtv.reset();
-	// XR_DXR_cursor_depth v8: the weave-rect cursor's sprite and staged carrier.
-	svc_weave_cursor_release_sprite(res);
-	if (res->wc_tex_handle != nullptr) {
-		weave_close_cached(res->wc_tex_handle, res->wc_tex_is_dxgi);
-		res->wc_tex_handle = nullptr;
-	}
-	res->wc_req_next_valid = false;
-	res->wc_out = {};
-	res->wc_state = {};
-	for (auto &m : res->wc_memo) {
-		m = {};
-	}
-	weave_close_cached(res->weave_overlay_handle_cached, res->weave_overlay_cached_is_dxgi);
-	res->weave_overlay_handle_cached = nullptr;
-	res->weave_overlay_km.reset();
-	res->weave_overlay_srv.reset();
-	res->weave_overlay_tex.reset();
 
 	// #964: the APP_HWND presenter's frame-latency waitable (owned handle). The
 	// pacer was told when the client was unregistered.
@@ -8787,6 +9366,8 @@ svc_transparent_output_resize(struct d3d11_service_system *sys,
  * @param res Output render resources struct
  * @param c   Owning compositor — receives the presenter kind + canvas dims
  *            (#964). May be NULL only on paths that do not present.
+ *            ADR-067 R2: not NULL any more. The failure paths below tear down
+ *            its weave window, and the one caller passes it.
  * @return XRT_SUCCESS on success
  */
 static xrt_result_t
@@ -9389,7 +9970,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		}
 		if (FAILED(hr)) {
 			U_LOG_E("#551 transparent output: shared texture/fence create failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win_cur(c));
 			return XRT_ERROR_D3D11;
 		}
 		res->transparent_output_w = actual_width;
@@ -9470,7 +10051,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 			U_LOG_E("Failed to create swap chain for client: 0x%08lx", hr);
 		}
 		service_note_device_lost(sys, hr, "init_client_render_resources/swapchain"); // #1002
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win_cur(c));
 		return XRT_ERROR_D3D11;
 	}
 
@@ -9506,7 +10087,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		    reinterpret_cast<void **>(res->dcomp_device.put()));
 		if (FAILED(hr) || res->dcomp_device.get() == nullptr) {
 			U_LOG_E("DCompositionCreateDevice2 failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win_cur(c));
 			return XRT_ERROR_D3D11;
 		}
 
@@ -9514,14 +10095,14 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		    res->hwnd, /*topmost*/ TRUE, res->dcomp_target.put());
 		if (FAILED(hr) || res->dcomp_target.get() == nullptr) {
 			U_LOG_E("IDCompositionDevice::CreateTargetForHwnd failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win_cur(c));
 			return XRT_ERROR_D3D11;
 		}
 
 		hr = res->dcomp_device->CreateVisual(res->dcomp_visual.put());
 		if (FAILED(hr) || res->dcomp_visual.get() == nullptr) {
 			U_LOG_E("IDCompositionDevice::CreateVisual failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win_cur(c));
 			return XRT_ERROR_D3D11;
 		}
 
@@ -9534,7 +10115,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		}
 		if (FAILED(hr)) {
 			U_LOG_E("DComp visual setup failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win_cur(c));
 			return XRT_ERROR_D3D11;
 		}
 	}
@@ -9561,7 +10142,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 	if (FAILED(hr)) {
 		service_note_device_lost(sys, hr, "init_client_render_resources/atlas_legacy"); // #1002
 		U_LOG_E("Failed to create atlas texture for client: 0x%08lx", hr);
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win_cur(c));
 		return XRT_ERROR_D3D11;
 	}
 
@@ -9569,7 +10150,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 	hr = sys->device->CreateShaderResourceView(res->atlas_texture.get(), nullptr, res->atlas_srv.put());
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to create atlas SRV for client: 0x%08lx", hr);
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win_cur(c));
 		return XRT_ERROR_D3D11;
 	}
 
@@ -9577,7 +10158,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 	hr = sys->device->CreateRenderTargetView(res->atlas_texture.get(), nullptr, res->atlas_rtv.put());
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to create atlas RTV for client: 0x%08lx", hr);
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win_cur(c));
 		return XRT_ERROR_D3D11;
 	}
 	// Fresh atlas storage is undefined — force the layout-change clear to fire
@@ -13917,6 +14498,195 @@ pipeline_idle_quiesce_if_due(struct d3d11_service_system *sys, struct d3d11_mult
 	return true;
 }
 
+//! ADR-067 R3: publish the one mask of a session with window objects (defined with them).
+static void
+svc_objects_publish_wish(struct d3d11_service_system *sys, struct d3d11_service_compositor *c, uint32_t skip_slot);
+
+//! DXR_WEAVE_TRACKING_LOG=1 in the service's environment. Off by default.
+static bool
+svc_weave_tracking_log_enabled(void)
+{
+	static int s_on = -1;
+	if (s_on < 0) {
+		const char *v = getenv("DXR_WEAVE_TRACKING_LOG");
+		s_on = (v != nullptr && v[0] == '1') ? 1 : 0;
+		if (s_on == 1) {
+			U_LOG_W(
+			    "DXR_WEAVE_TRACKING_LOG=1: the [weave_tracking] line of a window object is also "
+			    "written when the eye state its display processor reports changes, at most four "
+			    "per second and window");
+		}
+	}
+	return s_on == 1;
+}
+
+/*!
+ * ADR-067: one line per window object when its tracking request or the reason
+ * for it changes (and, with DXR_WEAVE_TRACKING_LOG=1, when the eye state its
+ * own display processor reports changes). @p eyes is what that display
+ * processor just answered. Caller holds render_mutex.
+ */
+static void
+svc_window_tracking_log(struct svc_weave_window *ww, const struct xrt_eye_positions *eyes, int64_t now_ns)
+{
+	const bool valid = eyes != nullptr && eyes->valid;
+	const bool tracked = valid && eyes->is_tracking;
+	if (!comp_weave_window_tracking_log_due(&ww->obj_track, valid, tracked, now_ns,
+	                                        svc_weave_tracking_log_enabled())) {
+		return;
+	}
+	const bool on = comp_weave_window_tracking_requested(&ww->obj_track);
+	U_LOG_W("[weave_tracking] window=0x%llx tracking=%s reason=%s valid=%d tracked=%d eyes=%u",
+	        (unsigned long long)(uintptr_t)ww->weave_hwnd, on ? "on" : "off",
+	        on ? comp_weave_window_tracking_reason_str(ww->obj_track.reasons) : ww->obj_track_off, valid ? 1 : 0,
+	        tracked ? 1 : 0, valid ? eyes->count : 0u);
+}
+
+/*!
+ * ADR-067: window object @p ww was not woven for the idle time (minimised,
+ * covered, held in 2D, empty, a silent caller), or (@p for_good) its display
+ * processor or the window goes away now (closed, given back, its client
+ * gone): its display processor is told that the viewer is no longer needed,
+ * so the camera can rest. Followed by one eye read while the display
+ * processor still exists, since it may apply the request only there and no
+ * frame of this window may follow. @p why is the log line's reason. Does
+ * nothing while no request stands, so it is free for a window without window
+ * objects. Caller holds render_mutex.
+ */
+static void
+svc_window_tracking_idle(struct svc_weave_window *ww, int64_t now_ns, bool for_good, const char *why)
+{
+	const uint32_t acts = comp_weave_window_tracking_idle(&ww->obj_track, now_ns, dxr_weave_idle_ns(), for_good);
+	if (acts == 0) {
+		return;
+	}
+	ww->obj_track_off = why;
+	struct xrt_eye_positions eyes = {};
+	if (ww->weave_dp != nullptr) {
+		xrt_display_processor_d3d11_set_keep_tracking(ww->weave_dp, false);
+		(void)xrt_display_processor_d3d11_get_predicted_eye_positions(ww->weave_dp, &eyes);
+	}
+	svc_window_tracking_log(ww, &eyes, now_ns);
+}
+
+/*!
+ * ADR-067: end the tracking requests of @p c's window objects that were not
+ * woven for the idle time. @return when to look again (0 = nothing to wait for).
+ * Caller holds render_mutex. One compare per window when nothing is due.
+ */
+static int64_t
+svc_objects_tracking_tick(struct d3d11_service_compositor *c, int64_t now_ns)
+{
+	int64_t next_ns = 0;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		struct svc_weave_window *ww = &c->weave_win[i];
+		if (c->weave_tab.id[i] == 0 || !comp_weave_window_tracking_requested(&ww->obj_track)) {
+			continue;
+		}
+		svc_window_tracking_idle(ww, now_ns, /*for_good*/ false, "not_woven");
+		const int64_t n = comp_weave_window_tracking_next_ns(&ww->obj_track, dxr_weave_idle_ns());
+		if (n != 0 && (next_ns == 0 || n < next_ns)) {
+			next_ns = n;
+		}
+	}
+	return next_ns;
+}
+
+/*!
+ * Weave-idle release of ONE window's own display processor. Render thread,
+ * under render_mutex. @p lens_call: this window makes its session's lens calls
+ * (always, for a session without window objects), so it is told 2D first.
+ *
+ * @return false = its display processor is being made right now; try again
+ *         next frame.
+ */
+static bool
+pipeline_weave_idle_release_window_dp(struct d3d11_service_compositor *fc, struct svc_weave_window *ww, bool lens_call)
+{
+	const bool object = svc_win_is_object(fc, ww);
+	// The ingest DP is created OUTSIDE render_mutex (svc_ensure_client_weave_dp);
+	// never wait for that create here, just try again next frame.
+	std::unique_lock<std::mutex> dp_guard(ww->weave_dp_mutex, std::try_to_lock);
+	if (!dp_guard.owns_lock()) {
+		return false;
+	}
+	if (ww->weave_dp != nullptr) {
+		if (object) {
+			svc_objects_dp_going_away(fc, ww->weave_dp); // the session's mask first, if it stands here
+		}
+		if (lens_call) {
+			(void)DP_REQUEST_DISPLAY_MODE(ww->weave_dp, false);
+		}
+		// ADR-067: and its tracking request ends with it (nothing for a window that made none).
+		svc_window_tracking_idle(ww, (int64_t)os_monotonic_get_ns(), /*for_good*/ true,
+		                         "display_processor_released");
+		svc_conv_eyes_retire(ww->weave_dp);
+		xrt_display_processor_d3d11_destroy(&ww->weave_dp);
+		ww->weave_dp = nullptr;
+		if (!object) {
+			fc->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
+		}
+		ww->weave_dp_hwnd = nullptr;
+		ww->weave_dp_refused = false;
+		ww->weave_dp_windowless = false;
+		ww->weave_dp_origin_valid = false;
+		ww->weave_dp_client_presents = -1;
+		ww->weave_dp_encoding = -1;
+		if (object) {
+			// Under weave_dp_mutex, like the worker's own write: its next submit starts a new one.
+			ww->obj_dp.store(COMP_WEAVE_WINDOW_DP_NONE, std::memory_order_release);
+			ww->obj_contributes = false; // its areas come back with its next woven submit
+		}
+	}
+	return true;
+}
+
+/*!
+ * ADR-067 R3: a window object that has not been woven for the idle time gives
+ * its display processor back while the session's other windows go on. A hidden
+ * window is such a window. Render thread, under render_mutex.
+ */
+static void
+pipeline_weave_idle_release_windows(struct d3d11_service_compositor *fc, int64_t grace_ns, int64_t now_ns)
+{
+	if (fc->sys == nullptr) {
+		return;
+	}
+	if (!comp_weave_window_table_uses_objects(&fc->weave_tab)) {
+		return;
+	}
+	// ADR-067: a window that is no longer woven stops asking for its viewer.
+	// The desktop tracker's thread does the same on time (svc_desk_on_change);
+	// this covers a service whose tracker could not be started.
+	(void)svc_objects_tracking_tick(fc, now_ns);
+	if (grace_ns <= 0) {
+		return;
+	}
+	bool released = false;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		struct svc_weave_window *ww = &fc->weave_win[i];
+		if (fc->weave_tab.id[i] == 0 ||
+		    ww->obj_dp.load(std::memory_order_acquire) != COMP_WEAVE_WINDOW_DP_READY ||
+		    now_ns - ww->obj_last_woven_ns.load(std::memory_order_acquire) < grace_ns) {
+			continue;
+		}
+		if (fc->weave_union_dp != nullptr && fc->weave_union_dp == ww->weave_dp) {
+			// Make before break: the session's mask moves to another window's
+			// display processor before this one is destroyed.
+			svc_objects_publish_wish(fc->sys, fc, i);
+		}
+		released = pipeline_weave_idle_release_window_dp(fc, ww, /*lens_call*/ false) || released;
+	}
+	if (released) {
+		svc_objects_pick_carrier(fc, 0); // the next woven submit publishes through it
+		if (fc->sys->weave_desk.load(std::memory_order_acquire) != nullptr) {
+			// ADR-067 R4: the tracker must not go on electing a window whose
+			// display processor is gone.
+			svc_objects_publish_wish(fc->sys, fc, 0);
+		}
+	}
+}
+
 /*!
  * Weave-idle release: #1319's quiesce for a present-owner that is CONNECTED but
  * no longer weaving.
@@ -13959,47 +14729,52 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 		return false;
 	}
 	const int64_t grace_ns = dxr_weave_idle_ns();
-	const int64_t last_ns = fc->weave_last_submit_ns.load(std::memory_order_acquire);
+	// ADR-067 R3: the client is idle when none of its windows was submitted for
+	// the idle time; one window for a session without window objects.
+	int64_t last_ns = 0;
+	for (uint32_t i = 0; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (svc_win_slot_used(fc, i)) {
+			const int64_t ns = fc->weave_win[i].weave_last_submit_ns.load(std::memory_order_acquire);
+			last_ns = ns > last_ns ? ns : last_ns;
+		}
+	}
+	struct svc_weave_window *iw = svc_win_idle(fc);
 	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	// A workspace controller owns the panel; a client that has never woven has
 	// nothing of its own to release yet.
 	const bool idle = grace_ns > 0 && !sys->workspace_mode && last_ns != 0 && now_ns - last_ns >= grace_ns;
 	if (!idle) {
-		if (fc->weave_idle_released) {
-			fc->weave_idle_released = false;
+		if (iw->weave_idle_released) {
+			iw->weave_idle_released = false;
 			// Only the ingest-DP branch keeps the panel DP off the client's
 			// window; everywhere else the ordinary per-frame bind restores it.
-			fc->weave_idle_rebind_panel =
-			    fc->weave_idle_rebind_panel && svc_client_wants_ingest_dp(sys, fc);
+			iw->weave_idle_rebind_panel =
+			    iw->weave_idle_rebind_panel && svc_client_wants_ingest_dp(sys, fc);
 			U_LOG_W("[pipeline] weave-idle: '%s' is weaving again — rebinding its display processors",
 			        fc->slot_app_name);
 		}
+		if (!sys->workspace_mode) {
+			pipeline_weave_idle_release_windows(fc, grace_ns, now_ns);
+		}
 		return false;
 	}
-	if (fc->weave_idle_released) {
+	if (iw->weave_idle_released) {
 		return true;
 	}
-	// The ingest DP is created OUTSIDE render_mutex (svc_ensure_client_weave_dp);
-	// never wait for that create here, just try again next frame.
-	std::unique_lock<std::mutex> dp_guard(fc->weave_dp_mutex, std::try_to_lock);
-	if (!dp_guard.owns_lock()) {
+	const uint32_t carrier = fc->weave_carrier.load(std::memory_order_acquire);
+	bool all = true;
+	for (uint32_t i = 0; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (svc_win_slot_used(fc, i)) {
+			all =
+			    pipeline_weave_idle_release_window_dp(fc, &fc->weave_win[i], /*lens_call*/ i == carrier) &&
+			    all;
+		}
+	}
+	if (!all) {
 		return false;
 	}
-	if (fc->render.weave_dp != nullptr) {
-		(void)DP_REQUEST_DISPLAY_MODE(fc->render.weave_dp, false);
-		svc_conv_eyes_retire(fc->render.weave_dp);
-		xrt_display_processor_d3d11_destroy(&fc->render.weave_dp);
-		fc->render.weave_dp = nullptr;
-		fc->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
-		fc->render.weave_dp_hwnd = nullptr;
-		fc->render.weave_dp_refused = false;
-		fc->render.weave_dp_windowless = false;
-		fc->render.weave_dp_origin_valid = false;
-		fc->render.weave_dp_client_presents = -1;
-		fc->render.weave_dp_encoding = -1;
-	}
-	dp_guard.unlock();
-	fc->weave_idle_rebind_panel = false;
+	svc_objects_pick_carrier(fc, 0);
+	iw->weave_idle_rebind_panel = false;
 	if (mc->display_processor != nullptr) {
 		if (mc->window != nullptr) {
 			comp_d3d11_window_set_workspace_dp(mc->window, nullptr);
@@ -14007,14 +14782,14 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 		struct xrt_display_processor_d3d11 *dead = mc->display_processor;
 		HWND dead_hwnd = mc->panel_dp_hwnd;
 		ID3D11Device *dead_dev = mc->panel_dp_device;
-		fc->weave_idle_rebind_panel = (dead_hwnd != nullptr && dead_hwnd == mc->hwnd);
+		iw->weave_idle_rebind_panel = (dead_hwnd != nullptr && dead_hwnd == mc->hwnd);
 		mc->display_processor = nullptr;
 		mc->panel_dp_hwnd = nullptr;
 		mc->panel_dp_device = nullptr;
 		pipeline_dp_forget_beliefs(mc);
 		pipeline_dp_retire(mc, dead, dead_hwnd, dead_dev); // drops the lens vote now
 	}
-	fc->weave_idle_released = true;
+	iw->weave_idle_released = true;
 	U_LOG_W(
 	    "[pipeline] weave-idle: '%s' has not woven for %lld ms — display processors released, eye-tracking "
 	    "camera off until its next weave (DXR_WEAVE_IDLE_MS)",
@@ -15409,7 +16184,7 @@ pipeline_slot_own_window(const struct d3d11_multi_client_slot *slot)
 	// has no swap chain on it (the app presents the shared texture itself).
 	case PRESENTER_APP_HWND:
 	case PRESENTER_CLIENT_TEXTURE: presented = c->render.hwnd; break;
-	case PRESENTER_SELF: presented = c->render.weave_hwnd; break;
+	case PRESENTER_SELF: presented = svc_win_lead(c)->weave_hwnd; break;
 	default: break;
 	}
 	if (presented != nullptr) {
@@ -15834,6 +16609,16 @@ pipeline_rearm_apply_now(struct d3d11_service_compositor *nc, int32_t slot, cons
 	}
 	if (nc->pending_content_mode.load(std::memory_order_acquire) == 0xFFFFFFFFu &&
 	    nc->pending_hw_3d.load(std::memory_order_acquire) < 0) {
+		nc->rearm_apply_owed = false;
+		return;
+	}
+	// A 2D wish is also told to the client's OWN weave DP, and the client's
+	// thread replaces that one outside render_mutex when it binds another window.
+	// Same rule as every render-thread reader of it: try-lock, never wait on a
+	// vendor create (#925). The request stays pending and is retried next tick.
+	std::unique_lock<std::mutex> dp_guard(svc_win_lead(nc)->weave_dp_mutex, std::try_to_lock);
+	nc->rearm_apply_owed = !dp_guard.owns_lock();
+	if (nc->rearm_apply_owed) {
 		return;
 	}
 	if (!service_apply_pending_mode(nc->sys, nc, /*bridge_live*/ false, /*as_service*/ true,
@@ -15911,13 +16696,15 @@ pipeline_rearm_focus_wish(struct d3d11_multi_compositor *mc, int32_t slot, const
 	 * xrWeaveSetScreenFlatRegionsDXR ends the suspension early. */
 	{
 		const int64_t flat_grace_ns = dxr_rearm_2d_grace_ns();
-		if (flat_grace_ns > 0 && nc->weave_screen_flat_rect_count > 0) {
-			nc->weave_screen_flat_suspended_until_ns = (int64_t)os_monotonic_get_ns() + flat_grace_ns;
+		if (flat_grace_ns > 0 && svc_win_lead(nc)->weave_screen_flat_rect_count > 0) {
+			svc_win_lead(nc)->weave_screen_flat_suspended_until_ns =
+			    (int64_t)os_monotonic_get_ns() + flat_grace_ns;
 			U_LOG_W(
 			    "[pipeline] %s -> slot %d: %u sticky screen-flat rect(s) suspended for %lld ms — latched "
 			    "while this slot was covered; its next flat-regions call or the expiry restores them "
 			    "(#939)",
-			    tag, slot, nc->weave_screen_flat_rect_count, (long long)(flat_grace_ns / 1000000LL));
+			    tag, slot, svc_win_lead(nc)->weave_screen_flat_rect_count,
+			    (long long)(flat_grace_ns / 1000000LL));
 		}
 	}
 	pipeline_rearm_wish(nc, slot, tag);
@@ -15943,6 +16730,13 @@ pipeline_apply_deferred_rearm(struct d3d11_service_system *sys, struct d3d11_mul
 		struct d3d11_service_compositor *nc = mc->clients[s].compositor;
 		if (nc == nullptr) {
 			continue;
+		}
+		if (nc->rearm_apply_owed) {
+			if (s == focused) {
+				pipeline_rearm_apply_now(nc, s, "retry");
+			} else {
+				nc->rearm_apply_owed = false; // the next focus re-arms it
+			}
 		}
 		const int64_t due_ns = nc->rearm_hw2d_due_ns.load(std::memory_order_acquire);
 		if (due_ns == 0) {
@@ -16497,7 +17291,7 @@ svc_weave_pf_record(struct d3d11_service_compositor *c, struct svc_weave_pf_rout
 {
 	comp_weave_pf_record_weave(&r->pf, fence_value, r->start_ns, r->stated_ns, r->seen ? &r->all : nullptr,
 	                           r->joins);
-	c->render.weave_pf_reports = r;
+	svc_win_cur(c)->weave_pf_reports = r;
 	r->published = r->pending;
 	r->published_fence = fence_value;
 }
@@ -16916,15 +17710,15 @@ svc_view_size_follow_table(struct d3d11_service_system *sys,
 	}
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		if (c->view_size == nullptr) {
-			c->view_size = (struct comp_segments_view_size *)malloc(sizeof(*c->view_size));
-			if (c->view_size == nullptr) {
+		if (svc_win_cur(c)->view_size == nullptr) {
+			svc_win_cur(c)->view_size = (struct comp_segments_view_size *)malloc(sizeof(*svc_win_cur(c)->view_size));
+			if (svc_win_cur(c)->view_size == nullptr) {
 				free(next);
 				return;
 			}
-			comp_segments_view_size_init(c->view_size);
+			comp_segments_view_size_init(svc_win_cur(c)->view_size);
 		}
-		*next = *c->view_size;
+		*next = *svc_win_cur(c)->view_size;
 	}
 	const struct xrt_effective_mode_table prev_eff = next->eff;
 	const uint64_t now = os_monotonic_get_ns();
@@ -16935,11 +17729,11 @@ svc_view_size_follow_table(struct d3d11_service_system *sys,
 	    sys->base.info.atlas_width_pixels, sys->base.info.atlas_height_pixels, window_w, window_h, now);
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		if (c->view_size != nullptr) {
-			*c->view_size = *next;
+		if (svc_win_cur(c)->view_size != nullptr) {
+			*svc_win_cur(c)->view_size = *next;
 		}
-		c->view_eff = next->eff;
-		c->view_eff_ns = (int64_t)now;
+		svc_win_cur(c)->view_eff = next->eff;
+		svc_win_cur(c)->view_eff_ns = (int64_t)now;
 	}
 	if (changed) {
 		comp_segments_view_size_log_change(&next->eff, &prev_eff);
@@ -16976,8 +17770,8 @@ svc_view_size_follow_manager(struct d3d11_service_system *sys,
 	struct xrt_effective_mode_table eff;
 	(void)comp_d3d11_segments_get_effective_table(segs, &eff);
 	std::lock_guard<std::mutex> lk(c->seg_mutex);
-	c->view_eff = eff;
-	c->view_eff_ns = (int64_t)os_monotonic_get_ns();
+	svc_win_cur(c)->view_eff = eff;
+	svc_win_cur(c)->view_eff_ns = (int64_t)os_monotonic_get_ns();
 	return true;
 }
 
@@ -17376,17 +18170,17 @@ pipeline_panel_vote_tick(struct d3d11_service_system *sys,
 {
 	struct comp_panel_vote_state st = {};
 	if (holder != nullptr) {
-		std::unique_lock<std::mutex> dp_guard(holder->weave_dp_mutex, std::try_to_lock);
+		std::unique_lock<std::mutex> dp_guard(svc_win_lead(holder)->weave_dp_mutex, std::try_to_lock);
 		if (!dp_guard.owns_lock()) {
 			return; // its DP is being created; decide on the next tick
 		}
-		struct xrt_display_processor_d3d11 *own = holder->render.weave_dp;
+		struct xrt_display_processor_d3d11 *own = svc_win_lead(holder)->weave_dp;
 		st.has_own_dp = own != nullptr && own != mc->display_processor;
 		st.own_dp_takes_wish =
 		    st.has_own_dp && service_dp_accepts_zone_mask(own) && !holder->zone_mask_dp_rejected;
 		st.wish_standing = holder->zone_published;
 		st.wish_flat = holder->wish_flat;
-		st.last_submit_ns = holder->weave_last_submit_ns.load(std::memory_order_acquire);
+		st.last_submit_ns = svc_win_lead(holder)->weave_last_submit_ns.load(std::memory_order_acquire);
 	}
 	const bool yield = comp_panel_vote_must_yield(&st, (int64_t)os_monotonic_get_ns());
 	struct xrt_display_processor_d3d11 *dp = mc->display_processor;
@@ -17468,9 +18262,9 @@ pipeline_primary_lens_tick(struct d3d11_service_system *sys,
 	bool own_known = true;
 	std::unique_lock<std::mutex> own_guard;
 	if (fc != nullptr && (fc->presenter == PRESENTER_CLIENT_TEXTURE || fc->presenter == PRESENTER_SELF)) {
-		own_guard = std::unique_lock<std::mutex>(fc->weave_dp_mutex, std::try_to_lock);
+		own_guard = std::unique_lock<std::mutex>(svc_win_lead(fc)->weave_dp_mutex, std::try_to_lock);
 		own_known = own_guard.owns_lock();
-		own = own_known ? fc->render.weave_dp : nullptr;
+		own = own_known ? svc_win_lead(fc)->weave_dp : nullptr;
 	}
 
 	if (uncovered) {
@@ -17758,7 +18552,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		// #625/#965 present-owner: it weaves synchronously on its own thread
 		// (weave_submit) and presents into its own window. The pipeline draws
 		// nothing for it — no RTV, no swap chain — it only owns the PANEL.
-		present_hwnd = fc->render.weave_hwnd;
+		present_hwnd = svc_win_lead(fc)->weave_hwnd;
 		break;
 	default: break;
 	}
@@ -17916,7 +18710,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			 * false, so this is a transition, not a steady state — the log is
 			 * throttled anyway because a bind can legitimately defer.
 			 */
-			if (fc->weave_idle_rebind_panel && mc->hwnd != nullptr) {
+			if (svc_win_idle(fc)->weave_idle_rebind_panel && mc->hwnd != nullptr) {
 				// Weave-idle release retired the panel DP that lived on the
 				// service window; this client weaves again, so put it back
 				// there. The bind can defer while the retired one still owns
@@ -17925,7 +18719,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 				                       /*force_recreate*/ false,
 				                       svc_panel_dp_device(sys, PRESENTER_SERVICE_WINDOW));
 				if (mc->display_processor != nullptr) {
-					fc->weave_idle_rebind_panel = false;
+					svc_win_idle(fc)->weave_idle_rebind_panel = false;
 				}
 			} else if (mc->panel_dp_hwnd != nullptr && mc->panel_dp_hwnd != mc->hwnd &&
 			           mc->hwnd != nullptr && !IsWindow(mc->panel_dp_hwnd)) {
@@ -24705,7 +25499,7 @@ service_dp_accepts_zone_mask(struct xrt_display_processor_d3d11 *xdp)
 static inline ID3D11Device *
 svc_zone_mask_device(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
 {
-	if (sys != nullptr && c != nullptr && c->render.weave_dp != nullptr) {
+	if (sys != nullptr && c != nullptr && svc_win_lead(c)->weave_dp != nullptr) {
 		return sys->device.get(); // #1172: built on the ingest device by construction
 	}
 	struct d3d11_multi_compositor *mc = (sys != nullptr) ? sys->multi_comp : nullptr;
@@ -24752,7 +25546,7 @@ svc_zone_mask_publish_device_ok(struct d3d11_service_system *sys,
 	if (sys == nullptr || !sys->split_active) {
 		return true;
 	}
-	if (c != nullptr && c->render.weave_dp != nullptr) {
+	if (c != nullptr && svc_win_lead(c)->weave_dp != nullptr) {
 		return true; // #1172: both halves are the ingest device by construction
 	}
 	struct d3d11_multi_compositor *mc = sys->multi_comp;
@@ -24877,15 +25671,18 @@ service_update_zone_wish_mask(struct d3d11_service_system *sys,
                               uint32_t win_w,
                               uint32_t win_h,
                               uint32_t *out_mask_w,
-                              uint32_t *out_mask_h)
+                              uint32_t *out_mask_h,
+                              const uint64_t *union_key = nullptr)
 {
+	// @p union_key (ADR-067 R3): the lists are a session's union, larger than one
+	// window's and identified by this key instead of the window's memo.
 	if (win_w == 0 || win_h == 0 || rect_count == 0) {
 		return nullptr;
 	}
 	if (flat_rects == nullptr) {
 		flat_rect_count = 0;
 	}
-	if (flat_rect_count > WEAVE_WISH_MAX_FLAT_RECTS) {
+	if (union_key == nullptr && flat_rect_count > WEAVE_WISH_MAX_FLAT_RECTS) {
 		flat_rect_count = WEAVE_WISH_MAX_FLAT_RECTS;
 	}
 
@@ -24930,16 +25727,20 @@ service_update_zone_wish_mask(struct d3d11_service_system *sys,
 	// the eligibility boundary invalidates resources nothing else in this check
 	// can see.
 	bool dirty = c->wish_mask_tex == nullptr || c->wish_mask_staged_srv == nullptr || c->wish_mask_w != w ||
-	             c->wish_mask_h != h || c->wish_mask_device != mask_dev || c->wish_win_w != win_w ||
-	             c->wish_win_h != win_h || c->wish_rect_count != rect_count ||
-	             c->wish_flat_rect_count != flat_rect_count;
-	for (uint32_t i = 0; !dirty && i < rect_count; i++) {
-		if (memcmp(&c->wish_rects[i], &rects[i], sizeof(rects[i])) != 0) {
+	             c->wish_mask_h != h || c->wish_mask_device != mask_dev || svc_win_cur(c)->wish_win_w != win_w ||
+	             svc_win_cur(c)->wish_win_h != win_h || svc_win_cur(c)->wish_rect_count != rect_count ||
+	             svc_win_cur(c)->wish_flat_rect_count != flat_rect_count;
+	if (union_key != nullptr) {
+		dirty = c->wish_mask_tex == nullptr || c->wish_mask_staged_srv == nullptr || c->wish_mask_w != w ||
+		        c->wish_mask_h != h || c->wish_mask_device != mask_dev || c->weave_union_key != *union_key;
+	}
+	for (uint32_t i = 0; union_key == nullptr && !dirty && i < rect_count; i++) {
+		if (memcmp(&svc_win_cur(c)->wish_rects[i], &rects[i], sizeof(rects[i])) != 0) {
 			dirty = true;
 		}
 	}
-	for (uint32_t i = 0; !dirty && i < flat_rect_count; i++) {
-		if (memcmp(&c->wish_flat_rects[i], &flat_rects[i], sizeof(flat_rects[i])) != 0) {
+	for (uint32_t i = 0; union_key == nullptr && !dirty && i < flat_rect_count; i++) {
+		if (memcmp(&svc_win_cur(c)->wish_flat_rects[i], &flat_rects[i], sizeof(flat_rects[i])) != 0) {
 			dirty = true;
 		}
 	}
@@ -25072,14 +25873,19 @@ service_update_zone_wish_mask(struct d3d11_service_system *sys,
 
 	mask_ctx->CopyResource(c->wish_mask_staged.get(), c->wish_mask_tex.get());
 
-	memcpy(c->wish_rects, rects, sizeof(rects[0]) * rect_count);
-	c->wish_rect_count = rect_count;
-	if (flat_rect_count > 0) {
-		memcpy(c->wish_flat_rects, flat_rects, sizeof(flat_rects[0]) * flat_rect_count);
+	if (union_key != nullptr) {
+		c->weave_union_key = *union_key;
+	} else {
+		memcpy(svc_win_cur(c)->wish_rects, rects, sizeof(rects[0]) * rect_count);
+		svc_win_cur(c)->wish_rect_count = rect_count;
+		if (flat_rect_count > 0) {
+			memcpy(svc_win_cur(c)->wish_flat_rects, flat_rects, sizeof(flat_rects[0]) * flat_rect_count);
+		}
+		svc_win_cur(c)->wish_flat_rect_count = flat_rect_count;
+		svc_win_cur(c)->wish_win_w = win_w;
+		svc_win_cur(c)->wish_win_h = win_h;
+		c->weave_union_key = 0;
 	}
-	c->wish_flat_rect_count = flat_rect_count;
-	c->wish_win_w = win_w;
-	c->wish_win_h = win_h;
 	c->zone_publish_seq++; // new wish content generation
 
 	// SHAPE-CHANGE ONLY, plus a 5 s floor. The zones path re-rasters rarely, but
@@ -25334,6 +26140,23 @@ service_apply_pending_mode(struct d3d11_service_system *sys,
 	if (req_mode == 0xFFFFFFFFu && req_hw < 0) {
 		return false;
 	}
+	// ADR-067 R3: an application with two sessions on one OS window, of which
+	// the OTHER weaves it through window objects. The areas those objects declare
+	// are the lens channel for that window; this session's whole-panel request
+	// is taken and dropped, like a request from the session with the objects.
+	if (!as_service && !comp_weave_window_table_uses_objects(&c->weave_tab) &&
+	    svc_object_hwnd_is_live(c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT].weave_hwnd)) {
+		static std::atomic<int64_t> s_last_ns{0};
+		int64_t now_ns = (int64_t)os_monotonic_get_ns();
+		int64_t prev_ns = s_last_ns.load(std::memory_order_relaxed);
+		if (now_ns - prev_ns > 10000000000LL && s_last_ns.compare_exchange_strong(prev_ns, now_ns)) {
+			U_LOG_W(
+			    "ADR-067: '%s' asked for a display mode, but its window is woven through another "
+			    "session's weave window objects - ignored, the declared areas decide (throttled)",
+			    c->slot_app_name);
+		}
+		return false;
+	}
 	struct xrt_device *head = sys->xsysd != NULL ? sys->xsysd->static_roles.head : nullptr;
 
 	// Lease / veto checks — DENY with a reason, drop the request.
@@ -25456,7 +26279,8 @@ service_apply_pending_mode(struct d3d11_service_system *sys,
 	// veto verdict above is what the client acts on, and it was already decided
 	// here, synchronously, on the client's own thread.
 	(void)xdp;
-	bool landed = service_request_mode_transition(sys, c, target_idx, want_3d, /*skip_dp*/ false, "app_mode");
+	bool landed = service_request_mode_transition(sys, c, target_idx, want_3d, /*skip_dp*/ false, "app_mode",
+	                                              /*lease_required*/ !as_service, req_mode, req_hw);
 	if (!landed) {
 		push_mode_request_denied(c, req_mode, req_hw,
 		                         XRT_DISPLAY_MODE_DENIAL_REASON_DISPLAY_PROCESSOR_REJECTED);
@@ -25688,7 +26512,7 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 	// a display processor there rather than the shared panel DP, whose device
 	// follows the presenter. Built BEFORE the lock: the vendor SDK's DP create is
 	// unbounded, and this thread must never hold `render_mutex` across it (#925).
-	svc_ensure_client_weave_dp(sys, c);
+	svc_ensure_client_weave_dp(sys, c, svc_win_lead(c), /*on_client_thread*/ true);
 
 	// #1810: %TEMP%\workspace_screenshot_trigger for a CLIENT_TEXTURE presenter.
 	// The render thread's direct-path poll sits past the PRESENTER_SELF /
@@ -25757,7 +26581,7 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 	// render thread deliberately did NOT bind the panel DP here (one weaver per
 	// HWND) and this is the DP that holds the window.
 	struct xrt_display_processor_d3d11 *dp =
-	    c->render.weave_dp != nullptr ? c->render.weave_dp : mc->display_processor;
+	    svc_win_lead(c)->weave_dp != nullptr ? svc_win_lead(c)->weave_dp : mc->display_processor;
 	// #1172 TRIPWIRE: never hand a scanout-adapter weaver this client's
 	// render-adapter atlas. Skipping leaves the shared texture untouched, which
 	// the skip ladder above already documents as a visible-but-safe outcome.
@@ -25787,7 +26611,7 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 		// #1016: this call site owns the DP's state. #1172: on this client's own
 		// DP that was already asserted above, against ITS tracking — `mc`'s
 		// tracking describes the panel DP and must not be written from here.
-		if (dp != c->render.weave_dp) {
+		if (dp != svc_win_lead(c)->weave_dp) {
 			pipeline_dp_set_transparency(mc, dp, /*client_presents*/ true, "client_texture");
 			pipeline_dp_set_encoding(mc, dp, service_single_client_atlas_encoding(c), "client_texture");
 		}
@@ -26567,6 +27391,9 @@ service_apply_mode_key(struct d3d11_service_system *sys,
 	                                 (int32_t)selected, qwerty_force_2d, c->mode_fill_views_seen);
 	switch (d.action) {
 	case U_RENDERING_MODE_KEY_APPLY:
+		// ADR-067 R3: the user's own choice. It holds a session's weave window
+		// objects flat until the user's next key ends it (svc_window_object_gate).
+		sys->user_display_2d.store(!d.want_3d, std::memory_order_release);
 		if (sys->workspace_mode && sys->multi_comp != nullptr) { // #961: acked flip needs the render thread
 			multi_compositor_request_mode_flip(sys, d.target, /*origin=*/-1);
 		} else {
@@ -30459,8 +31286,8 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	// gives a NULL binding: a runtime-owned window on its own thread. Created
 	// here on the client's IPC thread — the window is ours, no cross-process WM.
 	bool hs_have_app_hwnd = c->app_hwnd != nullptr && IsWindow(c->app_hwnd);
-	if (!c->render.swap_chain && !hs_have_app_hwnd && !c->is_bridge_relay && c->render.weave_hwnd == nullptr &&
-	    c->render.window == nullptr && !c->hot_switch_window_failed) {
+	if (!c->render.swap_chain && !hs_have_app_hwnd && !c->is_bridge_relay &&
+	    svc_win_lead(c)->weave_hwnd == nullptr && c->render.window == nullptr && !c->hot_switch_window_failed) {
 		xrt_result_t wret =
 		    comp_d3d11_window_create(sys->output_width, sys->output_height, sys->base.info.display_screen_left,
 		                             sys->base.info.display_screen_top, &c->render.window);
@@ -31124,7 +31951,7 @@ compositor_request_rendering_mode(struct xrt_compositor *xc,
  * the ones this predicate exists to notice.
  *
  * @param out_weave_owner_survives set when at least one survivor is a weave
- *        present-owner (`render.weave_hwnd != nullptr`). Such a client holds
+ *        present-owner (the window's `weave_hwnd != nullptr`). Such a client holds
  *        the panel in 3D merely by existing.
  * @return the number of survivors.
  *
@@ -31146,7 +31973,7 @@ service_scan_teardown_survivors(struct d3d11_service_system *sys,
 				continue;
 			}
 			survivors++;
-			if (other->render.weave_hwnd != nullptr) {
+			if (svc_win_lead(other)->weave_hwnd != nullptr) {
 				weave_owner_survives = true;
 			}
 		}
@@ -31168,7 +31995,7 @@ service_scan_teardown_survivors(struct d3d11_service_system *sys,
 				continue;
 			}
 			if (pipeline_always_on(sys)) {
-				if (other->render.weave_hwnd == nullptr) {
+				if (svc_win_lead(other)->weave_hwnd == nullptr) {
 					continue; // slotted; already counted above
 				}
 			} else if (other->render.display_processor == nullptr) {
@@ -31179,7 +32006,7 @@ service_scan_teardown_survivors(struct d3d11_service_system *sys,
 				continue; // already counted above
 			}
 			survivors++;
-			if (other->render.weave_hwnd != nullptr) {
+			if (svc_win_lead(other)->weave_hwnd != nullptr) {
 				weave_owner_survives = true;
 			}
 		}
@@ -31188,6 +32015,33 @@ service_scan_teardown_survivors(struct d3d11_service_system *sys,
 		*out_weave_owner_survives = weave_owner_survives;
 	}
 	return survivors;
+}
+
+/*!
+ * #939: the slot of a presenting client other than @p c whose standing wish is
+ * hardware 3D (an explicit hw=1, or a content mode that is 3D), or -1.
+ *
+ * @p c is compared, never dereferenced. Caller holds `sys->render_mutex`.
+ */
+static int
+service_presenting_survivor_wanting_3d(struct d3d11_service_system *sys, const struct d3d11_service_compositor *c)
+{
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	struct xrt_device *head = sys->xsysd != nullptr ? sys->xsysd->static_roles.head : nullptr;
+	for (int i = 0; mc != nullptr && i < D3D11_MULTI_MAX_CLIENTS; i++) {
+		struct d3d11_service_compositor *other = mc->clients[i].compositor;
+		if (!mc->clients[i].active || other == nullptr || other == c ||
+		    !pipeline_slot_presenting(&mc->clients[i])) {
+			continue;
+		}
+		const int32_t wm = other->wish_content_mode.load(std::memory_order_acquire);
+		if (other->wish_hw_3d.load(std::memory_order_acquire) == 1 ||
+		    (wm >= 0 && head != nullptr && (uint32_t)wm < head->rendering_mode_count &&
+		     head->rendering_modes[wm].hardware_display_3d)) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 /*!
@@ -31254,7 +32108,7 @@ service_failsafe_hardware_2d_on_teardown(struct d3d11_service_system *sys, struc
 	// holds the panel in 3D merely by existing (weave_force_3d_if_needed is
 	// self-healing), so a surviving one would just re-assert 3D on its next
 	// submit; flattening here would only produce a visible flicker.
-	st.departing_is_weave_owner = c != nullptr && c->render.weave_hwnd != nullptr;
+	st.departing_is_weave_owner = c != nullptr && svc_win_lead(c)->weave_hwnd != nullptr;
 	const char *who = c == nullptr                    ? "#2416: workspace controller lost"
 	                  : st.departing_is_weave_owner ? "weave present-owner client leaving"
 	                                                : "last client leaving";
@@ -31270,24 +32124,7 @@ service_failsafe_hardware_2d_on_teardown(struct d3d11_service_system *sys, struc
 	// stranded by leaving the lens alone.
 	int wants_3d_slot = -1;
 	if (!st.weave_owner_survives) {
-		struct d3d11_multi_compositor *tmc = sys->multi_comp;
-		struct xrt_device *head = sys->xsysd != nullptr ? sys->xsysd->static_roles.head : nullptr;
-		for (int i = 0; tmc != nullptr && i < D3D11_MULTI_MAX_CLIENTS; i++) {
-			struct d3d11_service_compositor *other = tmc->clients[i].compositor;
-			if (!tmc->clients[i].active || other == nullptr || other == c ||
-			    !pipeline_slot_presenting(&tmc->clients[i])) {
-				continue;
-			}
-			const int32_t wm = other->wish_content_mode.load(std::memory_order_acquire);
-			const bool wants_3d =
-			    other->wish_hw_3d.load(std::memory_order_acquire) == 1 ||
-			    (wm >= 0 && head != nullptr && (uint32_t)wm < head->rendering_mode_count &&
-			     head->rendering_modes[wm].hardware_display_3d);
-			if (wants_3d) {
-				wants_3d_slot = i;
-				break;
-			}
-		}
+		wants_3d_slot = service_presenting_survivor_wanting_3d(sys, c);
 	}
 	st.presenting_survivor_wants_3d = wants_3d_slot >= 0;
 
@@ -31340,6 +32177,10 @@ compositor_destroy(struct xrt_compositor *xc)
 	struct d3d11_service_system *sys = c->sys;
 
 	U_LOG_W("Destroying D3D11 service compositor for client");
+
+	// ADR-067 R3: its window objects first. After this it is a client with its
+	// implicit window only, and everything below is as it always was.
+	svc_objects_destroy_all(sys, c);
 
 	// ADR-061: normally detached already (the session teardown calls the manager
 	// first). If not, the tap outlives this compositor and reports it gone.
@@ -31570,12 +32411,13 @@ compositor_destroy(struct xrt_compositor *xc)
 			 * request is a queued `WS_CMD_MODE_TRANSITION`, drained on the
 			 * render thread; the drain and this teardown both run under
 			 * `render_mutex`, so they cannot interleave — but nothing orders
-			 * them, and the drain never checks whether the client that queued
-			 * a transition still exists. If that 2D is still in the ring it
+			 * them. The drain drops a gone client's own request only when a
+			 * PRESENTING survivor wants 3D (comp_mode_lease_policy.h); a
+			 * present-owner that has gone quiet is not one. If that 2D is still in the ring it
 			 * will land after everything above. Going through
 			 * `service_request_mode_transition` puts this 3D behind it in the
-			 * same FIFO (the coalescer merges only identical triples, and 3D
-			 * is not 2D), so the last word is 3D either way; with no render
+			 * same FIFO (the coalescer merges only into an identical NEWEST
+			 * entry), so the last word is 3D either way; with no render
 			 * thread to drain, it applies inline instead.
 			 */
 			if (weave_owner_survives) {
@@ -31586,7 +32428,7 @@ compositor_destroy(struct xrt_compositor *xc)
 
 		// Tear down per-client render resources (window, swap chain, DP,
 		// atlas textures / SRVs / RTVs) while still holding render_mutex.
-		fini_client_render_resources(&c->render);
+		fini_client_render_resources(&c->render, svc_win_cur(c));
 
 		// workspace_sync_fence: drop the shared D3D11 fence. com_ptr release
 		// drops the fence object; the shared NT handle was DuplicateHandle'd
@@ -31631,7 +32473,7 @@ compositor_destroy(struct xrt_compositor *xc)
 			render_mutex_fair_lock lock(sys);
 			service_failsafe_hardware_2d_on_teardown(sys, c);
 		}
-		fini_client_render_resources(&c->render);
+		fini_client_render_resources(&c->render, svc_win_cur(c));
 		if (c->workspace_sync_fence_handle != nullptr) {
 			CloseHandle(c->workspace_sync_fence_handle);
 			c->workspace_sync_fence_handle = nullptr;
@@ -31650,8 +32492,8 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Multi-screen M6: the segment DPs are the render thread's; tear them down
 	// under render_mutex so no weave of this client is in flight.
-	if (c->segments != nullptr || c->seg_outcomp != nullptr || c->weave_segs != nullptr ||
-	    c->weave_seg_outcomp != nullptr) {
+	if (c->segments != nullptr || c->seg_outcomp != nullptr || svc_win_cur(c)->weave_segs != nullptr ||
+	    svc_win_cur(c)->weave_seg_outcomp != nullptr) {
 		render_mutex_fair_lock lock(sys);
 		svc_seg_release(c);
 		weave_seg_release(c); // #1884: the present-owner's weave segment DPs
@@ -31660,10 +32502,10 @@ compositor_destroy(struct xrt_compositor *xc)
 	c->seg_screens = nullptr;
 	free(c->seg_sys_info);
 	c->seg_sys_info = nullptr;
-	free(c->weave_offered_screens);
-	c->weave_offered_screens = nullptr;
-	free(c->view_size); // ADR-047 Amendment 10
-	c->view_size = nullptr;
+	free(svc_win_cur(c)->weave_offered_screens);
+	svc_win_cur(c)->weave_offered_screens = nullptr;
+	free(svc_win_cur(c)->view_size); // ADR-047 Amendment 10
+	svc_win_cur(c)->view_size = nullptr;
 
 	delete c;
 }
@@ -32012,7 +32854,7 @@ static struct svc_lift_cursor *
 svc_lift_cursor_slot(struct d3d11_service_compositor *c, uint64_t stream_id, uint64_t now_ns)
 {
 	struct svc_lift_cursor *oldest = nullptr;
-	for (auto &lc : c->render.lift_cursor) {
+	for (auto &lc : svc_win_cur(c)->lift_cursor) {
 		if (lc.stream_id == stream_id) {
 			lc.last_used_ns = now_ns;
 			return &lc;
@@ -32229,7 +33071,7 @@ svc_lift_cursor_draw_impl(struct d3d11_service_system *sys,
 		*why = SVC_LC_WORKSPACE_CURSOR;
 		return false;
 	}
-	HWND hwnd = c->render.weave_hwnd;
+	HWND hwnd = svc_win_cur(c)->weave_hwnd;
 	if (hwnd == nullptr) {
 		*why = SVC_LC_NO_WINDOW;
 		return false;
@@ -32396,8 +33238,8 @@ svc_lift_cursor_draw(struct d3d11_service_system *sys,
 	int why = 0;
 	const bool drawn = svc_lift_cursor_draw_impl(sys, c, pin, cursor_flags, rect, views, view_count, rtv, target_w,
 	                                             target_h, &why);
-	if (why != c->render.lift_cursor_reason) {
-		c->render.lift_cursor_reason = why;
+	if (why != svc_win_cur(c)->lift_cursor_reason) {
+		svc_win_cur(c)->lift_cursor_reason = why;
 		U_LOG_W("[lift cursor] stream %llu: %s", (unsigned long long)pin->stream_id,
 		        svc_lift_cursor_reason_str(why));
 	}
@@ -32488,7 +33330,7 @@ svc_format_is_srgb(DXGI_FORMAT f)
 //! (Re)create the held sprite's texture from tightly packed premultiplied RGBA8.
 static bool
 svc_weave_cursor_upload_rgba(struct d3d11_service_system *sys,
-                             struct d3d11_client_render_resources *r,
+                             struct svc_weave_window *r,
                              const uint8_t *rgba,
                              uint32_t w,
                              uint32_t h)
@@ -32543,7 +33385,7 @@ svc_weave_cursor_upload_rgba(struct d3d11_service_system *sys,
  * handle. Under render_mutex + immediate_ctx_mutex (the submit's locks).
  */
 static bool
-svc_weave_cursor_import_texture(struct d3d11_service_system *sys, struct d3d11_client_render_resources *r)
+svc_weave_cursor_import_texture(struct d3d11_service_system *sys, struct svc_weave_window *r)
 {
 	HANDLE h = r->wc_tex_handle;
 	const bool is_dxgi = r->wc_tex_is_dxgi;
@@ -32659,7 +33501,7 @@ struct svc_weave_cursor_sprite
  */
 static bool
 svc_weave_cursor_sprite_get(struct d3d11_service_system *sys,
-                            struct d3d11_client_render_resources *r,
+                            struct svc_weave_window *r,
                             const struct xrt_weave_cursor_request &req,
                             float dpi_scale,
                             float m_per_px,
@@ -32763,7 +33605,7 @@ svc_weave_cursor_sprite_get(struct d3d11_service_system *sys,
 /*!
  * Draw the weave-rect cursor into @p rtv (the batch SBS scratch, @p layout
  * NULL: two tiles of the window side by side; or the v6 crop, @p layout set),
- * before the weave. Fills c->render.wc_out. @p lift_rect_mask: rect indices
+ * before the weave. Fills the window's wc_out. @p lift_rect_mask: rect indices
  * a lifted rect's own (v6) cursor owns.
  */
 static int
@@ -32781,7 +33623,7 @@ svc_weave_cursor_draw_impl(struct d3d11_service_system *sys,
                            float target_w,
                            float target_h)
 {
-	struct d3d11_client_render_resources *r = &c->render;
+	struct svc_weave_window *r = svc_win_cur(c);
 	const uint64_t now_ns = os_monotonic_get_ns();
 	if (rect_count > XRT_WEAVE_CURSOR_MAX_RECTS) {
 		rect_count = XRT_WEAVE_CURSOR_MAX_RECTS;
@@ -32810,7 +33652,7 @@ svc_weave_cursor_draw_impl(struct d3d11_service_system *sys,
 
 	// Window DPI and pitch first: the sprite is resolved on every request, so
 	// the reported generation is right even on a frame that draws nothing.
-	HWND hwnd = r->weave_hwnd;
+	HWND hwnd = svc_win_cur(c)->weave_hwnd;
 	if (hwnd == nullptr) {
 		return SVC_WC_NO_WINDOW;
 	}
@@ -33034,10 +33876,10 @@ svc_weave_cursor_draw(struct d3d11_service_system *sys,
 	const int why = rtv == nullptr ? (int)SVC_WC_NO_TILES
 	                               : svc_weave_cursor_draw_impl(sys, c, dp, req, rects, rect_count, layout, win_w,
 	                                                            win_h, lift_rect_mask, rtv, target_w, target_h);
-	if (why != c->render.wc_reason) {
-		c->render.wc_reason = why;
+	if (why != svc_win_cur(c)->wc_reason) {
+		svc_win_cur(c)->wc_reason = why;
 		U_LOG_W("[weave cursor] '%s': %s (sprite generation %llu, ADR-046 Amendment 4)", c->slot_app_name,
-		        svc_weave_cursor_reason_str(why), (unsigned long long)c->render.wc_sprite_gen);
+		        svc_weave_cursor_reason_str(why), (unsigned long long)svc_win_cur(c)->wc_sprite_gen);
 	}
 }
 
@@ -33121,7 +33963,7 @@ lift_weave_rect_batch(struct d3d11_service_system *sys,
 
 	const float rx = (float)rect.offset.w, ry = (float)rect.offset.h;
 	const float rw = (float)rect.extent.w, rh = (float)rect.extent.h;
-	ID3D11RenderTargetView *rtv = c->render.weave_sbs_rtv.get();
+	ID3D11RenderTargetView *rtv = svc_win_cur(c)->weave_sbs_rtv.get();
 	const float atw = (float)(win_w * 2), ath = (float)win_h;
 
 	struct d3d11_lift_pin pin = {};
@@ -33175,7 +34017,7 @@ lift_weave_rect_batch(struct d3d11_service_system *sys,
 				cv[eye].src_view = eye == 0 ? vl : vr;
 			}
 			if (svc_lift_cursor_draw(sys, c, &pin, b->depth_cursor_flags, rect, cv, 2, rtv, atw, ath)) {
-				c->render.lift_cursor_mask |= 1u << (uint32_t)(b - bindings);
+				svc_win_cur(c)->lift_cursor_mask |= 1u << (uint32_t)(b - bindings);
 			}
 		}
 		d3d11_lift_unpin(&pin);
@@ -33215,8 +34057,8 @@ lift_weave_rects_nview(struct d3d11_service_system *sys,
 	const uint32_t cvw = layout->content_view_w, cvh = layout->content_view_h;
 	const float sx = (float)cvw / (float)win_w, sy = (float)cvh / (float)win_h;
 	const uint32_t packed_w = layout->tile_columns * cvw, packed_h = layout->tile_rows * cvh;
-	ID3D11ShaderResourceView *crop_srv = c->render.weave_crop_srv.get();
-	ID3D11RenderTargetView *crop_rtv = c->render.weave_crop_rtv.get();
+	ID3D11ShaderResourceView *crop_srv = svc_win_cur(c)->weave_crop_srv.get();
+	ID3D11RenderTargetView *crop_rtv = svc_win_cur(c)->weave_crop_rtv.get();
 
 	lift_refresh_eyes(sys, c);
 	for (uint32_t k = 0; k < binding_count; k++) {
@@ -33303,7 +34145,7 @@ lift_weave_rects_nview(struct d3d11_service_system *sys,
 			}
 			if (svc_lift_cursor_draw(sys, c, &pin, b->depth_cursor_flags, r, cv, layout->view_count,
 			                         crop_rtv, (float)packed_w, (float)packed_h)) {
-				c->render.lift_cursor_mask |= 1u << k;
+				svc_win_cur(c)->lift_cursor_mask |= 1u << k;
 			}
 		}
 		d3d11_lift_unpin(&pin);
@@ -33317,19 +34159,19 @@ static bool
 weave_ensure_output(struct d3d11_service_compositor *c, uint32_t w, uint32_t h)
 {
 	struct d3d11_service_system *sys = c->sys;
-	if (c->render.weave_output_texture != nullptr && c->render.weave_output_w == w &&
-	    c->render.weave_output_h == h) {
+	if (svc_win_cur(c)->weave_output_texture != nullptr && svc_win_cur(c)->weave_output_w == w &&
+	    svc_win_cur(c)->weave_output_h == h) {
 		return true; // already sized
 	}
 
 	// Tear down the old output texture/RTV/handle (fence is kept across resize —
 	// its value must stay monotonic for the caller's GPU wait).
-	if (c->render.weave_output_handle != nullptr) {
-		CloseHandle(c->render.weave_output_handle);
-		c->render.weave_output_handle = nullptr;
+	if (svc_win_cur(c)->weave_output_handle != nullptr) {
+		CloseHandle(svc_win_cur(c)->weave_output_handle);
+		svc_win_cur(c)->weave_output_handle = nullptr;
 	}
-	c->render.weave_output_rtv.reset();
-	c->render.weave_output_texture.reset();
+	svc_win_cur(c)->weave_output_rtv.reset();
+	svc_win_cur(c)->weave_output_texture.reset();
 
 	D3D11_TEXTURE2D_DESC od = {};
 	od.Width = w;
@@ -33341,36 +34183,36 @@ weave_ensure_output(struct d3d11_service_compositor *c, uint32_t w, uint32_t h)
 	od.Usage = D3D11_USAGE_DEFAULT;
 	od.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 	od.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-	HRESULT hr = sys->device->CreateTexture2D(&od, nullptr, c->render.weave_output_texture.put());
+	HRESULT hr = sys->device->CreateTexture2D(&od, nullptr, svc_win_cur(c)->weave_output_texture.put());
 	if (SUCCEEDED(hr)) {
-		hr = sys->device->CreateRenderTargetView(c->render.weave_output_texture.get(), nullptr,
-		                                         c->render.weave_output_rtv.put());
+		hr = sys->device->CreateRenderTargetView(svc_win_cur(c)->weave_output_texture.get(), nullptr,
+		                                         svc_win_cur(c)->weave_output_rtv.put());
 	}
 	wil::com_ptr<IDXGIResource1> dxgi_res1;
 	if (SUCCEEDED(hr)) {
-		hr = c->render.weave_output_texture->QueryInterface(IID_PPV_ARGS(dxgi_res1.put()));
+		hr = svc_win_cur(c)->weave_output_texture->QueryInterface(IID_PPV_ARGS(dxgi_res1.put()));
 	}
 	if (SUCCEEDED(hr)) {
 		hr = dxgi_res1->CreateSharedHandle(nullptr,
 		                                   DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr,
-		                                   &c->render.weave_output_handle);
+		                                   &svc_win_cur(c)->weave_output_handle);
 	}
 	// Service→caller fence: signaled after each weave, caller waits before present.
-	if (SUCCEEDED(hr) && c->render.weave_fence == nullptr) {
-		hr = sys->device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(c->render.weave_fence.put()));
+	if (SUCCEEDED(hr) && svc_win_cur(c)->weave_fence == nullptr) {
+		hr = sys->device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(svc_win_cur(c)->weave_fence.put()));
 		if (SUCCEEDED(hr)) {
-			hr = c->render.weave_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
-			                                               &c->render.weave_fence_handle);
+			hr = svc_win_cur(c)->weave_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+			                                               &svc_win_cur(c)->weave_fence_handle);
 		}
 	}
 	if (FAILED(hr)) {
 		U_LOG_E("#625 weave: output texture/fence create failed: 0x%08lx", hr);
-		if (c->render.weave_output_handle != nullptr) {
-			CloseHandle(c->render.weave_output_handle);
-			c->render.weave_output_handle = nullptr;
+		if (svc_win_cur(c)->weave_output_handle != nullptr) {
+			CloseHandle(svc_win_cur(c)->weave_output_handle);
+			svc_win_cur(c)->weave_output_handle = nullptr;
 		}
-		c->render.weave_output_rtv.reset();
-		c->render.weave_output_texture.reset();
+		svc_win_cur(c)->weave_output_rtv.reset();
+		svc_win_cur(c)->weave_output_texture.reset();
 		return false;
 	}
 	// #1058: a freshly created texture's contents are undefined, and the weave
@@ -33382,12 +34224,12 @@ weave_ensure_output(struct d3d11_service_compositor *c, uint32_t w, uint32_t h)
 	// texture that no longer exists.
 	{
 		const float out_transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-		sys->context->ClearRenderTargetView(c->render.weave_output_rtv.get(), out_transparent);
-		c->render.weave_gen_count = 0;
+		sys->context->ClearRenderTargetView(svc_win_cur(c)->weave_output_rtv.get(), out_transparent);
+		svc_win_cur(c)->weave_gen_count = 0;
 	}
-	c->render.weave_output_w = w;
-	c->render.weave_output_h = h;
-	c->render.weave_output_woven = false;
+	svc_win_cur(c)->weave_output_w = w;
+	svc_win_cur(c)->weave_output_h = h;
+	svc_win_cur(c)->weave_output_woven = false;
 	U_LOG_W("#625 weave: server output %ux%u shared texture + service→caller fence ready", w, h);
 	return true;
 }
@@ -33477,7 +34319,8 @@ weave_force_3d_if_needed(struct d3d11_service_system *sys, struct d3d11_service_
 	// #961: DP first, events after confirmation.
 	// #965/#966: the present-owner submit path must not mutate mode/geometry
 	// inline — it queues the request and returns; the panel owner applies it.
-	bool landed = service_request_mode_transition(sys, c, mode_idx, true, /*skip_dp*/ mask_capable, "weave_3d");
+	bool landed = service_request_mode_transition(sys, c, mode_idx, true, /*skip_dp*/ mask_capable, "weave_3d",
+	                                              /*lease_required*/ true);
 	U_LOG_W("[weave_3d] present-owner: SR was 2D — forcing 3D (mode %u -> %u) so the eye tracker locks%s%s",
 	        prev_idx, mode_idx, mask_capable ? " (panel driven by the published wish)" : "",
 	        landed ? "" : " — DP REJECTED");
@@ -33580,7 +34423,7 @@ service_override_wish_reconcile(struct d3d11_service_system *sys, struct d3d11_m
 		if (!comp_override_wish_must_withdraw(asked, sys->workspace_mode, s == ov)) {
 			continue;
 		}
-		std::unique_lock<std::mutex> dp_guard(c->weave_dp_mutex, std::try_to_lock);
+		std::unique_lock<std::mutex> dp_guard(svc_win_lead(c)->weave_dp_mutex, std::try_to_lock);
 		if (!dp_guard.owns_lock()) {
 			continue; // its display processor is being created; next tick
 		}
@@ -33590,7 +34433,7 @@ service_override_wish_reconcile(struct d3d11_service_system *sys, struct d3d11_m
 		const char *where = "a display processor that is gone";
 		struct xrt_display_processor_d3d11 *dp = nullptr;
 		if (asked_dp != nullptr && !service_device_removed(sys)) {
-			if (c->render.weave_dp == asked_dp) {
+			if (svc_win_lead(c)->weave_dp == asked_dp) {
 				dp = asked_dp;
 				where = "its own display processor";
 			} else if (mc->display_processor == asked_dp) {
@@ -33600,7 +34443,7 @@ service_override_wish_reconcile(struct d3d11_service_system *sys, struct d3d11_m
 		}
 		// Clears the mask on @p dp when one stands, and resets the wish state.
 		service_weave_wish_withdraw(sys, c, dp, "a workspace controller owns the panel");
-		if (dp != nullptr && dp == c->render.weave_dp) {
+		if (dp != nullptr && dp == svc_win_lead(c)->weave_dp) {
 			(void)DP_REQUEST_DISPLAY_MODE(dp, false);
 		}
 		c->weave_asked_3d_dp.store(nullptr, std::memory_order_release);
@@ -33649,7 +34492,7 @@ service_wish_replay_tick(struct d3d11_service_system *sys, struct d3d11_multi_co
 		if (c == nullptr || c->wish_replay.left == 0) {
 			continue;
 		}
-		std::unique_lock<std::mutex> dp_guard(c->weave_dp_mutex, std::try_to_lock);
+		std::unique_lock<std::mutex> dp_guard(svc_win_lead(c)->weave_dp_mutex, std::try_to_lock);
 		if (!dp_guard.owns_lock()) {
 			continue; // its display processor is being created; next tick
 		}
@@ -33661,28 +34504,55 @@ service_wish_replay_tick(struct d3d11_service_system *sys, struct d3d11_multi_co
 		wish_st.holds_override = client_holds_foreground_override(sys, c);
 		wish_st.focused = c->state_focused;
 		wish_st.have_dp = dp != nullptr;
-		wish_st.dp_is_own = dp != nullptr && dp == c->render.weave_dp;
+		wish_st.dp_is_own = dp != nullptr && dp == svc_win_lead(c)->weave_dp;
 
-		const bool standing =
-		    c->zone_published && !c->zone_mask_dp_rejected && comp_override_wish_may_publish(&wish_st) &&
-		    c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp &&
-		    c->hw_override.load(std::memory_order_acquire) != 0 && c->wish_mask_staged_srv != nullptr &&
-		    mask_dev != nullptr && c->wish_mask_device == mask_dev;
+		// ADR-067 R4: a session that carries a screen's mask repeats that one.
+		const bool desk_mask = comp_weave_window_table_uses_objects(&c->weave_tab) &&
+		                       sys->weave_desk_screen.load(std::memory_order_acquire) != 0 &&
+		                       sys->weave_desk.load(std::memory_order_acquire) != nullptr;
+		ID3D11ShaderResourceView *replay_srv =
+		    desk_mask ? sys->weave_desk_srv.get() : c->wish_mask_staged_srv.get();
+		const ID3D11Device *replay_dev = desk_mask ? sys->weave_desk_device : c->wish_mask_device;
+		uint32_t replay_w = desk_mask ? sys->weave_desk_w : c->wish_mask_w;
+		uint32_t replay_h = desk_mask ? sys->weave_desk_h : c->wish_mask_h;
+		const bool standing = c->zone_published && !c->zone_mask_dp_rejected &&
+		                      comp_override_wish_may_publish(&wish_st) &&
+		                      c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp &&
+		                      c->hw_override.load(std::memory_order_acquire) != 0 && replay_srv != nullptr &&
+		                      mask_dev != nullptr && replay_dev == mask_dev;
 		if (!comp_wish_replay_take(&c->wish_replay, standing, now_ns)) {
 			continue;
 		}
 
-		HWND wnd = c->render.weave_hwnd != nullptr ? c->render.weave_hwnd : c->render.hwnd;
+		HWND wnd = svc_win_lead(c)->weave_hwnd != nullptr ? svc_win_lead(c)->weave_hwnd : c->render.hwnd;
 		RECT cr = {};
 		POINT origin = {0, 0};
-		if (wnd == nullptr || !GetClientRect(wnd, &cr) || cr.right <= 0 || cr.bottom <= 0 ||
-		    !ClientToScreen(wnd, &origin)) {
+		if (desk_mask) {
+			// ADR-067 R4: the screen's mask, anchored on the screen.
+			if (c->weave_union_dp != dp || sys->weave_desk_seq == 0 ||
+			    c->weave_union_key != sys->weave_desk_seq) {
+				continue;
+			}
+			origin.x = sys->weave_desk_rect.left;
+			origin.y = sys->weave_desk_rect.top;
+			cr.right = (LONG)(sys->weave_desk_rect.right - sys->weave_desk_rect.left);
+			cr.bottom = (LONG)(sys->weave_desk_rect.bottom - sys->weave_desk_rect.top);
+		} else if (comp_weave_window_table_uses_objects(&c->weave_tab)) {
+			// ADR-067 R3: the session's union, anchored on its box as it was published.
+			if (c->weave_union_dp != dp || !c->weave_union.any) {
+				continue;
+			}
+			origin.x = c->weave_union.x;
+			origin.y = c->weave_union.y;
+			cr.right = (LONG)c->weave_union.w;
+			cr.bottom = (LONG)c->weave_union.h;
+		} else if (wnd == nullptr || !GetClientRect(wnd, &cr) || cr.right <= 0 || cr.bottom <= 0 ||
+		           !ClientToScreen(wnd, &origin)) {
 			continue;
 		}
 		if (!xrt_display_processor_d3d11_publish_local_zone_mask(
-		        dp, svc_context_for_device(sys, mask_dev), c->wish_mask_staged_srv.get(), c->wish_mask_w,
-		        c->wish_mask_h, (int32_t)origin.x, (int32_t)origin.y, (uint32_t)cr.right, (uint32_t)cr.bottom,
-		        c->zone_publish_seq)) {
+		        dp, svc_context_for_device(sys, mask_dev), replay_srv, replay_w, replay_h, (int32_t)origin.x,
+		        (int32_t)origin.y, (uint32_t)cr.right, (uint32_t)cr.bottom, c->zone_publish_seq)) {
 			// The next submit meets the same refusal and falls back there.
 			comp_wish_replay_disarm(&c->wish_replay);
 		}
@@ -33815,6 +34685,22 @@ service_weave_wish_watchdog(struct d3d11_service_system *sys,
 	service_weave_note_asked_3d(sys, c, dp); // #3100
 }
 
+//! ADR-067 R3: republish the wish of every session with window objects that has a window on @p hwnd.
+static void
+svc_objects_republish_for_hwnd(struct d3d11_service_system *sys, HWND hwnd);
+
+//! ADR-067 R3: where a session's union mask sits on the desktop, and its key.
+struct svc_wish_anchor
+{
+	int32_t x, y;
+	uint32_t w, h;
+	uint64_t key;
+	//! ADR-067 R4: a mask that is already drawn (a screen's), with its size.
+	//! NULL = draw one from the rect lists.
+	ID3D11ShaderResourceView *srv;
+	uint32_t mask_w, mask_h;
+};
+
 /*!
  * XR_DXR_weave v8 (browser#88): publish this submit's per-region hardware wish.
  *
@@ -33847,21 +34733,22 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
                            const struct xrt_rect *flat_rects,
                            uint32_t flat_rect_count,
                            uint32_t win_w,
-                           uint32_t win_h)
+                           uint32_t win_h,
+                           const struct svc_wish_anchor *anchor = nullptr)
 {
 	// ADR-027 v1: the wish is inert under a spatial workspace (the controller owns
 	// the panel). #961: and only the lease holder may move it.
 	// #3100: the one exception under a controller is the client holding the
 	// foreground override, on its OWN display processor. The rule is
 	// comp_override_wish_may_publish; this only reads the state it needs.
-	// `render.weave_dp` is this client's own, written on this client's thread
+	// the window's `weave_dp` is this client's own, written on this client's thread
 	// and released by the render thread under the render_mutex held here.
 	struct comp_override_wish_state wish_st = {};
 	wish_st.workspace_mode = sys->workspace_mode;
 	wish_st.holds_override = client_holds_foreground_override(sys, c);
 	wish_st.focused = c->state_focused;
 	wish_st.have_dp = dp != nullptr;
-	wish_st.dp_is_own = dp != nullptr && dp == c->render.weave_dp;
+	wish_st.dp_is_own = dp != nullptr && dp == svc_win_lead(c)->weave_dp;
 	if (!comp_override_wish_may_publish(&wish_st)) {
 		return;
 	}
@@ -33909,15 +34796,19 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// submit just updated, so a display processor made while the window is away is
 	// never asked for 3D, and the first submit that touches the primary again
 	// publishes at once.
-	if (c->weave_segs != nullptr && !comp_d3d11_segments_primary_covered(c->weave_segs)) {
-		c->weave_wish_withheld = true;
+	// ADR-067 R4: a screen's mask is not one window's. It holds exactly what is
+	// on that screen, of every window, so there is nothing to withhold.
+	const bool screen_mask = anchor != nullptr && anchor->srv != nullptr;
+	if (!screen_mask && svc_win_lead(c)->weave_segs != nullptr &&
+	    !comp_d3d11_segments_primary_covered(svc_win_lead(c)->weave_segs)) {
+		svc_win_lead(c)->weave_wish_withheld = true;
 		comp_wish_replay_disarm(&c->wish_replay); // it would repeat the wish withheld here
 		c->wish_watchdog_submits = 0;             // the lens is 2D on purpose
 		return;
 	}
-	if (c->weave_wish_withheld) {
+	if (svc_win_lead(c)->weave_wish_withheld) {
 		// Back: from scratch, or the DP keeps the 2D for an unchanged mask.
-		c->weave_wish_withheld = false;
+		svc_win_lead(c)->weave_wish_withheld = false;
 		if (c->zone_published) {
 			xrt_display_processor_d3d11_clear_local_zone_mask(dp);
 			c->zone_published = false;
@@ -33934,10 +34825,16 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// Screen anchor: the client area's origin in physical screen pixels. The DP
 	// maps mask space onto this rect, which is also what makes the STICKY
 	// screen-space rects convertible to window space.
-	RECT cr;
+	RECT cr = {};
 	POINT origin = {0, 0};
-	if (wnd == nullptr || !IsWindow(wnd) || !GetClientRect(wnd, &cr) || cr.right <= 0 || cr.bottom <= 0 ||
-	    !ClientToScreen(wnd, &origin)) {
+	if (anchor != nullptr) {
+		// ADR-067 R3: a session's union. Its space is the box of its woven windows.
+		origin.x = anchor->x;
+		origin.y = anchor->y;
+		cr.right = (LONG)anchor->w;
+		cr.bottom = (LONG)anchor->h;
+	} else if (wnd == nullptr || !IsWindow(wnd) || !GetClientRect(wnd, &cr) || cr.right <= 0 || cr.bottom <= 0 ||
+	           !ClientToScreen(wnd, &origin)) {
 		return;
 	}
 
@@ -33953,30 +34850,46 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// client was covered, about to be revised) stays out of the wish until the
 	// client re-sends it or the grace expires.
 	bool sticky_suspended = false;
-	if (c->weave_screen_flat_suspended_until_ns != 0) {
-		if ((int64_t)os_monotonic_get_ns() < c->weave_screen_flat_suspended_until_ns) {
+	if (svc_win_lead(c)->weave_screen_flat_suspended_until_ns != 0) {
+		if ((int64_t)os_monotonic_get_ns() < svc_win_lead(c)->weave_screen_flat_suspended_until_ns) {
 			sticky_suspended = true;
 		} else {
-			c->weave_screen_flat_suspended_until_ns = 0;
+			svc_win_lead(c)->weave_screen_flat_suspended_until_ns = 0;
 			U_LOG_W(
 			    "[weave_wish] sticky screen-flat suspension expired without a new flat-regions call — "
 			    "%u latched rect(s) back in the wish (#939)",
-			    c->weave_screen_flat_rect_count);
+			    svc_win_lead(c)->weave_screen_flat_rect_count);
 		}
 	}
 	for (uint32_t i = 0;
-	     !sticky_suspended && i < c->weave_screen_flat_rect_count && merged_count < WEAVE_WISH_MAX_FLAT_RECTS;
+	     anchor == nullptr && !sticky_suspended && i < svc_win_lead(c)->weave_screen_flat_rect_count &&
+	     merged_count < WEAVE_WISH_MAX_FLAT_RECTS;
 	     i++) {
-		struct xrt_rect r = c->weave_screen_flat_rects[i];
+		struct xrt_rect r = svc_win_lead(c)->weave_screen_flat_rects[i];
 		r.offset.w -= (int32_t)origin.x;
 		r.offset.h -= (int32_t)origin.y;
 		merged[merged_count++] = r;
 	}
 
+	// The 2D list that goes into the mask. A union (ADR-067 R3) comes complete:
+	// each window's sticky rects are in it already, clipped to that window.
+	const struct xrt_rect *use_flat = merged_count > 0 ? merged : nullptr;
+	uint32_t use_flat_count = merged_count;
+	if (anchor != nullptr) {
+		use_flat = flat_rects;
+		use_flat_count = flat_rect_count;
+	}
 	uint32_t mask_w = win_w, mask_h = win_h;
-	ID3D11ShaderResourceView *srv =
-	    service_update_zone_wish_mask(sys, c, dp, rects, rect_count, merged_count > 0 ? merged : nullptr,
-	                                  merged_count, win_w, win_h, &mask_w, &mask_h);
+	ID3D11ShaderResourceView *srv = nullptr;
+	if (screen_mask) {
+		srv = anchor->srv;
+		mask_w = anchor->mask_w;
+		mask_h = anchor->mask_h;
+	} else {
+		srv =
+		    service_update_zone_wish_mask(sys, c, dp, rects, rect_count, use_flat, use_flat_count, win_w, win_h,
+		                                  &mask_w, &mask_h, anchor != nullptr ? &anchor->key : nullptr);
+	}
 	if (srv == nullptr) {
 		return;
 	}
@@ -33987,10 +34900,11 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	    (uint32_t)cr.right, (uint32_t)cr.bottom, c->zone_publish_seq);
 	if (ok) {
 		if (!c->zone_published) {
-			U_LOG_W("[weave_wish] published to the %s DP (%ux%u mask @ screen %ld,%ld %ldx%ld, "
-			        "%u 3D rect(s) - %u flat rect(s))",
-			        pipeline_always_on(sys) ? "panel" : "per-client", mask_w, mask_h, origin.x, origin.y,
-			        cr.right, cr.bottom, rect_count, merged_count);
+			U_LOG_W(
+			    "[weave_wish] published to the %s DP (%ux%u mask @ screen %ld,%ld %ldx%ld, "
+			    "%u 3D rect(s) - %u flat rect(s))",
+			    pipeline_always_on(sys) ? "panel" : "per-client", mask_w, mask_h, origin.x, origin.y,
+			    cr.right, cr.bottom, rect_count, use_flat_count);
 		}
 		// #3100: remember which display processor was asked, so the render thread
 		// can take it back there (service_override_wish_reconcile). The WARN is on
@@ -33999,7 +34913,7 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 		    wish_st.workspace_mode &&
 		    !(c->weave_ask_under_override && c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp);
 		c->zone_published = true;
-		c->wish_flat = comp_panel_vote_wish_is_flat(rects, rect_count, merged, merged_count); // #3105
+		c->wish_flat = comp_panel_vote_wish_is_flat(rects, rect_count, use_flat, use_flat_count); // #3105
 		service_weave_note_asked_3d(sys, c, dp);
 		comp_wish_replay_arm(&c->wish_replay, (int64_t)os_monotonic_get_ns()); // #3105
 		if (override_edge) {
@@ -34009,7 +34923,7 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 			    c->slot_app_name);
 		}
 		service_weave_wish_watchdog(sys, c, dp,
-		                            wish_definitely_nonempty(rects, rect_count, merged, merged_count));
+		                            wish_definitely_nonempty(rects, rect_count, use_flat, use_flat_count));
 	} else if (!c->zone_mask_dp_rejected) {
 		c->zone_mask_dp_rejected = true;
 		// Withdraw any mask an EARLIER submit published successfully. Leaving one
@@ -34038,7 +34952,7 @@ comp_d3d11_service_weave_set_overlay_unchanged(struct xrt_compositor *xc, bool o
 		return;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	c->render.weave_overlay_unchanged_next = overlay_unchanged;
+	svc_win_cur(c)->weave_overlay_unchanged_next = overlay_unchanged;
 }
 
 extern "C" void
@@ -34064,7 +34978,7 @@ uint32_t
 comp_d3d11_service_weave_lift_cursor_mask(struct xrt_compositor *xc)
 {
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	return c != nullptr ? c->render.lift_cursor_mask : 0u;
+	return c != nullptr ? svc_win_cur(c)->lift_cursor_mask : 0u;
 }
 
 void
@@ -34075,8 +34989,8 @@ comp_d3d11_service_weave_set_cursor_request(struct xrt_compositor *xc, const str
 		return;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	c->render.wc_req_next = *req;
-	c->render.wc_req_next_valid = true;
+	svc_win_cur(c)->wc_req_next = *req;
+	svc_win_cur(c)->wc_req_next_valid = true;
 }
 
 void
@@ -34093,12 +35007,12 @@ comp_d3d11_service_weave_set_cursor_sprite_texture(struct xrt_compositor *xc,
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// Latest wins: an unconsumed older carrier is dropped (imported by the
 	// next submit whose request names this generation).
-	if (c->render.wc_tex_handle != nullptr) {
-		weave_close_cached(c->render.wc_tex_handle, c->render.wc_tex_is_dxgi);
+	if (svc_win_cur(c)->wc_tex_handle != nullptr) {
+		weave_close_cached(svc_win_cur(c)->wc_tex_handle, svc_win_cur(c)->wc_tex_is_dxgi);
 	}
-	c->render.wc_tex_handle = h;
-	c->render.wc_tex_is_dxgi = is_dxgi;
-	c->render.wc_tex_info = *info;
+	svc_win_cur(c)->wc_tex_handle = h;
+	svc_win_cur(c)->wc_tex_is_dxgi = is_dxgi;
+	svc_win_cur(c)->wc_tex_info = *info;
 }
 
 void
@@ -34112,7 +35026,7 @@ comp_d3d11_service_weave_get_cursor_state(struct xrt_compositor *xc, struct xrt_
 		return;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	*out_state = c->render.wc_out;
+	*out_state = svc_win_cur(c)->wc_out;
 }
 
 void
@@ -34123,7 +35037,7 @@ comp_d3d11_service_weave_set_overlay_filter_strength(struct xrt_compositor *xc, 
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// The wire is untrusted: anything outside [0,1] (incl. NaN) means "default".
-	c->render.weave_overlay_filter_strength_next = (strength >= 0.0f && strength <= 1.0f) ? strength : -1.0f;
+	svc_win_cur(c)->weave_overlay_filter_strength_next = (strength >= 0.0f && strength <= 1.0f) ? strength : -1.0f;
 }
 
 void
@@ -34152,8 +35066,8 @@ comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struc
 	render_mutex_fair_lock lock(sys);
 	const uint64_t now_ns = (uint64_t)os_monotonic_get_ns();
 	// The route that recorded last owns the fences being reported.
-	struct svc_weave_pf_route *r = c->render.weave_pf_reports != nullptr ? c->render.weave_pf_reports
-	                                                                     : &c->render.weave_pf_weave;
+	struct svc_weave_pf_route *r = svc_win_cur(c)->weave_pf_reports != nullptr ? svc_win_cur(c)->weave_pf_reports
+	                                                                     : &svc_win_cur(c)->weave_pf_weave;
 	r->seen = true;
 	for (uint32_t i = 0; i < count; i++) {
 		const enum comp_weave_pf_verdict v =
@@ -34179,6 +35093,9 @@ comp_d3d11_service_weave_set_input_fence_value(struct xrt_compositor *xc, uint64
 	d3d11_service_compositor_from_xrt(xc)->render.weave_in_fence_value_next = value;
 }
 
+static bool
+svc_weave_bound_window_dead(struct d3d11_service_compositor *c, const char *who);
+
 bool
 comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
                                                  uint32_t rect_count,
@@ -34195,18 +35112,33 @@ comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
 	if (sys == nullptr) {
 		return false;
 	}
+	// browser-pvt#378: a latch for a dead window can never be republished, and
+	// answering it "success" is what kept an unfixed client's failure streak
+	// from ever tripping (this call repeats while the page is up). Refuse it,
+	// like the submit, until the client binds a live window.
+	if (svc_weave_bound_window_dead(c, "sticky flat latch")) {
+		return false;
+	}
 
 	render_mutex_fair_lock lock(sys);
 
 	// SET, not add: the latch is replaced wholesale, and count 0 clears it.
 	for (uint32_t i = 0; i < rect_count; i++) {
-		c->weave_screen_flat_rects[i] = screen_rects[i];
+		svc_win_cur(c)->weave_screen_flat_rects[i] = screen_rects[i];
 	}
-	c->weave_screen_flat_rect_count = rect_count;
+	svc_win_cur(c)->weave_screen_flat_rect_count = rect_count;
 	// #939: the client spoke — whatever pipeline_rearm_focus_wish suspended is
 	// superseded by this call, so the new latch takes effect at once.
-	c->weave_screen_flat_suspended_until_ns = 0;
+	svc_win_cur(c)->weave_screen_flat_suspended_until_ns = 0;
 	U_LOG_W("[weave_wish] sticky screen flat regions latched: %u rect(s)", rect_count);
+
+	// ADR-067 R3: the latch is for the OS window, whichever session weaves it. A
+	// session with window objects that has this window takes it into its mask at
+	// once (a browser sets it from one session and submits from another).
+	svc_objects_republish_for_hwnd(sys, svc_win_cur(c)->weave_hwnd);
+	if (comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		return true;
+	}
 
 	// Apply immediately when a wish is already live, so screen furniture goes flat
 	// without waiting for the next submit.
@@ -34226,7 +35158,7 @@ comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
 	// was missing. `zone_published` still gates it, so a client that never
 	// published cannot withdraw something it does not own.
 	struct xrt_display_processor_d3d11 *dp = svc_client_weave_dp(sys, c); // #1172
-	HWND wnd = c->render.weave_hwnd != nullptr ? c->render.weave_hwnd : c->render.hwnd;
+	HWND wnd = svc_win_cur(c)->weave_hwnd != nullptr ? svc_win_cur(c)->weave_hwnd : c->render.hwnd;
 	RECT cr = {};
 	// Named individually so a skip can SAY WHY. Five ANDed conditions with no
 	// diagnostic is how this cost a day: from outside the runtime it is not
@@ -34247,20 +35179,20 @@ comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
 		// geometry; only the flat set moved. Force the re-raster: the sticky list
 		// is merged in from a source the dirty check cannot see, so without this
 		// an unchanged rect set would short-circuit to the stale mask.
-		c->wish_win_w = 0;
-		c->wish_win_h = 0;
+		svc_win_cur(c)->wish_win_w = 0;
+		svc_win_cur(c)->wish_win_h = 0;
 
 		// Zero-initialised: last_count may legitimately be 0 now (#1203), and a
 		// zero-rect publish is the withdrawal path — nothing reads the array in
 		// that case, but leaving it indeterminate invites a warning and a future
 		// reader's doubt.
 		struct xrt_rect last_rects[XRT_MAX_LAYERS] = {};
-		uint32_t last_count = c->wish_rect_count;
+		uint32_t last_count = svc_win_cur(c)->wish_rect_count;
 		if (last_count > XRT_MAX_LAYERS) {
 			last_count = XRT_MAX_LAYERS;
 		}
 		for (uint32_t i = 0; i < last_count; i++) {
-			last_rects[i] = c->wish_rects[i];
+			last_rects[i] = svc_win_cur(c)->wish_rects[i];
 		}
 		// Per-submit flat rects are deliberately NOT reconstructed here: the
 		// cached list is already the MERGED one, so re-merging would double-count
@@ -34293,20 +35225,139 @@ comp_d3d11_service_weave_bind_window(struct xrt_compositor *xc, uint64_t hwnd)
 		        (void *)(uintptr_t)hwnd);
 		return false;
 	}
-	c->render.weave_hwnd = (HWND)(uintptr_t)hwnd;
-	// #964: the bind is where the PRESENTER switches: from here the pipeline
-	// never draws or presents for this client, it only hands it the panel. That
-	// the client IS a present-owner is known earlier, from its class
-	// (declared_present_owner, #3100); window parking must use that.
-	if (pipeline_always_on(c->sys) && c->render.weave_hwnd != nullptr) {
-		c->presenter = PRESENTER_SELF;
-		U_LOG_W("[pipeline] presenter=SELF (present-owner) hwnd=%p", (void *)c->render.weave_hwnd);
+	// browser-pvt#378: the owner at bind time, so a recycled handle reads dead.
+	// Queried before the lock: neither call sends a message to the window.
+	// ADR-067 R3: a session weaves its implicit window or window objects, never
+	// both. (Another session of the same application may use the other kind.)
+	if (comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		U_LOG_W(
+		    "ADR-067: REFUSING to bind the implicit window of '%s' - the session has weave window "
+		    "objects",
+		    c->slot_app_name);
+		return false;
 	}
+	DWORD pid = 0;
+	if (hwnd != 0) {
+		(void)GetWindowThreadProcessId((HWND)(uintptr_t)hwnd, &pid);
+	}
+
+	/*
+	 * browser-pvt#378: REPLACING the bound window on a live session is legal
+	 * (the browser rebinds a torn-off tab's window), and other threads read
+	 * the window's `weave_hwnd` and `presenter` while it happens: the render thread
+	 * (presenter selection, panel lease, focus), and a sibling session's weave /
+	 * snap (svc_weave_snap_owner, the windowless-DP owner search), all under
+	 * render_mutex. So write them under it too.
+	 *
+	 * Lock order: this takes render_mutex with NOTHING held — the IPC handler
+	 * calls in bare, and it runs on this client's own IPC thread, the same one
+	 * that runs its weave_submit, so a bind can never overlap this session's
+	 * own submit at all. Nothing below calls into the vendor SDK or takes
+	 * another lock, so the documented orders (`c->mutex` -> render_mutex ->
+	 * clients_mutex / immediate_ctx_mutex) cannot be inverted from here. The
+	 * screen offer the handler makes after a successful bind runs after this
+	 * function has returned, i.e. outside the lock.
+	 */
+	{
+		render_mutex_fair_lock lock(c->sys);
+		svc_win_cur(c)->weave_hwnd = (HWND)(uintptr_t)hwnd;
+		// #964: the bind is where the PRESENTER switches: from here the pipeline
+		// never draws or presents for this client, it only hands it the panel. That
+		// the client IS a present-owner is known earlier, from its class
+		// (declared_present_owner, #3100); window parking must use that.
+		if (pipeline_always_on(c->sys) && svc_win_cur(c)->weave_hwnd != nullptr) {
+			c->presenter = PRESENTER_SELF;
+			U_LOG_W("[pipeline] presenter=SELF (present-owner) hwnd=%p", (void *)svc_win_cur(c)->weave_hwnd);
+		}
+	}
+	// browser-pvt#378: a live (or cleared) binding ends any dead-window refusal.
+	// Client IPC thread only, like the check that sets it.
+	if (svc_win_cur(c)->weave_hwnd_dead) {
+		U_LOG_W("#378 weave: '%s' rebound to a live window — the dead-window refusal is cleared",
+		        c->slot_app_name);
+	}
+	svc_win_cur(c)->weave_hwnd_dead = false;
+	svc_win_cur(c)->weave_hwnd_pid = pid;
 	// NB: do NOT force 3D here — that would fire before the SR init settle window
 	// (#140 premature-flip → vendor poll demotes it). weave_force_3d_if_needed()
 	// in weave_submit does it deferred + self-healing once frames are flowing.
-	U_LOG_W("#625 weave: bound present-owner window hwnd=%p", (void *)c->render.weave_hwnd);
+	U_LOG_W("#625 weave: bound present-owner window hwnd=%p", (void *)(uintptr_t)hwnd);
 	return true;
+}
+
+/*!
+ * browser-pvt#378: DXR_WEAVE_REFUSE_DEAD_WINDOW (default 1). 0 keeps accepting
+ * a present-owner's submits after its bound window has died (the pre-#378
+ * behaviour: it weaves for a rect nobody can see, and a client that never
+ * rebinds never finds out); the once-per-binding WARN is still logged.
+ */
+static bool
+svc_weave_refuse_dead_window(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("DXR_WEAVE_REFUSE_DEAD_WINDOW");
+		on = (e != nullptr && e[0] == '0') ? 0 : 1;
+		if (on == 0) {
+			U_LOG_W(
+			    "DXR_WEAVE_REFUSE_DEAD_WINDOW=0: a present-owner whose bound window has died keeps "
+			    "having its weave submits accepted (#378 refusal off)");
+		}
+	}
+	return on == 1;
+}
+
+/*!
+ * browser-pvt#378: is this present-owner's bound window gone, and should its
+ * weave calls be refused for it?
+ *
+ * A present-owner binds one top-level window (weave_bind_window) and the
+ * service anchors the panel lease, wish mask and phase to it. When that window
+ * is closed while the client keeps submitting — the DisplayXR Browser's tab
+ * torn off into a second window, then the first window closed — nothing used
+ * to notice: GetClientRect failed, the submit fell back to the rect extent and
+ * kept weaving, every sticky latch logged "no usable window rect", and the
+ * client, seeing only successes, never reconnected (its reconnect path is the
+ * one that re-resolves the window). Refusing is the signal it does read:
+ * consecutive XR_ERROR_RUNTIME_FAILUREs trip its failure streak, and the
+ * reconnect binds the window that is alive.
+ *
+ * Client IPC thread only (the submit and the sticky latch both run there, as
+ * does the bind that clears the state). IsWindow / GetWindowThreadProcessId
+ * are user32 handle-table lookups that send no message, so the per-submit cost
+ * is negligible. One WARN per binding, never per frame.
+ *
+ * @return true when the call should be refused (window dead and the refusal
+ *         not disabled by DXR_WEAVE_REFUSE_DEAD_WINDOW=0).
+ */
+static bool
+svc_weave_bound_window_dead(struct d3d11_service_compositor *c, const char *who)
+{
+	HWND h = svc_win_cur(c)->weave_hwnd;
+	if (h == nullptr) {
+		return false; // no bound window: nothing to have died (unbound clients unchanged)
+	}
+	if (!svc_win_cur(c)->weave_hwnd_dead) {
+		DWORD pid = 0;
+		const bool is_window = IsWindow(h) != FALSE;
+		if (is_window) {
+			(void)GetWindowThreadProcessId(h, &pid);
+		}
+		if (is_window && (svc_win_cur(c)->weave_hwnd_pid == 0 || pid == svc_win_cur(c)->weave_hwnd_pid)) {
+			return false;
+		}
+		svc_win_cur(c)->weave_hwnd_dead = true;
+		const bool refuse = svc_weave_refuse_dead_window();
+		U_LOG_W(
+		    "#378 weave: '%s' bound present-owner window hwnd=%p is %s (seen at %s) — %s. A client "
+		    "that rebinds a live window (xrWeaveBindWindowDXR) clears this (once per binding)",
+		    c->slot_app_name, (void *)h,
+		    is_window ? "now another process's window (handle recycled)" : "no longer a window", who,
+		    refuse ? "REFUSING its weave submits and sticky flat latches (XRT_ERROR_WEAVE_REFUSED) so "
+		             "it reconnects and re-resolves its window"
+		           : "still accepting them (DXR_WEAVE_REFUSE_DEAD_WINDOW=0)");
+	}
+	return svc_weave_refuse_dead_window();
 }
 
 //! DIAGNOSTIC ONLY (browser#73) — dump a D3D11 texture to %TEMP%\<name>.png.
@@ -34787,14 +35838,14 @@ weave_timing_account(struct d3d11_service_system *sys,
 static void
 weave_seg_release(struct d3d11_service_compositor *c)
 {
-	comp_d3d11_segments_destroy(&c->weave_segs);
-	comp_d3d11_outcomp_destroy(&c->weave_seg_outcomp);
-	c->weave_seg_device = nullptr;
+	comp_d3d11_segments_destroy(&svc_win_cur(c)->weave_segs);
+	comp_d3d11_outcomp_destroy(&svc_win_cur(c)->weave_seg_outcomp);
+	svc_win_cur(c)->weave_seg_device = nullptr;
 	std::lock_guard<std::mutex> lk(c->seg_mutex);
 	struct xrt_segment_metrics none;
 	memset(&none, 0, sizeof(none)); // memcmp'd by the publish: padding too
-	(void)comp_segments_publish(&c->weave_seg_pub, &none);
-	c->weave_seg_out = c->weave_seg_pub;
+	(void)comp_segments_publish(&svc_win_cur(c)->weave_seg_pub, &none);
+	svc_win_cur(c)->weave_seg_out = svc_win_cur(c)->weave_seg_pub;
 }
 
 /*!
@@ -34828,7 +35879,7 @@ weave_seg_update(struct d3d11_service_system *sys,
 		if (c->seg_screens == nullptr) {
 			return false; // never enabled: the single-DP weave, untouched
 		}
-		rebuild = c->weave_seg_rebuild || c->weave_seg_device != dev;
+		rebuild = svc_win_cur(c)->weave_seg_rebuild || svc_win_cur(c)->weave_seg_device != dev;
 	}
 	if (rebuild) {
 		weave_seg_release(c);
@@ -34841,13 +35892,18 @@ weave_seg_update(struct d3d11_service_system *sys,
 				                                c->seg_pinned_display_id);
 				enabled = comp_d3d11_segments_enabled(ns);
 			}
-			c->weave_seg_rebuild = false;
+			svc_win_cur(c)->weave_seg_rebuild = false;
 		}
-		c->weave_segs = ns;
-		if (comp_d3d11_outcomp_create(dev, ctx, &c->weave_seg_outcomp) != XRT_SUCCESS) {
-			c->weave_seg_outcomp = nullptr; // segments that cannot weave then stay transparent, not flat 2D
+		svc_win_cur(c)->weave_segs = ns;
+		// The flat-2D fill is only drawn by a split weave, which needs enabled
+		// segments; a screen-list change rebuilds, so a box that gains a second
+		// screen gets it then. Not made otherwise: making one cost ~15 ms under
+		// render_mutex per window object (ADR-067), stalling the running windows.
+		if (enabled &&
+		    comp_d3d11_outcomp_create(dev, ctx, &svc_win_cur(c)->weave_seg_outcomp) != XRT_SUCCESS) {
+			svc_win_cur(c)->weave_seg_outcomp = nullptr; // segments that cannot weave then stay transparent, not flat 2D
 		}
-		c->weave_seg_device = dev; // tried once per device / list, never per frame
+		svc_win_cur(c)->weave_seg_device = dev; // tried once per device / list, never per frame
 		if (enabled) {
 			// Lifecycle (once per manager).
 			U_LOG_W(
@@ -34857,7 +35913,7 @@ weave_seg_update(struct d3d11_service_system *sys,
 			    (void *)c, c->client_pid, (void *)dev);
 		}
 	}
-	if (c->weave_segs == nullptr || !comp_d3d11_segments_enabled(c->weave_segs)) {
+	if (svc_win_cur(c)->weave_segs == nullptr || !comp_d3d11_segments_enabled(svc_win_cur(c)->weave_segs)) {
 		return false;
 	}
 	struct comp_seg_rect win = {};
@@ -34866,17 +35922,17 @@ weave_seg_update(struct d3d11_service_system *sys,
 	}
 	// ADR-047 Amendment 10: the present-owner's window's table (its enumerating
 	// session follows it through the IPC main loop).
-	if (!svc_view_size_follow_manager(sys, c, c->weave_segs, &win)) {
+	if (!svc_view_size_follow_manager(sys, c, svc_win_cur(c)->weave_segs, &win)) {
 		svc_view_size_follow_window(sys, c, &win);
 	}
 	const struct comp_seg_rect canvas = {0, 0, win.w, win.h};
 	const uint32_t mode_index =
 	    (sys->xdev != nullptr && sys->xdev->hmd != nullptr) ? sys->xdev->hmd->active_rendering_mode_index : 0;
-	const bool split = comp_d3d11_segments_update(c->weave_segs, &win, &canvas, ctx, mode_index);
+	const bool split = comp_d3d11_segments_update(svc_win_cur(c)->weave_segs, &win, &canvas, ctx, mode_index);
 	// Every segment DP follows the panel's 2D/3D state on the screens the
 	// window covers, 2D on one it left (#2247). The DPs of the primary screen:
 	// pipeline_primary_lens_tick and service_weave_publish_wish (#2579).
-	comp_d3d11_segments_set_display_mode(c->weave_segs, sys->hardware_display_3d);
+	comp_d3d11_segments_set_display_mode(svc_win_cur(c)->weave_segs, sys->hardware_display_3d);
 	*out_win = win;
 	return split;
 }
@@ -34920,7 +35976,7 @@ weave_seg_record(struct d3d11_service_system *sys,
 	sf.tile_columns = cols;
 	sf.tile_rows = rows;
 	sf.src_format = (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM; // as the single-DP weave declares it
-	sf.target_rtv = c->render.weave_output_rtv.get();
+	sf.target_rtv = svc_win_cur(c)->weave_output_rtv.get();
 	sf.target_width = win_w;
 	sf.target_height = win_h;
 	sf.canvas.x = 0;
@@ -34938,12 +35994,12 @@ weave_seg_record(struct d3d11_service_system *sys,
 	sf.screen_entries = true;
 	sf.active_slot = svc_active_slot(sys);
 	sf.primary_dp = dp;
-	sf.outcomp = c->weave_seg_outcomp;
-	comp_d3d11_segments_record(c->weave_segs, &sf);
+	sf.outcomp = svc_win_cur(c)->weave_seg_outcomp;
+	comp_d3d11_segments_record(svc_win_cur(c)->weave_segs, &sf);
 
 	// Leave exactly the state the single-DP weave leaves: the handback bound,
 	// full-target viewport and scissor.
-	ID3D11RenderTargetView *rtvs[] = {c->render.weave_output_rtv.get()};
+	ID3D11RenderTargetView *rtvs[] = {svc_win_cur(c)->weave_output_rtv.get()};
 	ctx->OMSetRenderTargets(1, rtvs, nullptr);
 	D3D11_VIEWPORT vp = {};
 	vp.Width = (float)win_w;
@@ -34971,15 +36027,15 @@ weave_seg_publish(struct d3d11_service_compositor *c,
 {
 	struct xrt_segment_metrics m;
 	memset(&m, 0, sizeof(m)); // memcmp'd by the publish: padding too
-	if (split && c->weave_segs != nullptr) {
+	if (split && svc_win_cur(c)->weave_segs != nullptr) {
 		const struct comp_seg_rect canvas = {0, 0, win->w, win->h};
-		(void)comp_d3d11_segments_get_metrics(c->weave_segs, win, &canvas, /*primary_has_dp*/ true, &m);
+		(void)comp_d3d11_segments_get_metrics(svc_win_cur(c)->weave_segs, win, &canvas, /*primary_has_dp*/ true, &m);
 	}
 	struct xrt_segment_metrics out;
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		(void)comp_segments_publish(&c->weave_seg_pub, &m);
-		out = c->weave_seg_pub;
+		(void)comp_segments_publish(&svc_win_cur(c)->weave_seg_pub, &m);
+		out = svc_win_cur(c)->weave_seg_pub;
 	}
 	for (uint32_t k = 0; k < out.count && k < XRT_MAX_SEGMENTS; k++) {
 		struct xrt_segment_metric *s = &out.seg[k];
@@ -34989,12 +36045,12 @@ weave_seg_publish(struct d3d11_service_compositor *c,
 				s->eyes = *primary_eyes;
 			}
 		} else {
-			s->have_eyes = comp_d3d11_segments_get_eyes(c->weave_segs, s->screen_id, &s->eyes);
+			s->have_eyes = comp_d3d11_segments_get_eyes(svc_win_cur(c)->weave_segs, s->screen_id, &s->eyes);
 		}
 	}
 	std::lock_guard<std::mutex> lk(c->seg_mutex);
-	c->weave_seg_out = out;
-	c->weave_seg_out_ns = (int64_t)os_monotonic_get_ns();
+	svc_win_cur(c)->weave_seg_out = out;
+	svc_win_cur(c)->weave_seg_out_ns = (int64_t)os_monotonic_get_ns();
 }
 
 /*!
@@ -35013,22 +36069,29 @@ weave_seg_publish(struct d3d11_service_compositor *c,
  *
  * Holding render_mutex.
  */
-static struct d3d11_service_compositor *
+static struct svc_weave_window *
 svc_weave_snap_owner(struct d3d11_service_compositor *c)
 {
-	if (c->render.weave_dp_windowless && c->render.weave_dp != nullptr) {
-		return c;
+	if (svc_win_cur(c)->weave_dp_windowless && svc_win_cur(c)->weave_dp != nullptr) {
+		return svc_win_cur(c);
 	}
-	HWND wnd = c->render.weave_hwnd;
+	HWND wnd = svc_win_cur(c)->weave_hwnd;
 	struct d3d11_multi_compositor *mc = c->sys->multi_comp;
 	if (wnd == nullptr || mc == nullptr) {
 		return nullptr;
 	}
 	for (int i = 0; i < D3D11_MULTI_MAX_CLIENTS; i++) {
 		struct d3d11_service_compositor *o = mc->clients[i].compositor;
-		if (o != nullptr && o != c && o->render.weave_hwnd == wnd && o->render.weave_dp_windowless &&
-		    o->render.weave_dp != nullptr) {
-			return o;
+		if (o == nullptr || o == c) {
+			continue;
+		}
+		// ADR-067 R3: any of its windows, implicit or object.
+		for (uint32_t wi = 0; wi < COMP_WEAVE_WINDOW_SLOTS; wi++) {
+			struct svc_weave_window *w = &o->weave_win[wi];
+			if (svc_win_slot_used(o, wi) && w->weave_hwnd == wnd && w->weave_dp_windowless &&
+			    w->weave_dp != nullptr) {
+				return w;
+			}
 		}
 	}
 	return nullptr;
@@ -35068,9 +36131,9 @@ seg_snap_dp_for_window(
 }
 
 static struct xrt_display_processor_d3d11 *
-weave_seg_snap_dp(struct d3d11_service_compositor *c, int32_t target_x, int32_t target_y)
+weave_seg_snap_dp(struct svc_weave_window *ww, int32_t target_x, int32_t target_y)
 {
-	return seg_snap_dp_for_window(c->weave_segs, c->render.weave_hwnd, target_x, target_y,
+	return seg_snap_dp_for_window(ww->weave_segs, ww->weave_hwnd, target_x, target_y,
 	                              /*target_is_client*/ false);
 }
 
@@ -35183,6 +36246,1410 @@ svc_weave_capture_dump_srv(struct d3d11_service_system *sys, ID3D11ShaderResourc
  * the 8K Leia panel) and anything wider only costs fill, because the opaque page covers it.
  */
 #define WEAVE_TILE_EDGE_UNDERLAY_PX 16.0f
+
+/*
+ *
+ * XR_DXR_weave v27 (ADR-067 R3): several weave windows per client.
+ *
+ * A window object is one more slot of the client's weave_win[]. The client's
+ * existing weave entry points act on its CURRENT window (svc_win_cur), so
+ * submit, exports, snap, flat regions and the rest need no window argument.
+ * What is new here: the table, a display processor per window that is brought
+ * up off the session's thread, what a submit reports for a window that is not
+ * woven, and ONE mask for the session's windows together, published through
+ * one display processor (the lens has one writer; no window makes a lens call).
+ *
+ */
+
+//! After a bring-up that left no display processor, wait this long before the next.
+#define SVC_WINDOW_DP_RETRY_NS (250LL * 1000LL * 1000LL)
+//! Sticky 2D rects that reach one window: its own latch and a sibling session's.
+#define SVC_WINDOW_STICKY_MAX (2 * IPC_WEAVE_SET_SCREEN_FLAT_RECTS_MAX)
+
+//! DXR_WEAVE_MULTI_WINDOW in the service's environment. Off by default.
+static bool
+svc_weave_multi_window_enabled(void)
+{
+	static std::atomic<int> cached{-1};
+	int v = cached.load(std::memory_order_relaxed);
+	if (v < 0) {
+		v = debug_get_bool_option("DXR_WEAVE_MULTI_WINDOW", false) ? 1 : 0;
+		cached.store(v, std::memory_order_relaxed);
+	}
+	return v == 1;
+}
+
+/*!
+ * The sticky 2D rects (desktop px) that apply to @p self: its own latch, and
+ * the latch of every other window, of any client, bound to the same OS window.
+ * A browser sets them from one session and submits from another; the OS window
+ * is what the two have in common. Caller holds render_mutex.
+ */
+static uint32_t
+svc_objects_sticky(struct d3d11_service_system *sys,
+                   const struct svc_weave_window *self,
+                   struct xrt_rect *out,
+                   uint32_t cap)
+{
+	uint32_t n = 0;
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	struct u_wsm_rect acc[SVC_WINDOW_STICKY_MAX];
+	cap = cap < SVC_WINDOW_STICKY_MAX ? cap : SVC_WINDOW_STICKY_MAX;
+	auto take = [&](const struct svc_weave_window *w) {
+		if (w->weave_screen_flat_suspended_until_ns != 0 && now_ns < w->weave_screen_flat_suspended_until_ns) {
+			return; // #939: suspended until the client sends it again
+		}
+		// More windows on one OS window than the list has room for: merged
+		// toward 2D, never dropped (u_wd_flat_add).
+		for (uint32_t k = 0; k < w->weave_screen_flat_rect_count; k++) {
+			const struct xrt_rect *r = &w->weave_screen_flat_rects[k];
+			const struct u_wsm_rect f = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+			u_wd_flat_add(acc, &n, cap, &f);
+		}
+	};
+	auto done = [&]() {
+		for (uint32_t k = 0; k < n; k++) {
+			out[k].offset.w = acc[k].x;
+			out[k].offset.h = acc[k].y;
+			out[k].extent.w = acc[k].w;
+			out[k].extent.h = acc[k].h;
+		}
+		return n;
+	};
+	take(self);
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (mc == nullptr || self->weave_hwnd == nullptr) {
+		return done();
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		const struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (o == nullptr) {
+			continue;
+		}
+		for (uint32_t i = 0; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			const struct svc_weave_window *w = &o->weave_win[i];
+			if (svc_win_slot_used(o, i) && w != self && w->weave_hwnd == self->weave_hwnd) {
+				take(w);
+			}
+		}
+	}
+	return done();
+}
+
+/*
+ *
+ * ADR-067 R4 - covered areas, and one mask per screen with one writer.
+ *
+ * The desktop tracker (util/u_weave_desktop_win32.h) knows, for every window
+ * object of every session, which part no other window covers, and holds one
+ * 3D-area mask per screen:
+ *
+ *     mask(screen) = union over woven windows of (uncovered part, cut to its 3D areas - 2D areas)
+ *
+ * A submit reads its window's verdict (seen, hidden, on no woven screen) with
+ * a short lock and never looks at the desktop itself. The mask is drawn on the
+ * tracker's thread, outside render_mutex; under render_mutex it is only
+ * uploaded and handed to ONE display processor, that of the oldest woven
+ * window on the screen, whichever session it belongs to. Every other session
+ * with window objects holds no mask of its own. No display processor is asked
+ * what its lens can do, and the mask has the same size for all of them.
+ *
+ * The screen in question is the one the window objects' display processors
+ * weave (the registry's primary entry). A window's part on another 3D screen is
+ * woven by its per-screen segment display processors as before (XR_DXR_weave
+ * v19), which still take a per-window whole-screen lens request: the tracker
+ * computes those screens' masks too, but nothing can be handed one yet.
+ *
+ */
+
+//! The longest side of a screen's mask, in cells: what a window's mask is capped at.
+#define SVC_DESK_MASK_MAX_CELLS ZONE_WISH_MASK_DEFAULT_MAX
+//! svc_objects_publish_wish: every window of the session is about to go.
+#define SVC_DESK_SKIP_ALL UINT32_MAX
+
+//! The tracker, once the screen whose mask it holds is known. NULL = each session's own mask (R3).
+static inline struct u_weave_desktop_win32 *
+svc_desk(struct d3d11_service_system *sys)
+{
+	return sys->weave_desk_screen.load(std::memory_order_acquire) != 0
+	           ? sys->weave_desk.load(std::memory_order_acquire)
+	           : nullptr;
+}
+
+/*!
+ * Tell the tracker which screens have a display processor, from the registry.
+ * Any thread; takes clients_mutex and the tracker's own lock, nothing else.
+ */
+static void
+svc_desk_sync_screens(struct d3d11_service_system *sys)
+{
+	struct u_weave_desktop_win32 *desk = sys->weave_desk.load(std::memory_order_acquire);
+	if (desk == nullptr) {
+		return;
+	}
+	const struct xrt_system_compositor_info *info = &sys->base.info;
+	const struct xrt_dp_factory_registry *reg = &info->dp_registry;
+	const struct xrt_dp_registry_entry *pe = xrt_dp_registry_primary_entry(reg, info->active_plugin_id);
+	struct u_wd_screen_in in[U_WD_MAX_SCREENS] = {};
+	uint32_t n = 0;
+	uint64_t primary = 0;
+	for (uint32_t e = 0; e < reg->entry_count && e < XRT_DP_REGISTRY_MAX_ENTRIES && n < U_WD_MAX_SCREENS; e++) {
+		const struct xrt_dp_registry_entry *en = &reg->entries[e];
+		if (en->monitor_id == 0 || en->pixel_width == 0 || en->pixel_height == 0) {
+			continue; // no rect to place a window against
+		}
+		in[n].id = en->monitor_id;
+		in[n].rect.left = en->screen_left;
+		in[n].rect.top = en->screen_top;
+		in[n].rect.right = en->screen_left + (int32_t)en->pixel_width;
+		in[n].rect.bottom = en->screen_top + (int32_t)en->pixel_height;
+		in[n].weaves = en->dp_factory_d3d11 != nullptr;
+		if (en == pe && in[n].weaves) {
+			primary = en->monitor_id;
+		}
+		n++;
+	}
+	const bool changed = u_wdw_set_screens(desk, in, n);
+	const uint64_t prev = sys->weave_desk_screen.exchange(primary, std::memory_order_acq_rel);
+	if (!changed && prev == primary) {
+		return;
+	}
+	// Lifecycle: once per change of the screens.
+	U_LOG_W(
+	    "ADR-067: desktop tracker: %u screen(s) in the registry, window objects carry the mask of screen "
+	    "0x%016llx%s",
+	    n, (unsigned long long)primary,
+	    primary == 0 ? " (none with a rect: each session publishes its own mask)" : "");
+	// Other screens: a factory that refused may not refuse now.
+	std::lock_guard<std::mutex> reg_lock(sys->clients_mutex);
+	for (struct d3d11_service_compositor *c : sys->all_clients) {
+		for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			c->weave_win[i].obj_dp_refusals.store(0, std::memory_order_release);
+		}
+	}
+}
+
+/*!
+ * Hand the tracker what the window objects of @p c declare now.
+ *
+ * @param skip_slot a window that is about to lose its display processor (0 =
+ *                  none, SVC_DESK_SKIP_ALL = every window): it neither carries
+ *                  a mask nor has areas in one.
+ * @param now       the masks are up to date when this returns (else the
+ *                  tracker's thread draws them and reports).
+ * @return true when something changed. Caller holds render_mutex.
+ */
+static bool
+svc_desk_declare_client(struct d3d11_service_system *sys,
+                        struct d3d11_service_compositor *c,
+                        uint32_t skip_slot,
+                        bool now)
+{
+	struct u_weave_desktop_win32 *desk = svc_desk(sys);
+	if (desk == nullptr) {
+		return false;
+	}
+	const uint64_t screen = sys->weave_desk_screen.load(std::memory_order_acquire);
+	bool changed = false;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		const struct svc_weave_window *w = &c->weave_win[i];
+		if (c->weave_tab.id[i] == 0 || w->obj_owner == 0) {
+			continue;
+		}
+		const bool skip = i == skip_slot || skip_slot == SVC_DESK_SKIP_ALL;
+		struct u_wd_declared d = {};
+		d.woven = !skip && w->obj_contributes;
+		// Its display processor weaves the screen the mask is for.
+		d.carry_screen =
+		    (!skip && w->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY) ? screen : 0;
+		if (d.woven) {
+			for (uint32_t k = 0; k < w->obj_rect_count && d.area_count < U_WSM_MAX_AREAS; k++) {
+				const struct xrt_rect *r = &w->obj_rects[k];
+				d.areas[d.area_count++] = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+			}
+			// Never dropped: over the list's limit they are merged toward 2D.
+			for (uint32_t k = 0; k < w->obj_flat_count; k++) {
+				const struct xrt_rect *r = &w->obj_flat[k];
+				const struct u_wsm_rect f = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+				u_wd_flat_add(d.flat, &d.flat_count, U_WSM_MAX_FLAT, &f);
+			}
+			struct xrt_rect sticky[SVC_WINDOW_STICKY_MAX];
+			const uint32_t ns = svc_objects_sticky(sys, w, sticky, SVC_WINDOW_STICKY_MAX);
+			static_assert(SVC_WINDOW_STICKY_MAX <= U_WD_MAX_STICKY, "a sticky rect would be dropped");
+			for (uint32_t k = 0; k < ns && d.sticky_count < U_WD_MAX_STICKY; k++) {
+				const struct xrt_rect *r = &sticky[k];
+				d.sticky[d.sticky_count++] = {r->offset.w, r->offset.h, r->offset.w + r->extent.w,
+				                              r->offset.h + r->extent.h};
+			}
+		}
+		changed = u_wdw_window_declare(desk, w->obj_owner, &d, now) || changed;
+	}
+	return changed;
+}
+
+/*!
+ * One session's part in a screen's mask: it carries the mask through window
+ * @p carrier_slot's display processor, or (0) it holds none and withdraws what
+ * it still has. Caller holds render_mutex.
+ */
+static void
+svc_desk_publish_client(struct d3d11_service_system *sys,
+                        struct d3d11_service_compositor *c,
+                        uint32_t carrier_slot,
+                        uint32_t skip_slot)
+{
+	svc_objects_pick_carrier(c, skip_slot);
+	struct xrt_display_processor_d3d11 *dp = nullptr;
+	if (carrier_slot != 0 && carrier_slot < COMP_WEAVE_WINDOW_SLOTS && c->weave_tab.id[carrier_slot] != 0 &&
+	    c->weave_win[carrier_slot].obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY) {
+		dp = c->weave_win[carrier_slot].weave_dp;
+	}
+	struct xrt_display_processor_d3d11 *old = c->weave_union_dp;
+	if (dp == nullptr || sys->weave_desk_srv == nullptr || sys->weave_desk_seq == 0) {
+		if (old != nullptr) {
+			service_weave_wish_withdraw(sys, c, old,
+			                            "another session's window carries this screen's mask, or "
+			                            "no window declares a visible 3D area");
+			c->weave_union_dp = nullptr;
+			c->weave_union_key = 0;
+		}
+		return;
+	}
+	// The session's lens calls go through the carrier's display processor.
+	c->weave_carrier.store(carrier_slot, std::memory_order_release);
+
+	// Make before break: the new carrier has the mask before the old one loses it.
+	const bool moved = old != nullptr && old != dp;
+	if (moved) {
+		c->zone_published = false; // nothing stands on the new carrier yet
+		c->weave_union_key = 0;
+	}
+	if (!c->zone_published || c->weave_union_key != sys->weave_desk_seq) {
+		c->zone_publish_seq++; // new content for this display processor
+		const uint32_t sw = (uint32_t)(sys->weave_desk_rect.right - sys->weave_desk_rect.left);
+		const uint32_t sh = (uint32_t)(sys->weave_desk_rect.bottom - sys->weave_desk_rect.top);
+		struct svc_wish_anchor at = {sys->weave_desk_rect.left,
+		                             sys->weave_desk_rect.top,
+		                             sw,
+		                             sh,
+		                             sys->weave_desk_seq,
+		                             sys->weave_desk_srv.get(),
+		                             sys->weave_desk_w,
+		                             sys->weave_desk_h};
+		// The rect list only says "there is a 3D area": the mask is drawn already.
+		struct xrt_rect whole = {};
+		whole.extent.w = (int32_t)sw;
+		whole.extent.h = (int32_t)sh;
+		service_weave_publish_wish(sys, c, dp, nullptr, &whole, 1, nullptr, 0, sw, sh, &at);
+		c->weave_union_key = c->zone_published ? sys->weave_desk_seq : 0;
+	}
+	if (moved) {
+		xrt_display_processor_d3d11_clear_local_zone_mask(old);
+		U_LOG_W(
+		    "[weave_wish] ADR-067: '%s' - the screen's mask moved to another window's display "
+		    "processor (%p -> %p)",
+		    c->slot_app_name, (void *)old, (void *)dp);
+	}
+	c->weave_union_dp = c->zone_published ? dp : nullptr;
+}
+
+//! DXR_WEAVE_MASK_LOG=1 in the service's environment. Off by default.
+static bool
+svc_weave_mask_log_enabled(void)
+{
+	static int s_on = -1;
+	if (s_on < 0) {
+		const char *v = getenv("DXR_WEAVE_MASK_LOG");
+		s_on = (v != nullptr && v[0] == '1') ? 1 : 0;
+		if (s_on == 1) {
+			U_LOG_W(
+			    "DXR_WEAVE_MASK_LOG=1: one [weave_mask] line when a screen's published mask or its "
+			    "writer changes, at most four per second");
+		}
+	}
+	return s_on == 1;
+}
+
+/*!
+ * DXR_WEAVE_MASK_LOG: write the `[weave_mask]` line (comp_weave_mask_log.h)
+ * when the mask's content or its writer differs from what the last line said.
+ * At most one line per COMP_WEAVE_MASK_LOG_MIN_NS; a state that has to wait is
+ * written when the time is up (the tracker calls back), so the last state is
+ * always in the log. Caller holds render_mutex.
+ *
+ * @param have the mask has 3D cells and weave_desk_buf holds them.
+ */
+static void
+svc_desk_mask_log(struct d3d11_service_system *sys,
+                  struct u_weave_desktop_win32 *desk,
+                  struct d3d11_multi_compositor *mc,
+                  bool have,
+                  const struct u_wdw_screen_info *si,
+                  HWND writer)
+{
+	if (sys->weave_desk_log_written && sys->weave_desk_log_any == have && sys->weave_desk_log_seq == si->seq &&
+	    sys->weave_desk_log_writer == writer) {
+		sys->weave_desk_log_waiting = false; // back at what the log says
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	if (!comp_weave_mask_log_due(sys->weave_desk_log_ns, now_ns)) {
+		if (!sys->weave_desk_log_waiting) {
+			sys->weave_desk_log_waiting = true;
+			u_wdw_call_back_at(desk, (uint64_t)(sys->weave_desk_log_ns + COMP_WEAVE_MASK_LOG_MIN_NS));
+		}
+		return;
+	}
+
+	// The woven windows, of every session: a 3D rect is named after the one it lies in.
+	struct comp_weave_mask_log_win wins[COMP_WEAVE_MASK_LOG_WINDOWS + 1];
+	uint32_t win_count = 0;
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		const struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		for (uint32_t i = 1; o != nullptr && i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			const struct svc_weave_window *w = &o->weave_win[i];
+			if (o->weave_tab.id[i] == 0 || !w->obj_contributes) {
+				continue;
+			}
+			if (win_count < COMP_WEAVE_MASK_LOG_WINDOWS + 1) { // one over the limit says "more"
+				struct comp_weave_mask_log_win lw = {};
+				lw.id = (uint64_t)(uintptr_t)w->weave_hwnd;
+				lw.x = w->obj_x;
+				lw.y = w->obj_y;
+				lw.w = w->obj_w;
+				lw.h = w->obj_h;
+				wins[win_count++] = lw;
+			}
+		}
+	}
+
+	const size_t cells = (size_t)sys->weave_desk_w * sys->weave_desk_h;
+	const bool bytes = have && cells != 0 && sys->weave_desk_buf.size() >= cells && sys->weave_desk_div != 0;
+	if (bytes) {
+		sys->weave_desk_log_scratch.resize(cells);
+	}
+	struct comp_weave_mask_log_in in = {};
+	in.mask = bytes ? sys->weave_desk_buf.data() : nullptr;
+	in.scratch = bytes ? sys->weave_desk_log_scratch.data() : nullptr;
+	in.mask_w = sys->weave_desk_w;
+	in.mask_h = sys->weave_desk_h;
+	in.cell = si->div != 0 ? si->div : 1;
+	in.screen_x = si->rect.left;
+	in.screen_y = si->rect.top;
+	in.screen_w = (uint32_t)(si->rect.right - si->rect.left);
+	in.screen_h = (uint32_t)(si->rect.bottom - si->rect.top);
+	in.seq = si->seq;
+	in.writer = (uint64_t)(uintptr_t)writer;
+	in.wins = wins;
+	in.win_count = win_count;
+	static struct comp_weave_mask_log_rects s_work; // under render_mutex
+	char line[COMP_WEAVE_MASK_LOG_LINE];
+	comp_weave_mask_log_format(line, sizeof(line), &in, &s_work);
+	U_LOG_W("%s", line); // rate-limited above; off unless DXR_WEAVE_MASK_LOG=1
+
+	sys->weave_desk_log_written = true;
+	sys->weave_desk_log_any = have;
+	sys->weave_desk_log_seq = si->seq;
+	sys->weave_desk_log_writer = writer;
+	sys->weave_desk_log_ns = now_ns;
+	sys->weave_desk_log_waiting = false;
+}
+
+/*!
+ * Bring what the display processors hold in line with the tracker: upload the
+ * screen's mask when its content changed, hand it to its one writer, and have
+ * every other session with window objects withdraw. The session that carries
+ * is served first, so the mask is on the new display processor before the old
+ * one loses it.
+ *
+ * @p self (may be NULL): a session to serve even if it has no window object
+ * left; @p skip_slot: its window that is about to lose its display processor.
+ *
+ * Caller holds render_mutex. Runs on the tracker's thread, a client's thread
+ * or the render thread. Cheap when nothing changed: one read of the tracker.
+ */
+static void
+svc_desk_publish(struct d3d11_service_system *sys, struct d3d11_service_compositor *self, uint32_t skip_slot)
+{
+	struct u_weave_desktop_win32 *desk = svc_desk(sys);
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (desk == nullptr || mc == nullptr || service_device_removed(sys)) {
+		return;
+	}
+	const uint64_t screen = sys->weave_desk_screen.load(std::memory_order_acquire);
+	struct u_wdw_screen_info si = {};
+	bool have = u_wdw_screen_read(desk, screen, 0, nullptr, 0, &si) && si.any && si.mask_w != 0 && si.mask_h != 0;
+	if (have && (si.seq != sys->weave_desk_seq || sys->weave_desk_srv == nullptr)) {
+		const size_t cells = (size_t)si.mask_w * si.mask_h;
+		sys->weave_desk_buf.resize(cells);
+		struct u_wdw_screen_info got = {};
+		if (!u_wdw_screen_read(desk, screen, 0, sys->weave_desk_buf.data(), cells, &got) ||
+		    got.mask_w != si.mask_w || got.mask_h != si.mask_h) {
+			return; // the screen changed between the two reads: the tracker reports again
+		}
+		si = got;
+		have = si.any;
+		ID3D11Device *dev = sys->device.get();
+		if (have && (sys->weave_desk_tex == nullptr || sys->weave_desk_w != si.mask_w ||
+		             sys->weave_desk_h != si.mask_h || sys->weave_desk_device != dev)) {
+			sys->weave_desk_srv.reset();
+			sys->weave_desk_tex.reset();
+			sys->weave_desk_seq = 0;
+			D3D11_TEXTURE2D_DESC td = {};
+			td.Width = si.mask_w;
+			td.Height = si.mask_h;
+			td.MipLevels = 1;
+			td.ArraySize = 1;
+			td.Format = DXGI_FORMAT_R8_UNORM;
+			td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_DEFAULT;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			HRESULT hr = dev->CreateTexture2D(&td, nullptr, sys->weave_desk_tex.put());
+			if (SUCCEEDED(hr) && sys->weave_desk_tex != nullptr) {
+				hr = dev->CreateShaderResourceView(sys->weave_desk_tex.get(), nullptr,
+				                                   sys->weave_desk_srv.put());
+			}
+			if (FAILED(hr) || sys->weave_desk_srv == nullptr) {
+				U_LOG_E("ADR-067: the screen mask's texture could not be made: 0x%08lx", hr);
+				sys->weave_desk_srv.reset();
+				sys->weave_desk_tex.reset();
+				have = false;
+			} else {
+				sys->weave_desk_w = si.mask_w;
+				sys->weave_desk_h = si.mask_h;
+				sys->weave_desk_device = dev;
+				// Lifecycle: once per screen size.
+				U_LOG_W("ADR-067: one mask for screen 0x%016llx: %ux%u cells for %dx%d px at %d,%d",
+				        (unsigned long long)screen, si.mask_w, si.mask_h,
+				        (int)(si.rect.right - si.rect.left), (int)(si.rect.bottom - si.rect.top),
+				        (int)si.rect.left, (int)si.rect.top);
+			}
+		}
+		if (have) {
+			// One byte per cell, rows of mask_w bytes.
+			sys->context->UpdateSubresource(sys->weave_desk_tex.get(), 0, nullptr,
+			                                sys->weave_desk_buf.data(), si.mask_w, 0);
+			sys->weave_desk_seq = si.seq;
+			sys->weave_desk_rect = si.rect;
+			sys->weave_desk_div = si.div;
+		}
+	}
+
+	// The one writer: the window the tracker elected, in whichever session.
+	struct d3d11_service_compositor *cc = nullptr;
+	uint32_t cslot = 0;
+	for (int s = 0; have && si.carrier != 0 && s < D3D11_MULTI_MAX_CLIENTS && cc == nullptr; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		for (uint32_t i = 1; o != nullptr && i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			if (o->weave_tab.id[i] != 0 && o->weave_win[i].obj_owner == si.carrier) {
+				cc = o;
+				cslot = i;
+				break;
+			}
+		}
+	}
+	if (cc != nullptr) {
+		svc_desk_publish_client(sys, cc, cslot, cc == self ? skip_slot : 0);
+	}
+	if (self != nullptr && self != cc) {
+		svc_desk_publish_client(sys, self, 0, skip_slot);
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (o == nullptr || o == cc || o == self) {
+			continue;
+		}
+		if (o->weave_union_dp != nullptr && comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			svc_desk_publish_client(sys, o, 0, 0);
+		}
+	}
+	if (svc_weave_mask_log_enabled()) {
+		// The writer is the window whose display processor holds the mask now.
+		const HWND writer =
+		    (cc != nullptr && cc->weave_union_dp != nullptr) ? cc->weave_win[cslot].weave_hwnd : nullptr;
+		svc_desk_mask_log(sys, desk, mc, have && sys->weave_desk_seq == si.seq, &si, writer);
+	}
+}
+
+//! The tracker says a mask, its writer or a verdict changed. Its thread, nothing held.
+static void
+svc_desk_on_change(void *userdata)
+{
+	struct d3d11_service_system *sys = (struct d3d11_service_system *)userdata;
+	render_mutex_fair_lock lock(sys);
+	svc_desk_publish(sys, nullptr, 0);
+	// ADR-067: and the tracking requests of windows that are no longer woven
+	// end here, on time, whether or not any session still submits. While one
+	// stands the tracker calls back when it could next end: once per idle
+	// time at most, never per frame.
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (mc == nullptr || service_device_removed(sys)) {
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	int64_t next_ns = 0;
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (o == nullptr || !comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			continue;
+		}
+		const int64_t n = svc_objects_tracking_tick(o, now_ns);
+		if (n != 0 && (next_ns == 0 || n < next_ns)) {
+			next_ns = n;
+		}
+	}
+	if (next_ns != 0) {
+		u_wdw_call_back_at(svc_desk(sys), (uint64_t)next_ns);
+	}
+}
+
+/*!
+ * Publish the lens wish of a session with window objects: one mask for the
+ * areas of all its woven windows, through one display processor.
+ *
+ *     mask = union over woven windows of (3D areas - 2D areas), each clipped to its window
+ *
+ * The carrier is the oldest live window that has a display processor
+ * (svc_objects_pick_carrier). When it changes, the new one is given the mask
+ * before the old one loses it. No display processor is asked what its lens can
+ * do, and none but the carrier gets a lens call.
+ *
+ * With the desktop tracker running and the screen known (ADR-067 R4, the usual
+ * case) this only passes on to it: the mask is then the screen's, of every
+ * session's windows, clipped by what covers them (svc_desk_publish). The
+ * session's own union below is what is left when the tracker could not be
+ * started or the registry has no rect for the screen; it does not know which
+ * window is on top.
+ *
+ * Caller holds render_mutex. Runs on the client's own thread, on a sibling
+ * session's thread (a sticky latch for the same OS window), or on the render
+ * thread.
+ *
+ * @p skip_slot: a window that is about to lose its display processor (0 =
+ * none). It neither carries the mask nor has areas in it, so the mask is on
+ * another window's display processor BEFORE this one's is destroyed.
+ */
+static void
+svc_objects_publish_wish(struct d3d11_service_system *sys, struct d3d11_service_compositor *c, uint32_t skip_slot)
+{
+	if (svc_desk(sys) != nullptr) {
+		// ADR-067 R4: the screen's mask, of every session's windows, has one
+		// writer. Up to date before this returns: the callers are the edges
+		// (a window stops being woven, a display processor goes away).
+		(void)svc_desk_declare_client(sys, c, skip_slot, /*now*/ true);
+		svc_desk_publish(sys, c, skip_slot);
+		return;
+	}
+	if (skip_slot == SVC_DESK_SKIP_ALL) {
+		skip_slot = 0; // R3: the windows' own teardown withdraws
+	}
+	svc_objects_pick_carrier(c, skip_slot);
+	struct svc_weave_window *lead = svc_win_lead(c);
+	struct xrt_display_processor_d3d11 *dp = nullptr;
+	if (svc_win_is_object(c, lead) && lead->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY) {
+		dp = lead->weave_dp;
+	}
+
+	struct comp_weave_window_area areas[COMP_WEAVE_WINDOW_SLOTS];
+	struct xrt_rect sticky[COMP_WEAVE_WINDOW_SLOTS][SVC_WINDOW_STICKY_MAX];
+	uint32_t n = 0;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		const struct svc_weave_window *w = &c->weave_win[i];
+		if (c->weave_tab.id[i] == 0 || i == skip_slot || !w->obj_contributes) {
+			continue;
+		}
+		struct comp_weave_window_area a = {};
+		a.contributes = true;
+		a.x = w->obj_x;
+		a.y = w->obj_y;
+		a.w = w->obj_w;
+		a.h = w->obj_h;
+		a.rects = w->obj_rects;
+		a.rect_count = w->obj_rect_count;
+		a.flat = w->obj_flat;
+		a.flat_count = w->obj_flat_count;
+		a.screen_flat = sticky[n];
+		a.screen_flat_count = svc_objects_sticky(sys, w, sticky[n], SVC_WINDOW_STICKY_MAX);
+		areas[n++] = a;
+	}
+	struct comp_weave_union *u = &c->weave_union;
+	comp_weave_windows_union(areas, n, u);
+
+	struct xrt_display_processor_d3d11 *old = c->weave_union_dp;
+	if (!u->any || dp == nullptr) {
+		// Nothing to show, or nobody to tell: what stands is withdrawn where it stands.
+		if (old != nullptr) {
+			service_weave_wish_withdraw(sys, c, old,
+			                            u->any ? "no window of the session has a display processor"
+			                                   : "no window of the session declares a 3D area");
+			c->weave_union_dp = nullptr;
+			c->weave_union_key = 0;
+		}
+		return;
+	}
+
+	// Make before break: the new carrier has the mask before the old one loses it.
+	const bool moved = old != nullptr && old != dp;
+	if (moved) {
+		c->zone_published = false; // nothing stands on the new carrier yet
+		c->weave_union_key = 0;
+	}
+	struct svc_wish_anchor at = {u->x, u->y, u->w, u->h, u->key, nullptr, 0, 0};
+	service_weave_publish_wish(sys, c, dp, nullptr, u->rects, u->rect_count, u->flat, u->flat_count, u->w, u->h,
+	                           &at);
+	if (moved) {
+		xrt_display_processor_d3d11_clear_local_zone_mask(old);
+		U_LOG_W(
+		    "[weave_wish] ADR-067: '%s' - the session's mask moved to another window's display "
+		    "processor (%p -> %p)",
+		    c->slot_app_name, (void *)old, (void *)dp);
+	}
+	c->weave_union_dp = c->zone_published ? dp : nullptr;
+}
+
+//! Caller holds render_mutex.
+static void
+svc_objects_republish_for_hwnd(struct d3d11_service_system *sys, HWND hwnd)
+{
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (mc == nullptr || hwnd == nullptr) {
+		return;
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (o == nullptr || !comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			continue;
+		}
+		for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			if (o->weave_tab.id[i] != 0 && o->weave_win[i].weave_hwnd == hwnd) {
+				svc_objects_publish_wish(sys, o, 0);
+				break;
+			}
+		}
+	}
+}
+
+/*!
+ * A window object's display processor, made on a worker so that the vendor
+ * SDK's bring-up (it can take seconds) stalls neither the session's other
+ * windows nor, as before, anything under render_mutex. The state is written
+ * under weave_dp_mutex, which is what the render thread's idle release holds
+ * when it takes the display processor away again.
+ */
+static void
+svc_window_dp_worker(struct d3d11_service_system *sys, struct d3d11_service_compositor *c, struct svc_weave_window *ww)
+{
+	{
+		// One bring-up at a time in the service: a vendor SDK is not asked to
+		// start two weavers at once. The windows that are woven do not wait.
+		static std::mutex s_bring_up;
+		std::lock_guard<std::mutex> one(s_bring_up);
+		if (ww->obj_dp_retry.exchange(false, std::memory_order_acq_rel)) {
+			// ADR-067 R4: a refusal is not for good; the factory is asked again.
+			std::lock_guard<std::mutex> guard(ww->weave_dp_mutex);
+			ww->weave_dp_refused = false;
+		}
+		svc_ensure_client_weave_dp(sys, c, ww, /*on_client_thread*/ false);
+	}
+	std::lock_guard<std::mutex> guard(ww->weave_dp_mutex);
+	int next = COMP_WEAVE_WINDOW_DP_NONE;
+	if (ww->weave_dp == nullptr && ww->weave_dp_refused) {
+		ww->obj_dp_refusals.fetch_add(1, std::memory_order_acq_rel);
+	} else if (ww->weave_dp != nullptr) {
+		ww->obj_dp_refusals.store(0, std::memory_order_release);
+	}
+	if (ww->weave_dp != nullptr) {
+		next = COMP_WEAVE_WINDOW_DP_READY;
+		// The idle time of a new display processor starts now, not at the
+		// window's last woven submit: that may be long ago, or never.
+		ww->obj_last_woven_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
+	} else if (ww->weave_dp_refused) {
+		next = COMP_WEAVE_WINDOW_DP_REFUSED;
+	}
+	ww->obj_dp.store(next, std::memory_order_release);
+}
+
+/*!
+ * A submit for window object @p ww arrives: woven, or flat and why
+ * (comp_weave_window_decide). Runs BEFORE the submit opens its input textures,
+ * so a window that is not woven costs no import and its caller may reuse them
+ * at once.
+ *
+ * @param empty the submit declares no 3D area.
+ * @return true = go on and weave. false = nothing is woven; @ref
+ *         svc_weave_window::obj_state says why.
+ *
+ * Client's own thread, nothing held.
+ */
+static bool
+svc_window_object_gate(struct d3d11_service_system *sys,
+                       struct d3d11_service_compositor *c,
+                       struct svc_weave_window *ww,
+                       bool empty)
+{
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	HWND h = ww->weave_hwnd;
+	if (!ww->weave_hwnd_dead) {
+		DWORD pid = 0;
+		const bool is_window = h != nullptr && IsWindow(h) != FALSE;
+		if (is_window) {
+			(void)GetWindowThreadProcessId(h, &pid);
+		}
+		if (!is_window || (ww->weave_hwnd_pid != 0 && pid != ww->weave_hwnd_pid)) {
+			ww->weave_hwnd_dead = true; // for good: a window object is never bound again
+			U_LOG_W(
+			    "ADR-067: '%s' weave window hwnd=%p is gone - its submits report FLAT_GONE until "
+			    "the object is destroyed",
+			    c->slot_app_name, (void *)h);
+		}
+	}
+
+	struct comp_weave_window_facts f = {};
+	f.gone = ww->weave_hwnd_dead;
+	f.empty = empty;
+	bool os_hidden = false; // minimised, cloaked, not shown: it has no place
+	if (!f.gone) {
+		DWORD cloaked = 0;
+		(void)DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+		os_hidden = IsWindowVisible(h) == FALSE || IsIconic(h) != FALSE || cloaked != 0;
+	}
+	// ADR-067 R4: what the desktop tracker last found, read under its short
+	// lock. Covered by other windows on every woven screen (after the dwell) is
+	// hidden; on no screen with a display processor is no screen. No look at
+	// the desktop here, and all of it before any GPU work.
+	struct u_weave_desktop_win32 *desk = f.gone ? nullptr : svc_desk(sys);
+	const enum u_wd_verdict seen =
+	    (desk != nullptr && ww->obj_owner != 0) ? u_wdw_window_verdict(desk, ww->obj_owner) : U_WD_UNKNOWN;
+	f.hidden = os_hidden || seen == U_WD_HIDDEN;
+	// On no monitor at all (dragged fully off the desktop): nothing of it can be
+	// seen, so nothing is woven for it. Decided here, before any GPU work.
+	HMONITOR mon = nullptr;
+	if (!f.gone && !os_hidden) {
+		mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+	}
+	f.no_screen = !svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys) ||
+	              (!f.gone && !os_hidden && mon == nullptr) || seen == U_WD_NO_SCREEN;
+	// ADR-028: the lens state is not the content recipe. A display held in 2D by
+	// the user (the 2D/3D key: sys->user_display_2d; or a hardware-2D request
+	// the service applied for this client: hw_override 0, which a session with
+	// window objects cannot set itself) or by a workspace controller wins over
+	// the declared areas. A display that is merely still in 2D is not held.
+	f.display_2d = comp_weave_display_held_2d(c->hw_override.load(std::memory_order_acquire) == 0,
+	                                          sys->user_display_2d.load(std::memory_order_acquire),
+	                                          sys->workspace_mode, client_holds_foreground_override(sys, c));
+	f.dp = (enum comp_weave_window_dp_state)ww->obj_dp.load(std::memory_order_acquire);
+	f.dp_backoff = ww->obj_dp_started_ns != 0 && now_ns - ww->obj_dp_started_ns < SVC_WINDOW_DP_RETRY_NS;
+	f.dp_refused_retry = f.dp == COMP_WEAVE_WINDOW_DP_REFUSED && ww->obj_dp_started_ns != 0 &&
+	                     now_ns - ww->obj_dp_started_ns >=
+	                         comp_weave_window_refused_wait_ns(ww->obj_dp_refusals.load(std::memory_order_acquire));
+	const struct comp_weave_window_verdict v = comp_weave_window_decide(&f);
+
+	// Where it is now. Not while minimised or not shown: such a window has no
+	// place, and coming back to the same place is not a move.
+	if (!f.gone && !os_hidden) {
+		RECT cr = {};
+		POINT o = {0, 0};
+		if (GetClientRect(h, &cr) && ClientToScreen(h, &o)) {
+			{
+				std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
+				(void)comp_weave_window_geometry_note(
+				    &ww->obj_geom, (int32_t)o.x, (int32_t)o.y, (uint32_t)(cr.right - cr.left),
+				    (uint32_t)(cr.bottom - cr.top), (int32_t)(intptr_t)mon);
+			}
+			// ADR-067 R4: the tracker follows a window that is dragged from
+			// its submits; it wakes its thread only when the window moved.
+			if (ww->obj_owner != 0) {
+				u_wdw_window_at(sys->weave_desk.load(std::memory_order_acquire), ww->obj_owner,
+				                (int32_t)o.x, (int32_t)o.y, (uint32_t)(cr.right - cr.left),
+				                (uint32_t)(cr.bottom - cr.top));
+			}
+		}
+	}
+
+	if (v.start_dp) {
+		if (ww->obj_dp_thread.joinable()) {
+			ww->obj_dp_thread.join(); // the last one has ended: its state said so
+		}
+		if (ww->obj_dp_started_ns == 0) {
+			U_LOG_W(
+			    "ADR-067: '%s' weave window hwnd=%p - bringing its display processor up off the "
+			    "session's thread; FLAT_NOT_READY until it is there",
+			    c->slot_app_name, (void *)h);
+		}
+		ww->obj_dp_started_ns = now_ns;
+		ww->obj_dp_retry.store(f.dp == COMP_WEAVE_WINDOW_DP_REFUSED, std::memory_order_release);
+		ww->obj_dp.store(COMP_WEAVE_WINDOW_DP_STARTING, std::memory_order_release);
+		ww->obj_dp_thread = std::thread(svc_window_dp_worker, sys, c, ww);
+	}
+
+	if (v.state != XRT_WEAVE_WINDOW_STATE_WOVEN) {
+		const bool changed = ww->obj_state.load() != (uint32_t)v.state;
+		ww->obj_state.store((uint32_t)v.state);
+		if (changed) {
+			// Its areas leave the session's mask with this submit.
+			render_mutex_fair_lock lock(sys);
+			// ADR-067 R4: and so does its request for the lens of the other
+			// 3D screens it is on; its next woven submit states it again.
+			if (ww->weave_segs != nullptr) {
+				comp_d3d11_segments_set_display_mode(ww->weave_segs, false);
+			}
+			if (ww->obj_contributes) {
+				ww->obj_contributes = false;
+				svc_objects_publish_wish(sys, c, 0);
+			}
+		}
+		return false;
+	}
+
+	// Client-side step of a windowless display processor; a no-op once done.
+	svc_weave_activate_offered_screens(sys, c, ww);
+	ww->obj_last_woven_ns.store(now_ns, std::memory_order_release);
+	// Until the weave says otherwise: a refusal from here on is not the window's.
+	ww->obj_state = XRT_WEAVE_WINDOW_STATE_NONE;
+	return true;
+}
+
+/*!
+ * Window object @p ww was woven: note the areas this submit declared and
+ * publish the session's mask. Caller holds render_mutex (weave_submit).
+ */
+static void
+svc_window_object_note_woven(struct d3d11_service_system *sys,
+                             struct d3d11_service_compositor *c,
+                             struct svc_weave_window *ww,
+                             HWND wnd,
+                             const struct xrt_rect *rects,
+                             uint32_t rect_count,
+                             const struct xrt_rect *flat_rects,
+                             uint32_t flat_rect_count,
+                             uint32_t win_w,
+                             uint32_t win_h,
+                             bool frame_start)
+{
+	POINT o = {0, 0};
+	const bool fresh = !ww->obj_contributes; // it declared nothing: no earlier frame to add to
+	ww->obj_contributes = wnd != nullptr && win_w > 0 && win_h > 0 && ClientToScreen(wnd, &o) != FALSE;
+	ww->obj_x = (int32_t)o.x;
+	ww->obj_y = (int32_t)o.y;
+	ww->obj_w = win_w;
+	ww->obj_h = win_h;
+	// The window's areas are those of every submit of the frame, not of this
+	// one: a frame with more tiles than a submit carries comes in several, and
+	// each used to replace the one before, which left the lens over the last
+	// tiles only.
+	static_assert(COMP_WEAVE_FRAME_FLAT == IPC_WEAVE_SUBMIT_FLAT_RECTS_MAX, "obj_flat's size");
+	comp_weave_window_frame_note(&ww->obj_frame, fresh, frame_start, rects, rect_count, flat_rects, flat_rect_count,
+	                             ww->obj_rects, &ww->obj_rect_count, ww->obj_flat, &ww->obj_flat_count);
+	if (svc_desk(sys) != nullptr) {
+		// ADR-067 R4: only said here. When it differs from the last submit the
+		// tracker's thread draws the screen's mask outside render_mutex and
+		// hands it over; an unchanged declaration costs one compare.
+		(void)svc_desk_declare_client(sys, c, 0, /*now*/ false);
+		return;
+	}
+	svc_objects_publish_wish(sys, c, 0);
+}
+
+/*!
+ * Tear window object @p slot down to a pristine slot: its display processor
+ * (the session's mask first, if it stands there), output, fence, inputs,
+ * segments. The table entry is the caller's. Its bring-up worker must have
+ * been joined. Caller holds render_mutex, which is what keeps the render
+ * thread and other clients off the window while it is rebuilt in place.
+ */
+static void
+svc_window_object_release(struct d3d11_service_compositor *c, uint32_t slot)
+{
+	struct svc_weave_window *ww = &c->weave_win[slot];
+	svc_object_hwnd_note(ww->weave_hwnd, /*live*/ false);
+	if (c->sys != nullptr && ww->obj_owner != 0) {
+		// ADR-067 R4: out of every screen's mask, and what it covered is seen again.
+		u_wdw_window_remove(c->sys->weave_desk.load(std::memory_order_acquire), ww->obj_owner);
+	}
+	svc_objects_dp_going_away(c, ww->weave_dp);
+	// ADR-067: closed, or its client gone. Before its display processor is destroyed.
+	svc_window_tracking_idle(ww, (int64_t)os_monotonic_get_ns(), /*for_good*/ true, "window_destroyed");
+	svc_weave_window_fini(ww);
+	comp_d3d11_segments_destroy(&ww->weave_segs);
+	comp_d3d11_outcomp_destroy(&ww->weave_seg_outcomp);
+	free(ww->weave_offered_screens);
+	free(ww->view_size);
+	// Everything it owned is released: start the slot over exactly as a new
+	// client's window starts (never memset, never assigned - see the asserts).
+	ww->~svc_weave_window();
+	new (ww) svc_weave_window();
+}
+
+//! Destroy every window object of @p c: its compositor is going away. Nothing held.
+static void
+svc_objects_destroy_all(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+{
+	if (sys == nullptr || !comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		return;
+	}
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (c->weave_tab.id[i] != 0 && c->weave_win[i].obj_dp_thread.joinable()) {
+			c->weave_win[i].obj_dp_thread.join();
+		}
+	}
+	render_mutex_fair_lock lock(sys);
+	// ADR-067 R4, make before break: if one of these windows carries a screen's
+	// mask, another session's window has it before this one's display processor goes.
+	svc_objects_publish_wish(sys, c, SVC_DESK_SKIP_ALL);
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		const uint32_t id = c->weave_tab.id[i];
+		if (id != 0) {
+			{
+				std::lock_guard<std::mutex> lk(c->seg_mutex);
+				(void)comp_weave_window_table_destroy(&c->weave_tab, id);
+			}
+			svc_window_object_release(c, i);
+		}
+	}
+	svc_objects_publish_wish(sys, c, 0); // nothing is left: withdraws what still stands
+}
+
+xrt_result_t
+comp_d3d11_service_weave_window_create(struct xrt_compositor *xc,
+                                       uint64_t hwnd,
+                                       const struct xrt_weave_window_geometry *geometry,
+                                       uint32_t *out_window_id)
+{
+	(void)geometry; // Windows reads the window itself
+	*out_window_id = 0;
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	HWND h = (HWND)(uintptr_t)hwnd;
+	DWORD pid = 0;
+	const bool is_window = h != nullptr && IsWindow(h) != FALSE;
+	if (is_window) {
+		(void)GetWindowThreadProcessId(h, &pid);
+	}
+	bool duplicate = false;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		duplicate = duplicate || (c->weave_tab.id[i] != 0 && c->weave_win[i].weave_hwnd == h);
+	}
+	// A session uses window objects or its implicit window, never both, and has
+	// one object per OS window. All of it is this session's own state: an
+	// object another session holds for the same window, and a session of the
+	// same process that has just gone, refuse nothing. The implicit window is
+	// bound only by the client's own bind call, never for it.
+	enum comp_weave_create_refusal why = comp_weave_window_create_refusal(
+	    svc_weave_multi_window_enabled(), sys != nullptr && pipeline_always_on(sys), is_window,
+	    c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT].weave_hwnd != nullptr, duplicate, c->weave_tab.live);
+	if (why != COMP_WEAVE_CREATE_OK) {
+		// Once per session and reason: a caller may try again for a long time.
+		if (comp_weave_create_refusal_log_due(&c->weave_create_refused_seen, why)) {
+			U_LOG_W(
+			    "ADR-067: REFUSING a weave window for hwnd=%p of '%s': %s (logged once per session "
+			    "and reason)",
+			    (void *)h, c->slot_app_name, comp_weave_create_refusal_str(why));
+		}
+		if (why == COMP_WEAVE_CREATE_SWITCHED_OFF || why == COMP_WEAVE_CREATE_NO_PIPELINE) {
+			return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+		}
+		return why == COMP_WEAVE_CREATE_LIMIT ? XRT_ERROR_WEAVE_WINDOW_LIMIT : XRT_ERROR_WEAVE_REFUSED;
+	}
+
+	render_mutex_fair_lock lock(sys);
+	uint32_t slot = COMP_WEAVE_WINDOW_IMPLICIT;
+	uint32_t id = 0;
+	xrt_result_t xret;
+	{
+		// The table and what svc_window_published reads change under seg_mutex
+		// too: other clients' threads enumerate with only that leaf lock.
+		std::lock_guard<std::mutex> lk(c->seg_mutex);
+		xret = comp_weave_window_table_create(&c->weave_tab, &slot, &id);
+		if (xret == XRT_SUCCESS) {
+			c->weave_win[slot].weave_hwnd = h;
+		}
+	}
+	if (xret != XRT_SUCCESS) {
+		if (comp_weave_create_refusal_log_due(&c->weave_create_refused_seen, COMP_WEAVE_CREATE_LIMIT)) {
+			U_LOG_W(
+			    "ADR-067: REFUSING a weave window for hwnd=%p of '%s': %s (logged once per session "
+			    "and reason)",
+			    (void *)h, c->slot_app_name, comp_weave_create_refusal_str(COMP_WEAVE_CREATE_LIMIT));
+		}
+		return xret;
+	}
+	(void)comp_weave_create_refusal_log_due(&c->weave_create_refused_seen, COMP_WEAVE_CREATE_OK);
+	struct svc_weave_window *ww = &c->weave_win[slot];
+	ww->weave_hwnd = h;
+	ww->weave_hwnd_pid = pid;
+	ww->weave_hwnd_dead = false;
+	svc_object_hwnd_note(h, /*live*/ true);
+	// ADR-067 R4: the desktop tracker starts with the first window object, so
+	// never with DXR_WEAVE_MULTI_WINDOW off. Without it (no memory, no thread)
+	// each session keeps its own mask and no window is ever "covered".
+	struct u_weave_desktop_win32 *desk = sys->weave_desk.load(std::memory_order_acquire);
+	if (desk == nullptr) {
+		desk = u_wdw_create(SVC_DESK_MASK_MAX_CELLS, svc_desk_on_change, sys);
+		sys->weave_desk.store(desk, std::memory_order_release);
+		U_LOG_W("ADR-067: desktop tracker %s (covered areas, one mask per screen)",
+		        desk != nullptr ? "started" : "could NOT be started: each session publishes its own mask");
+	}
+	svc_desk_sync_screens(sys);
+	if (desk != nullptr) {
+		ww->obj_owner = sys->weave_desk_next_owner.fetch_add(1, std::memory_order_acq_rel);
+		if (!u_wdw_window_add(desk, ww->obj_owner, (void *)h)) {
+			ww->obj_owner = 0; // the tracker is full: this window is never "covered" and carries no mask
+		}
+	}
+	c->presenter = PRESENTER_SELF; // as a window bind does (#964)
+	svc_objects_pick_carrier(c, 0);
+	U_LOG_W("ADR-067: '%s' weave window %u created for hwnd=%p (%u live)", c->slot_app_name, id, (void *)h,
+	        c->weave_tab.live);
+	*out_window_id = id;
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+comp_d3d11_service_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (sys == nullptr || slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	// A bring-up in flight ends first, with nothing held. This is the one place
+	// where a window can hold its session's thread: for what is left of a
+	// bring-up that was started and is no longer wanted.
+	if (c->weave_win[slot].obj_dp_thread.joinable()) {
+		c->weave_win[slot].obj_dp_thread.join();
+	}
+	render_mutex_fair_lock lock(sys);
+	// Make before break: if the session's mask stands on this window's display
+	// processor, it is on another window's before this one goes.
+	svc_objects_publish_wish(sys, c, slot);
+	{
+		std::lock_guard<std::mutex> lk(c->seg_mutex); // out of the table first: nobody finds it
+		(void)comp_weave_window_table_destroy(&c->weave_tab, window_id);
+	}
+	svc_window_object_release(c, slot);
+	// Its areas are out of the mask when this returns; the other windows keep theirs.
+	svc_objects_publish_wish(sys, c, 0);
+	U_LOG_W("ADR-067: '%s' weave window %u destroyed (%u live)", c->slot_app_name, window_id, c->weave_tab.live);
+	return XRT_SUCCESS;
+}
+
+bool
+comp_d3d11_service_weave_window_select(struct xrt_compositor *xc, uint32_t window_id)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	return comp_weave_window_table_select(&c->weave_tab, window_id);
+}
+
+bool
+comp_d3d11_service_weave_window_submit_empty(struct xrt_compositor *xc, uint32_t window_id)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	if (sys == nullptr || !comp_weave_window_table_select(&c->weave_tab, window_id)) {
+		return false;
+	}
+	struct svc_weave_window *ww = svc_win_cur(c);
+	// It is a submit: the session is not idle.
+	ww->weave_last_submit_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
+	(void)svc_window_object_gate(sys, c, ww, /*empty*/ true); // FLAT_EMPTY or FLAT_GONE
+	return true;
+}
+
+bool
+comp_d3d11_service_weave_window_get_state(struct xrt_compositor *xc,
+                                          uint32_t window_id,
+                                          struct xrt_weave_window_state *out_state)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy || out_state == nullptr) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	const struct svc_weave_window *ww = &c->weave_win[slot];
+	out_state->state = ww->obj_state.load();
+	out_state->reserved = 0;
+	out_state->geometry_generation = ww->obj_geom.generation;
+	return true;
+}
+
+//! Defined with the client window metrics.
+static bool
+svc_hwnd_window_metrics(struct d3d11_service_system *sys, HWND hwnd, struct xrt_window_metrics *out_metrics);
+
+uint32_t
+comp_d3d11_service_weave_window_enumerate(struct xrt_compositor *xc, uint32_t *out_ids, uint32_t capacity)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy || out_ids == nullptr) {
+		return 0;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf: any thread, under the server's global lock
+	uint32_t n = 0;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS && n < capacity; i++) {
+		const uint32_t id = c->weave_tab.id[i];
+		if (id == 0) {
+			continue;
+		}
+		// Ids only grow, so ascending is oldest first.
+		uint32_t at = n++;
+		while (at > 0 && out_ids[at - 1] > id) {
+			out_ids[at] = out_ids[at - 1];
+			at--;
+		}
+		out_ids[at] = id;
+	}
+	return n;
+}
+
+bool
+comp_d3d11_service_weave_window_get_published(struct xrt_compositor *xc,
+                                              uint32_t window_id,
+                                              struct u_weave_window_published *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf, as _enumerate
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	const struct svc_weave_window *ww = &c->weave_win[slot];
+	out->key.valid = ww->obj_geom.valid;
+	out->key.window_id = (uint64_t)(uintptr_t)ww->weave_hwnd;
+	out->key.x = ww->obj_geom.x;
+	out->key.y = ww->obj_geom.y;
+	out->key.w = ww->obj_geom.w;
+	out->key.h = ww->obj_geom.h;
+	out->key.is_object = true;
+	out->weaves = ww->obj_state.load() == XRT_WEAVE_WINDOW_STATE_WOVEN;
+	if (ww->view_eff_ns != 0) {
+		out->table = ww->view_eff;
+	}
+	out->segments = ww->weave_seg_out;
+	return true;
+}
+
+bool
+comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
+                                            uint32_t window_id,
+                                            struct xrt_window_metrics *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	// The client's own thread, which is also the only one that changes its table.
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (c->sys == nullptr || slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	HWND hwnd = c->weave_win[slot].weave_hwnd;
+	if (hwnd == nullptr || !IsWindow(hwnd) || c->weave_win[slot].weave_hwnd_dead) {
+		return false;
+	}
+	return svc_hwnd_window_metrics(c->sys, hwnd, out);
+}
+
+/*!
+ * ADR-067: the display processor of ANOTHER session's woven window object that
+ * answers a locate of @p c, or NULL when the rule from before applies (a window
+ * of @p c itself is woven, nobody weaves, or there are no window objects). The
+ * decision is comp_weave_eye_cross_pick; this reads what it needs and logs one
+ * line when the answer changes.
+ *
+ * Caller holds render_mutex, and that is all it takes: the slot table and a
+ * client's table change under it, and the display processor of a window object
+ * that is READY is destroyed only under it (idle release, window destroy,
+ * client destroy; it is made once, off render_mutex, and READY is stored after
+ * it exists). So the pointer returned is good until the caller lets go of
+ * render_mutex, and no other lock is taken here.
+ *
+ * @param c           The asking client; NULL for a caller without one.
+ * @param hwnd        The OS window the locate is for; NULL = the session as a whole.
+ * @param own_answers A window of @p c is woven and has a display processor.
+ * @param st          Who answered last for this asker (and window).
+ */
+static struct xrt_display_processor_d3d11 *
+svc_cross_woven_dp(struct d3d11_service_system *sys,
+                   const struct d3d11_service_compositor *c,
+                   HWND hwnd,
+                   bool own_answers,
+                   struct svc_eye_cross_state *st)
+{
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (!svc_weave_multi_window_enabled() || mc == nullptr) {
+		return nullptr;
+	}
+	struct comp_weave_eye_cand cands[1 + D3D11_MULTI_MAX_CLIENTS * XRT_WEAVE_MAX_WINDOWS] = {};
+	struct
+	{
+		struct d3d11_service_compositor *client;
+		uint32_t slot;
+	} who[1 + D3D11_MULTI_MAX_CLIENTS * XRT_WEAVE_MAX_WINDOWS] = {};
+	uint32_t n = 0;
+	int32_t current = -1;
+	if (own_answers) {
+		cands[n].live = cands[n].dp_ready = cands[n].woven = cands[n].own = true;
+		n++;
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (!mc->clients[s].active || o == nullptr || o == c ||
+		    !comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			continue;
+		}
+		for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			if (o->weave_tab.id[i] == 0) {
+				continue;
+			}
+			const struct svc_weave_window *ww = &o->weave_win[i];
+			struct comp_weave_eye_cand *k = &cands[n];
+			k->live = true;
+			k->dp_ready = ww->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY &&
+			              ww->weave_dp != nullptr;
+			k->woven = (ww->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+			k->same_window = hwnd != nullptr && ww->weave_hwnd == hwnd;
+			// Every window object's display processor is on the session screen in this step.
+			k->session_screen = true;
+			k->born = o->weave_tab.born[i];
+			who[n].client = o;
+			who[n].slot = i;
+			if (st->client == o && st->window_id == o->weave_tab.id[i]) {
+				current = (int32_t)n;
+			}
+			n++;
+		}
+	}
+	if (n == 0 && st->from == 0) {
+		return nullptr; // no window objects but the asker's own: nothing to decide, nothing to say
+	}
+	const struct comp_weave_eye_cross pick = comp_weave_eye_cross_pick(cands, n, current);
+	const bool other = pick.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW || pick.from == COMP_WEAVE_EYE_FROM_SCREEN;
+	// For the log, the asker's own rule is one state: its own woven window, and
+	// no other session with window objects at all.
+	const uint32_t from =
+	    (pick.from == COMP_WEAVE_EYE_FROM_OWN || n == 0) ? 0u : (uint32_t)pick.from;
+	const struct d3d11_service_compositor *by = other ? who[pick.index].client : nullptr;
+	const uint32_t by_id = other ? who[pick.index].client->weave_tab.id[who[pick.index].slot] : 0;
+	if (from != st->from || by != st->client || by_id != st->window_id) {
+		st->from = from;
+		st->client = by;
+		st->window_id = by_id;
+		const char *asker = c != nullptr ? c->slot_app_name : "(no session)";
+		const unsigned long long asked = (unsigned long long)(uintptr_t)hwnd;
+		if (other) {
+			U_LOG_W(
+			    "[weave_tracking] '%s' window=0x%llx: the viewer for its locates is read from '%s' "
+			    "window %u (0x%llx): %s",
+			    asker, asked, by->slot_app_name, by_id,
+			    (unsigned long long)(uintptr_t)who[pick.index].client->weave_win[who[pick.index].slot].weave_hwnd,
+			    pick.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW
+			        ? "that session weaves the same window"
+			        : "nobody weaves this window, that one is woven on the screen");
+		} else if (from == 0) {
+			U_LOG_W("[weave_tracking] '%s' window=0x%llx: the viewer for its locates is its own session's again",
+			        asker, asked);
+		} else {
+			U_LOG_W(
+			    "[weave_tracking] '%s' window=0x%llx: nominal: nobody weaves (no window object of any "
+			    "session is woven; the rule from before answers its locates)",
+			    asker, asked);
+		}
+	}
+	return other ? who[pick.index].client->weave_win[who[pick.index].slot].weave_dp : nullptr;
+}
+
+bool
+comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
+                                         uint32_t window_id,
+                                         int64_t at_timestamp_ns,
+                                         struct xrt_eye_positions *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	U_ZERO(out);
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (sys == nullptr || slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	// A display processor is destroyed only under render_mutex (idle release,
+	// destroy), so it is read and asked under it. Two short calls.
+	render_mutex_fair_lock lock(sys);
+	if (service_device_removed(sys)) {
+		return false;
+	}
+	// The window's own while it is woven. One that is not (new, hidden,
+	// covered, flat) has no tracking request standing, so a woven window of
+	// this client answers for it: the screen has one viewer, and a caller that
+	// locates for its windows in turn must not see that viewer lost and found.
+	// They are all on the session screen in this step.
+	const struct svc_weave_window *own_w = &c->weave_win[slot];
+	const struct svc_weave_window *lead_w = svc_win_eye_lead(c);
+	const bool own_woven = (own_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+	const bool lead_woven = (lead_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+	auto ask = [&](struct xrt_display_processor_d3d11 *dp) -> bool {
+		U_ZERO(out);
+		if (at_timestamp_ns > 0 && xrt_display_processor_d3d11_has_eye_positions_at(dp) &&
+		    xrt_display_processor_d3d11_get_eye_positions_at(dp, at_timestamp_ns, out) && out->valid) {
+			return true;
+		}
+		U_ZERO(out);
+		return xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out) && out->valid;
+	};
+	// No window of this client is woven: the session that locates need not be
+	// the one that weaves. Another session's woven object for the same OS
+	// window answers, else one on the session screen (comp_weave_eye_cross_pick).
+	struct xrt_display_processor_d3d11 *cross = svc_cross_woven_dp(
+	    sys, c, own_w->weave_hwnd,
+	    (own_w->weave_dp != nullptr && own_woven) || (lead_w->weave_dp != nullptr && lead_woven),
+	    &c->weave_win[slot].obj_eye_cross);
+	if (cross != nullptr && ask(cross)) {
+		return true;
+	}
+	const bool uses_own = comp_weave_eye_window_uses_own(own_w->weave_dp != nullptr, own_woven, lead_w != own_w,
+	                                                     lead_w->weave_dp != nullptr, lead_woven);
+	struct xrt_display_processor_d3d11 *dp = uses_own ? own_w->weave_dp : lead_w->weave_dp;
+	if (dp == nullptr) {
+		dp = svc_win_lead(c)->weave_dp;
+	}
+	if (dp == nullptr) {
+		U_ZERO(out);
+		return false;
+	}
+	return ask(dp);
+}
 
 /*!
  * Extend one view's tile outward in the SBS atlas by repeating its edge pixels.
@@ -35330,13 +37797,17 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		return false;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	// ADR-067: the window this submit weaves: the client's implicit window, or
+	// the window object it selected (R3).
+	struct svc_weave_window *ww = svc_win_cur(c);
+	const bool ww_is_object = svc_win_is_object(c, ww);
 	// XR_DXR_weave v14: consumed FIRST, so no exit path below can leave a stale
 	// "unchanged" for the next submit (per submit, no latch).
-	const bool ov_unchanged = c->render.weave_overlay_unchanged_next && !c->render.weave_overlay_dirty;
-	c->render.weave_overlay_dirty = true; // until this submit is woven
-	c->render.weave_overlay_unchanged_next = false;
-	const float ov_filter_strength = c->render.weave_overlay_filter_strength_next;
-	c->render.weave_overlay_filter_strength_next = -1.0f;
+	const bool ov_unchanged = ww->weave_overlay_unchanged_next && !ww->weave_overlay_dirty;
+	ww->weave_overlay_dirty = true; // until this submit is woven
+	ww->weave_overlay_unchanged_next = false;
+	const float ov_filter_strength = ww->weave_overlay_filter_strength_next;
+	ww->weave_overlay_filter_strength_next = -1.0f;
 	const uint64_t in_fence_value = c->render.weave_in_fence_value_next;
 	c->render.weave_in_fence_value_next = 0;
 	struct d3d11_service_system *sys = c->sys;
@@ -35345,44 +37816,44 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	}
 	// Weave-idle release: stamp BEFORE any exit, so a submit that fails because
 	// its DP was just released still wakes the render thread's rebind.
-	c->weave_last_submit_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
+	ww->weave_last_submit_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
 
 	// XR_DXR_lift (ADR-042): take this submit's lift-flagged rects NOW, so every
 	// exit path below consumes them (a set is valid for exactly one submit).
 	struct xrt_lift_weave_rect lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
-	uint32_t lift_count = c->render.lift_rect_count;
-	const uint64_t lift_owner = c->render.lift_owner;
+	uint32_t lift_count = ww->lift_rect_count;
+	const uint64_t lift_owner = ww->lift_owner;
 	if (lift_count > XRT_LIFT_WEAVE_RECTS_MAX) {
 		lift_count = XRT_LIFT_WEAVE_RECTS_MAX;
 	}
 	if (lift_count > 0) {
-		memcpy(lift_rects, c->render.lift_rects, lift_count * sizeof(lift_rects[0]));
+		memcpy(lift_rects, ww->lift_rects, lift_count * sizeof(lift_rects[0]));
 	}
-	c->render.lift_rect_count = 0;
-	const uint32_t prev_lift_cursor_mask = c->render.lift_cursor_mask;
-	c->render.lift_cursor_mask = 0;
+	ww->lift_rect_count = 0;
+	const uint32_t prev_lift_cursor_mask = ww->lift_cursor_mask;
+	ww->lift_cursor_mask = 0;
 	struct d3d11_lift *lift = lift_count > 0 ? sys->lift : nullptr;
 
 	// XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): this submit's weave-rect
 	// cursor request, consumed NOW like the lift rects (valid for one submit).
 	// No request: no cursor work, and the held sprite goes after 1 s idle.
-	const bool wc_have = c->render.wc_req_next_valid;
+	const bool wc_have = ww->wc_req_next_valid;
 	struct xrt_weave_cursor_request wc_req = {};
-	c->render.wc_req_next_valid = false;
-	c->render.wc_out = {};
+	ww->wc_req_next_valid = false;
+	ww->wc_out = {};
 	{
 		const uint64_t wc_now_ns = os_monotonic_get_ns();
 		if (wc_have) {
-			wc_req = c->render.wc_req_next;
-			c->render.wc_last_req_ns = wc_now_ns;
-		} else if ((c->render.wc_sprite_gen != 0 || c->render.wc_sprite_tex || c->render.wc_tex_handle != nullptr) &&
-		           u_cursor_weave_sprite_idle(c->render.wc_last_req_ns, wc_now_ns)) {
-			svc_weave_cursor_release_sprite(&c->render);
-			if (c->render.wc_tex_handle != nullptr) {
-				weave_close_cached(c->render.wc_tex_handle, c->render.wc_tex_is_dxgi);
-				c->render.wc_tex_handle = nullptr;
+			wc_req = ww->wc_req_next;
+			ww->wc_last_req_ns = wc_now_ns;
+		} else if ((ww->wc_sprite_gen != 0 || ww->wc_sprite_tex || ww->wc_tex_handle != nullptr) &&
+		           u_cursor_weave_sprite_idle(ww->wc_last_req_ns, wc_now_ns)) {
+			svc_weave_cursor_release_sprite(ww);
+			if (ww->wc_tex_handle != nullptr) {
+				weave_close_cached(ww->wc_tex_handle, ww->wc_tex_is_dxgi);
+				ww->wc_tex_handle = nullptr;
 			}
-			c->render.wc_state = {};
+			ww->wc_state = {};
 			U_LOG_W("[weave cursor] '%s': no request for 1 s - sprite released", c->slot_app_name);
 		}
 	}
@@ -35413,6 +37884,23 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		return false;
 	}
 
+	// browser-pvt#378: the bound window is gone. Refuse BEFORE building a DP or
+	// taking the lock — there is nothing to weave for, and the refusal (not a
+	// silent success at the rect's extent) is what makes the client reconnect
+	// and re-resolve its window. The handle owners above close this submit's
+	// handles on the way out.
+	//
+	// ADR-067 R3: a window object is asked first whether it is woven at all
+	// (gone, hidden, no display processor yet). Still before any import, so a
+	// window that stays flat reads none of this submit's textures.
+	if (ww_is_object) {
+		if (!svc_window_object_gate(sys, c, ww, /*empty*/ false)) {
+			return false;
+		}
+	} else if (svc_weave_bound_window_dead(c, "weave_submit")) {
+		return false;
+	}
+
 	/*
 	 * #1172 — BEFORE the lock, and that placement is the point.
 	 *
@@ -35432,7 +37920,12 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	 * — dropping the split_active gate is the point of the PR — so this builds
 	 * the ingest DP on every box, not only when the split is active.
 	 */
-	svc_ensure_client_weave_dp(sys, c);
+	//
+	// ADR-067 R3: a window object's is made on a worker instead (the gate above
+	// started it), so one window's bring-up does not hold the session's others.
+	if (!ww_is_object) {
+		svc_ensure_client_weave_dp(sys, c, ww, /*on_client_thread*/ true);
+	}
 
 	// XR_DXR_weave v24: never waits for the caller's input fence (#922: no GPU
 	// Wait on the shared immediate context, no CPU wait in the caller's call).
@@ -35487,8 +37980,18 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	//
 	// #1172/#939: except that this client owns an ingest-device DP and
 	// `svc_client_weave_dp` returns THAT — see above.
+	//
+	// ADR-067 R3: a window object weaves on its own display processor or not at
+	// all. The idle release may have taken it since the gate: then this submit
+	// is refused like any other transient, and the next one starts a new one.
 	struct xrt_display_processor_d3d11 *dp = svc_client_weave_dp(sys, c);
-	const bool dp_is_own = (dp != nullptr && dp == c->render.weave_dp);
+	if (ww_is_object) {
+		dp = service_device_removed(sys) ? nullptr : ww->weave_dp;
+		if (dp == nullptr) {
+			return false;
+		}
+	}
+	const bool dp_is_own = (dp != nullptr && dp == ww->weave_dp);
 
 	/*
 	 * #939 — UNDER A WORKSPACE THE SHARED PANEL DP IS NOT A VALID FALLBACK.
@@ -35507,14 +38010,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	 */
 	if (sys->workspace_mode && !dp_is_own && svc_client_wants_ingest_dp(sys, c)) {
 		bool expected = false;
-		if (c->weave_dp_missing_logged.compare_exchange_strong(expected, true)) {
+		if (ww->weave_dp_missing_logged.compare_exchange_strong(expected, true)) {
 			U_LOG_W(
 			    "#939 weave_submit: '%s' has no display processor of its own (refused=%d hwnd=%p) and a "
 			    "workspace is active — WEAVE SKIPPED. The shared panel DP is not a valid fallback here: "
 			    "the pipeline writes it too, and two writers thrash its transparency/encoding every "
 			    "frame. Its window keeps its last frame; retries once its own DP exists (once/client)",
-			    c->slot_app_name, (int)c->render.weave_dp_refused,
-			    (void *)(c->render.weave_hwnd != nullptr ? c->render.weave_hwnd : c->render.hwnd));
+			    c->slot_app_name, (int)ww->weave_dp_refused,
+			    (void *)(ww->weave_hwnd != nullptr ? ww->weave_hwnd : c->render.hwnd));
 		}
 		return false;
 	}
@@ -35571,7 +38074,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// panel DP it kept whatever the last compose or direct weave had left.
 	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
 	xrt_display_processor_d3d11_set_predicted_scanout(
-	    dp, svc_pf_begin_weave(c, &c->render.weave_pf_weave, "weave", svc_weave_submit_start_horizon_ns(),
+	    dp, svc_pf_begin_weave(c, &ww->weave_pf_weave, "weave", svc_weave_submit_start_horizon_ns(),
 	                           weave_frame_first));
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
@@ -35604,7 +38107,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// correct at the window's absolute screen position; the sub-rect is confined
 	// via canvas_offset/size. Fall back to the per-client window, then the rect.
 	uint32_t win_w = 0, win_h = 0;
-	HWND wnd = c->render.weave_hwnd != nullptr ? c->render.weave_hwnd : c->render.hwnd;
+	HWND wnd = ww->weave_hwnd != nullptr ? ww->weave_hwnd : c->render.hwnd;
 	if (wnd != nullptr) {
 		RECT cr = {};
 		if (GetClientRect(wnd, &cr)) {
@@ -35670,7 +38173,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// of an input texture, which a rotating fenced input breaks: such a caller
 	// must mark each frame's first submit.
 	if (in_fence_value != 0 && (layout == nullptr || layout->view_count == 0) && rect_count == 0 &&
-	    !weave_frame_first && !c->render.weave_saw_frame_first) {
+	    !weave_frame_first && !ww->weave_saw_frame_first) {
 		static std::atomic_flag s_logged = ATOMIC_FLAG_INIT;
 		if (!s_logged.test_and_set()) {
 			U_LOG_E("weave v24: a fenced single-rect submit without firstChunk - refused (logged once)");
@@ -35678,33 +38181,33 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		return false;
 	}
 	const bool in_ready = in_fence_value == 0 || c->render.weave_in_fence->GetCompletedValue() >= in_fence_value;
-	const bool have_output_at_size = c->render.weave_output_texture != nullptr && c->render.weave_output_woven &&
-	                                 c->render.weave_output_w == win_w && c->render.weave_output_h == win_h;
+	const bool have_output_at_size = ww->weave_output_texture != nullptr && ww->weave_output_woven &&
+	                                 ww->weave_output_w == win_w && ww->weave_output_h == win_h;
 	if (weave_frame_first) {
-		c->render.weave_frame_skip = false;
-		c->render.weave_frame_woven = false;
+		ww->weave_frame_skip = false;
+		ww->weave_frame_woven = false;
 	}
-	const bool skip_rest = in_fence_value != 0 && !weave_frame_first && c->render.weave_frame_skip;
-	if (!in_ready && !skip_rest && !weave_frame_first && c->render.weave_frame_woven) {
+	const bool skip_rest = in_fence_value != 0 && !weave_frame_first && ww->weave_frame_skip;
+	if (!in_ready && !skip_rest && !weave_frame_first && ww->weave_frame_woven) {
 		// The output is cleared and partly redrawn: it cannot stand in, and the
 		// rest of this frame is refused with it.
-		c->render.weave_frame_skip = true;
-		c->render.weave_output_woven = false;
+		ww->weave_frame_skip = true;
+		ww->weave_output_woven = false;
 		c->render.weave_cpu_unready++;
 		return false;
 	}
 	if ((!in_ready || skip_rest) && have_output_at_size) {
 		if (weave_frame_first) {
-			c->render.weave_frame_skip = true;
+			ww->weave_frame_skip = true;
 		}
 		c->render.weave_cpu_stale++;
-		c->render.lift_cursor_mask = prev_lift_cursor_mask; // the standing output's cursor
+		ww->lift_cursor_mask = prev_lift_cursor_mask; // the standing output's cursor
 		refused_counter.accepted = true;
-		c->render.weave_fence_value++;
+		ww->weave_fence_value++;
 		// The caller presents the standing output under this value, so present
 		// feedback and the v23 display time key on it like on a woven one.
-		svc_weave_pf_record(c, &c->render.weave_pf_weave, c->render.weave_fence_value);
-		sys->context->Signal(c->render.weave_fence.get(), c->render.weave_fence_value);
+		svc_weave_pf_record(c, &ww->weave_pf_weave, ww->weave_fence_value);
+		sys->context->Signal(ww->weave_fence.get(), ww->weave_fence_value);
 		sys->context->Flush();
 		if (out_width != nullptr) {
 			*out_width = win_w;
@@ -35713,7 +38216,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			*out_height = win_h;
 		}
 		if (out_fence_value != nullptr) {
-			*out_fence_value = c->render.weave_fence_value;
+			*out_fence_value = ww->weave_fence_value;
 		}
 		if (out_eyes != nullptr && dp != nullptr) {
 			xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out_eyes);
@@ -35724,7 +38227,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		return false; // this frame's first chunk was refused: no chunk of it is woven
 	}
 	if (weave_frame_first) {
-		c->render.weave_frame_woven = true;
+		ww->weave_frame_woven = true;
 	}
 
 	if (!weave_ensure_output(c, win_w, win_h)) {
@@ -35743,22 +38246,22 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// v24: one of the caller's rotating inputs, cached by texture identity.
 		uint32_t k = 0;
 		while (k < WEAVE_IN_RING_MAX &&
-		       !(c->render.weave_in_ring_srv[k] &&
-		         weave_import_matches(c->render.weave_in_ring_handle[k], c->render.weave_in_ring_is_dxgi[k], in,
+		       !(ww->weave_in_ring_srv[k] &&
+		         weave_import_matches(ww->weave_in_ring_handle[k], ww->weave_in_ring_is_dxgi[k], in,
 		                              in_is_dxgi))) {
 			k++;
 		}
 		if (k < WEAVE_IN_RING_MAX) {
-			if (in != c->render.weave_in_ring_handle[k]) {
+			if (in != ww->weave_in_ring_handle[k]) {
 				weave_close_cached(in, in_is_dxgi); // this submit's duplicate of the cached texture
 			}
 		} else {
-			k = c->render.weave_in_ring_next;
-			c->render.weave_in_ring_next = (k + 1) % WEAVE_IN_RING_MAX;
-			weave_close_cached(c->render.weave_in_ring_handle[k], c->render.weave_in_ring_is_dxgi[k]);
-			c->render.weave_in_ring_handle[k] = nullptr;
-			c->render.weave_in_ring_srv[k].reset();
-			c->render.weave_in_ring_tex[k].reset();
+			k = ww->weave_in_ring_next;
+			ww->weave_in_ring_next = (k + 1) % WEAVE_IN_RING_MAX;
+			weave_close_cached(ww->weave_in_ring_handle[k], ww->weave_in_ring_is_dxgi[k]);
+			ww->weave_in_ring_handle[k] = nullptr;
+			ww->weave_in_ring_srv[k].reset();
+			ww->weave_in_ring_tex[k].reset();
 
 			wil::com_ptr<ID3D11Texture2D> t;
 			hr = in_is_dxgi ? sys->device->OpenSharedResource(in, IID_PPV_ARGS(t.put()))
@@ -35784,18 +38287,18 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			sd.Format = fdesc.Format;
 			sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 			sd.Texture2D.MipLevels = 1;
-			hr = sys->device->CreateShaderResourceView(t.get(), &sd, c->render.weave_in_ring_srv[k].put());
+			hr = sys->device->CreateShaderResourceView(t.get(), &sd, ww->weave_in_ring_srv[k].put());
 			if (FAILED(hr)) {
 				U_LOG_E("weave v24: CreateShaderResourceView failed: 0x%08lx", hr);
-				c->render.weave_in_ring_srv[k].reset();
+				ww->weave_in_ring_srv[k].reset();
 				return false;
 			}
-			c->render.weave_in_ring_tex[k] = t;
-			c->render.weave_in_ring_handle[k] = in;
-			c->render.weave_in_ring_is_dxgi[k] = in_is_dxgi;
+			ww->weave_in_ring_tex[k] = t;
+			ww->weave_in_ring_handle[k] = in;
+			ww->weave_in_ring_is_dxgi[k] = in_is_dxgi;
 			// A caller rotating more textures than the ring keeps re-imports every
 			// frame: WARN for the ring's first fill and once when that starts.
-			const uint32_t n = ++c->render.weave_in_ring_imports;
+			const uint32_t n = ++ww->weave_in_ring_imports;
 			if (n <= WEAVE_IN_RING_MAX) {
 				U_LOG_W("weave v24: fenced input %u import cached (handle=%p %s, %ux%u)", k, in,
 				        in_is_dxgi ? "DXGI" : "NT", fdesc.Width, fdesc.Height);
@@ -35806,73 +38309,73 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			}
 		}
 		in_owner.disarm(); // closed above, or owned by the ring cache
-		in = c->render.weave_in_ring_handle[k];
-		in_tex = c->render.weave_in_ring_tex[k].get();
-		in_srv = c->render.weave_in_ring_srv[k].get();
+		in = ww->weave_in_ring_handle[k];
+		in_tex = ww->weave_in_ring_tex[k].get();
+		in_srv = ww->weave_in_ring_srv[k].get();
 
 		// The late check: still not ready, so the submit is refused (the caller
 		// keeps showing what it has).
 		if (!in_ready && c->render.weave_in_fence->GetCompletedValue() < in_fence_value) {
 			c->render.weave_cpu_unready++;
 			if (weave_frame_first) {
-				c->render.weave_frame_skip = true;
+				ww->weave_frame_skip = true;
 			}
 			return false;
 		}
-	} else if (c->render.weave_input_tex && c->render.weave_input_srv &&
-	           weave_import_matches(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi, in,
+	} else if (ww->weave_input_tex && ww->weave_input_srv &&
+	           weave_import_matches(ww->weave_input_handle_cached, ww->weave_input_cached_is_dxgi, in,
 	                                in_is_dxgi)) {
-		if (in != c->render.weave_input_handle_cached) {
+		if (in != ww->weave_input_handle_cached) {
 			weave_close_cached(in, in_is_dxgi); // this submit's duplicate of the cached texture
 		}
 		// Closed above, or the very handle the cache already owns.
 		in_owner.disarm();
-		in = c->render.weave_input_handle_cached; // stable identity for #1058's frame boundary
+		in = ww->weave_input_handle_cached; // stable identity for #1058's frame boundary
 	} else {
-		weave_close_cached(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi);
-		c->render.weave_input_handle_cached = nullptr;
-		c->render.weave_input_km.reset();
-		c->render.weave_input_srv.reset();
-		c->render.weave_input_tex.reset();
+		weave_close_cached(ww->weave_input_handle_cached, ww->weave_input_cached_is_dxgi);
+		ww->weave_input_handle_cached = nullptr;
+		ww->weave_input_km.reset();
+		ww->weave_input_srv.reset();
+		ww->weave_input_tex.reset();
 
 		if (in_is_dxgi) {
-			hr = sys->device->OpenSharedResource(in, IID_PPV_ARGS(c->render.weave_input_tex.put()));
+			hr = sys->device->OpenSharedResource(in, IID_PPV_ARGS(ww->weave_input_tex.put()));
 		} else {
-			hr = sys->device->OpenSharedResource1(in, IID_PPV_ARGS(c->render.weave_input_tex.put()));
+			hr = sys->device->OpenSharedResource1(in, IID_PPV_ARGS(ww->weave_input_tex.put()));
 		}
-		if (FAILED(hr) || !c->render.weave_input_tex) {
+		if (FAILED(hr) || !ww->weave_input_tex) {
 			U_LOG_E("#625 weave: OpenSharedResource(%s) failed: 0x%08lx", in_is_dxgi ? "DXGI" : "NT",
 			        hr);
-			c->render.weave_input_tex.reset();
+			ww->weave_input_tex.reset();
 			return false;
 		}
 
 		D3D11_TEXTURE2D_DESC cdesc = {};
-		c->render.weave_input_tex->GetDesc(&cdesc);
+		ww->weave_input_tex->GetDesc(&cdesc);
 		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
 		sd.Format = cdesc.Format;
 		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		sd.Texture2D.MipLevels = 1;
-		hr = sys->device->CreateShaderResourceView(c->render.weave_input_tex.get(), &sd,
-		                                           c->render.weave_input_srv.put());
+		hr = sys->device->CreateShaderResourceView(ww->weave_input_tex.get(), &sd,
+		                                           ww->weave_input_srv.put());
 		if (FAILED(hr)) {
 			U_LOG_E("#625 weave: CreateShaderResourceView failed: 0x%08lx", hr);
-			c->render.weave_input_srv.reset();
-			c->render.weave_input_tex.reset();
+			ww->weave_input_srv.reset();
+			ww->weave_input_tex.reset();
 			return false;
 		}
 
-		(void)c->render.weave_input_tex->QueryInterface(IID_PPV_ARGS(c->render.weave_input_km.put()));
+		(void)ww->weave_input_tex->QueryInterface(IID_PPV_ARGS(ww->weave_input_km.put()));
 		in_owner.disarm(); // the cache owns it from here
-		c->render.weave_input_handle_cached = in;
-		c->render.weave_input_cached_is_dxgi = in_is_dxgi;
+		ww->weave_input_handle_cached = in;
+		ww->weave_input_cached_is_dxgi = in_is_dxgi;
 		U_LOG_W("#625 weave: input import cached (handle=%p %s, %ux%u)", in, in_is_dxgi ? "DXGI" : "NT",
 		        cdesc.Width, cdesc.Height);
 	}
 	if (in_fence_value == 0) {
-		in_tex = c->render.weave_input_tex.get();
-		in_srv = c->render.weave_input_srv.get();
-		in_km = c->render.weave_input_km.get();
+		in_tex = ww->weave_input_tex.get();
+		in_srv = ww->weave_input_srv.get();
+		in_km = ww->weave_input_km.get();
 	}
 
 	D3D11_TEXTURE2D_DESC idesc = {};
@@ -35985,59 +38488,59 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	if (ov != nullptr && ov != INVALID_HANDLE_VALUE) {
 		// Same texture-identity cache as the input: a STABLE SRV across frames is
 		// what lets the DP reuse its prefilter of an unchanged layer (v14).
-		if (c->render.weave_overlay_tex && c->render.weave_overlay_srv &&
-		    weave_import_matches(c->render.weave_overlay_handle_cached, c->render.weave_overlay_cached_is_dxgi,
+		if (ww->weave_overlay_tex && ww->weave_overlay_srv &&
+		    weave_import_matches(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi,
 		                         ov, overlay_is_dxgi)) {
-			if (ov != c->render.weave_overlay_handle_cached) {
+			if (ov != ww->weave_overlay_handle_cached) {
 				weave_close_cached(ov, overlay_is_dxgi);
 			}
 			// Closed above, or the very handle the cache already owns.
 			ov_owner.disarm();
 		} else {
-			weave_close_cached(c->render.weave_overlay_handle_cached, c->render.weave_overlay_cached_is_dxgi);
-			c->render.weave_overlay_handle_cached = nullptr;
-			c->render.weave_overlay_km.reset();
-			c->render.weave_overlay_srv.reset();
-			c->render.weave_overlay_tex.reset();
+			weave_close_cached(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi);
+			ww->weave_overlay_handle_cached = nullptr;
+			ww->weave_overlay_km.reset();
+			ww->weave_overlay_srv.reset();
+			ww->weave_overlay_tex.reset();
 
 			if (overlay_is_dxgi) {
-				hr = sys->device->OpenSharedResource(ov, IID_PPV_ARGS(c->render.weave_overlay_tex.put()));
+				hr = sys->device->OpenSharedResource(ov, IID_PPV_ARGS(ww->weave_overlay_tex.put()));
 			} else {
-				hr = sys->device->OpenSharedResource1(ov, IID_PPV_ARGS(c->render.weave_overlay_tex.put()));
+				hr = sys->device->OpenSharedResource1(ov, IID_PPV_ARGS(ww->weave_overlay_tex.put()));
 			}
-			if (SUCCEEDED(hr) && c->render.weave_overlay_tex) {
+			if (SUCCEEDED(hr) && ww->weave_overlay_tex) {
 				D3D11_TEXTURE2D_DESC odesc = {};
-				c->render.weave_overlay_tex->GetDesc(&odesc);
+				ww->weave_overlay_tex->GetDesc(&odesc);
 				D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
 				sd.Format = odesc.Format;
 				sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 				sd.Texture2D.MipLevels = 1;
-				hr = sys->device->CreateShaderResourceView(c->render.weave_overlay_tex.get(), &sd,
-				                                           c->render.weave_overlay_srv.put());
+				hr = sys->device->CreateShaderResourceView(ww->weave_overlay_tex.get(), &sd,
+				                                           ww->weave_overlay_srv.put());
 				if (SUCCEEDED(hr)) {
-					(void)c->render.weave_overlay_tex->QueryInterface(
-					    IID_PPV_ARGS(c->render.weave_overlay_km.put()));
+					(void)ww->weave_overlay_tex->QueryInterface(
+					    IID_PPV_ARGS(ww->weave_overlay_km.put()));
 					ov_owner.disarm(); // the cache owns it from here
-					c->render.weave_overlay_handle_cached = ov;
-					c->render.weave_overlay_cached_is_dxgi = overlay_is_dxgi;
+					ww->weave_overlay_handle_cached = ov;
+					ww->weave_overlay_cached_is_dxgi = overlay_is_dxgi;
 					U_LOG_W("#625 weave v4: overlay import cached (handle=%p %s, %ux%u)", ov,
 					        overlay_is_dxgi ? "DXGI" : "NT", odesc.Width, odesc.Height);
 				} else {
-					c->render.weave_overlay_srv.reset();
-					c->render.weave_overlay_tex.reset();
+					ww->weave_overlay_srv.reset();
+					ww->weave_overlay_tex.reset();
 				}
 			} else {
 				U_LOG_E("#625 weave v4: overlay OpenSharedResource(%s) failed: 0x%08lx",
 				        overlay_is_dxgi ? "DXGI" : "NT", hr);
-				c->render.weave_overlay_tex.reset();
+				ww->weave_overlay_tex.reset();
 			}
 		}
 
 		bool ov_ok = false;
-		if (c->render.weave_overlay_srv) {
+		if (ww->weave_overlay_srv) {
 			D3D11_TEXTURE2D_DESC odesc = {};
-			c->render.weave_overlay_tex->GetDesc(&odesc);
-			IDXGIKeyedMutex *ov_km = c->render.weave_overlay_km.get();
+			ww->weave_overlay_tex->GetDesc(&odesc);
+			IDXGIKeyedMutex *ov_km = ww->weave_overlay_km.get();
 			ov_ok = (ov_km == nullptr);
 			ov_acquire_ms = 0.0; // no keyed mutex: nothing to wait on
 			if (ov_km != nullptr) {
@@ -36053,7 +38556,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 				}
 			}
 			if (ov_ok) {
-				ov_srv = c->render.weave_overlay_srv.get();
+				ov_srv = ww->weave_overlay_srv.get();
 				ov_w = odesc.Width;
 				ov_h = odesc.Height;
 			}
@@ -36066,7 +38569,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		}
 	}
 
-	ID3D11RenderTargetView *rtvs[] = {c->render.weave_output_rtv.get()};
+	ID3D11RenderTargetView *rtvs[] = {ww->weave_output_rtv.get()};
 	const bool nview = (layout != nullptr && layout->view_count > 0);
 
 	/*
@@ -36126,31 +38629,31 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// ADR-060 R2: a windowless weave DP takes its phase from the origin the
 	// service reads now — every weave site below (v6, batch, legacy, and the
 	// primary segment of a split weave, whose canvas offset adds to it).
-	c->render.weave_origin_pending = false;
+	ww->weave_origin_pending = false;
 	svc_weave_push_present_origin(c, dp, wnd);
 	bool clear_output = weave_frame_first;
 	if (weave_frame_first) {
-		c->render.weave_saw_frame_first = true;
-		c->render.weave_gen_count = 0;
-	} else if (legacy_single_rect && !c->render.weave_saw_frame_first) {
+		ww->weave_saw_frame_first = true;
+		ww->weave_gen_count = 0;
+	} else if (legacy_single_rect && !ww->weave_saw_frame_first) {
 		bool repeat = false;
-		for (uint32_t i = 0; i < c->render.weave_gen_count; i++) {
-			if (c->render.weave_gen_inputs[i] == in) {
+		for (uint32_t i = 0; i < ww->weave_gen_count; i++) {
+			if (ww->weave_gen_inputs[i] == in) {
 				repeat = true;
 				break;
 			}
 		}
-		if (repeat || c->render.weave_gen_count >= WEAVE_OUTPUT_GEN_MAX_INPUTS) {
+		if (repeat || ww->weave_gen_count >= WEAVE_OUTPUT_GEN_MAX_INPUTS) {
 			clear_output = true;
-			c->render.weave_gen_count = 0;
+			ww->weave_gen_count = 0;
 		}
-		c->render.weave_gen_inputs[c->render.weave_gen_count++] = in;
+		ww->weave_gen_inputs[ww->weave_gen_count++] = in;
 	}
 	gpu_frame.begin(sys, &c->render);
-	const bool output_cleared = clear_output && c->render.weave_output_rtv;
+	const bool output_cleared = clear_output && ww->weave_output_rtv;
 	if (output_cleared) {
 		const float out_transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-		sys->context->ClearRenderTargetView(c->render.weave_output_rtv.get(), out_transparent);
+		sys->context->ClearRenderTargetView(ww->weave_output_rtv.get(), out_transparent);
 	}
 	gpu_frame.stamp(WEAVE_TS_CLEARED);
 
@@ -36219,11 +38722,11 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		    (packed_w == idesc.Width && packed_h == idesc.Height) && lift_count == 0 && !wc_have;
 		timing_path = zero_copy ? WEAVE_PATH_V6_ZERO_COPY : WEAVE_PATH_V6_CROP;
 		if (!zero_copy) {
-			if (!c->render.weave_crop_tex || c->render.weave_crop_w != packed_w ||
-			    c->render.weave_crop_h != packed_h || c->render.weave_crop_format != idesc.Format) {
-				c->render.weave_crop_rtv.reset();
-				c->render.weave_crop_srv.reset();
-				c->render.weave_crop_tex.reset();
+			if (!ww->weave_crop_tex || ww->weave_crop_w != packed_w ||
+			    ww->weave_crop_h != packed_h || ww->weave_crop_format != idesc.Format) {
+				ww->weave_crop_rtv.reset();
+				ww->weave_crop_srv.reset();
+				ww->weave_crop_tex.reset();
 
 				D3D11_TEXTURE2D_DESC cd = {};
 				cd.Width = packed_w;
@@ -36235,33 +38738,33 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 				cd.Usage = D3D11_USAGE_DEFAULT;
 				// RENDER_TARGET too: XR_DXR_lift writes lifted views into it.
 				cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-				hr = sys->device->CreateTexture2D(&cd, nullptr, c->render.weave_crop_tex.put());
+				hr = sys->device->CreateTexture2D(&cd, nullptr, ww->weave_crop_tex.put());
 				if (SUCCEEDED(hr)) {
-					hr = sys->device->CreateShaderResourceView(c->render.weave_crop_tex.get(),
+					hr = sys->device->CreateShaderResourceView(ww->weave_crop_tex.get(),
 					                                           nullptr,
-					                                           c->render.weave_crop_srv.put());
+					                                           ww->weave_crop_srv.put());
 				}
 				if (SUCCEEDED(hr)) {
 					// Non-fatal: without it only lifted rects are skipped.
-					if (FAILED(sys->device->CreateRenderTargetView(c->render.weave_crop_tex.get(),
+					if (FAILED(sys->device->CreateRenderTargetView(ww->weave_crop_tex.get(),
 					                                               nullptr,
-					                                               c->render.weave_crop_rtv.put()))) {
-						c->render.weave_crop_rtv.reset();
+					                                               ww->weave_crop_rtv.put()))) {
+						ww->weave_crop_rtv.reset();
 					}
 				}
 				if (FAILED(hr)) {
 					U_LOG_E("#625 weave v6: crop texture %ux%u create failed: 0x%08lx", packed_w,
 					        packed_h, hr);
-					c->render.weave_crop_srv.reset();
-					c->render.weave_crop_tex.reset();
+					ww->weave_crop_srv.reset();
+					ww->weave_crop_tex.reset();
 					if (acquired && in_km) {
 						in_km->ReleaseSync(0);
 					}
 					return false;
 				}
-				c->render.weave_crop_w = packed_w;
-				c->render.weave_crop_h = packed_h;
-				c->render.weave_crop_format = idesc.Format;
+				ww->weave_crop_w = packed_w;
+				ww->weave_crop_h = packed_h;
+				ww->weave_crop_format = idesc.Format;
 				U_LOG_W("#625 weave v6: crop staging %ux%u (atlas %ux%u, %u view(s) %ux%u grid %ux%u)",
 				        packed_w, packed_h, idesc.Width, idesc.Height, layout->view_count, cvw, cvh,
 				        layout->tile_columns, layout->tile_rows);
@@ -36272,14 +38775,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			// path needs a per-tile gather because the runtime writes ITS
 			// atlas at the atlas/tile_columns slot stride; this one does not.)
 			D3D11_BOX box = {0, 0, 0, packed_w, packed_h, 1};
-			sys->context->CopySubresourceRegion(c->render.weave_crop_tex.get(), 0, 0, 0, 0, in_tex, 0,
+			sys->context->CopySubresourceRegion(ww->weave_crop_tex.get(), 0, 0, 0, 0, in_tex, 0,
 			                                    &box);
-			dp_srv = c->render.weave_crop_srv.get();
+			dp_srv = ww->weave_crop_srv.get();
 
 			// XR_DXR_lift (ADR-042): lift-flagged rects — snapshot tile 0's
 			// region into each stream, then overwrite that region of EVERY
 			// tile with the stream's latest view set.
-			if (lift_count > 0 && c->render.weave_crop_rtv) {
+			if (lift_count > 0 && ww->weave_crop_rtv) {
 				lift_weave_rects_nview(sys, c, lift, lift_owner, lift_rects, lift_count, rects, rect_count,
 				                       layout, win_w, win_h);
 			}
@@ -36287,7 +38790,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			if (wc_have) {
 				svc_weave_cursor_draw(sys, c, dp, wc_req, rects, rect_count, layout, win_w, win_h,
 				                      svc_weave_cursor_lift_mask(lift_rects, lift_count),
-				                      c->render.weave_crop_rtv.get(), (float)packed_w, (float)packed_h);
+				                      ww->weave_crop_rtv.get(), (float)packed_w, (float)packed_h);
 			}
 		}
 
@@ -36421,10 +38924,10 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// weave the whole window in ONE process_atlas call with constant
 		// geometry. Regions between rects weave stale/blank atlas content —
 		// harmless: the caller draws back only the current rects.
-		if (!c->render.weave_sbs_tex || c->render.weave_sbs_w != win_w || c->render.weave_sbs_h != win_h) {
-			c->render.weave_sbs_srv.reset();
-			c->render.weave_sbs_rtv.reset();
-			c->render.weave_sbs_tex.reset();
+		if (!ww->weave_sbs_tex || ww->weave_sbs_w != win_w || ww->weave_sbs_h != win_h) {
+			ww->weave_sbs_srv.reset();
+			ww->weave_sbs_rtv.reset();
+			ww->weave_sbs_tex.reset();
 			D3D11_TEXTURE2D_DESC td = {};
 			td.Width = win_w * 2;
 			td.Height = win_h;
@@ -36434,28 +38937,28 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			td.SampleDesc.Count = 1;
 			td.Usage = D3D11_USAGE_DEFAULT;
 			td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-			hr = sys->device->CreateTexture2D(&td, nullptr, c->render.weave_sbs_tex.put());
+			hr = sys->device->CreateTexture2D(&td, nullptr, ww->weave_sbs_tex.put());
 			if (SUCCEEDED(hr)) {
-				hr = sys->device->CreateRenderTargetView(c->render.weave_sbs_tex.get(), nullptr,
-				                                         c->render.weave_sbs_rtv.put());
+				hr = sys->device->CreateRenderTargetView(ww->weave_sbs_tex.get(), nullptr,
+				                                         ww->weave_sbs_rtv.put());
 			}
 			if (SUCCEEDED(hr)) {
-				hr = sys->device->CreateShaderResourceView(c->render.weave_sbs_tex.get(), nullptr,
-				                                           c->render.weave_sbs_srv.put());
+				hr = sys->device->CreateShaderResourceView(ww->weave_sbs_tex.get(), nullptr,
+				                                           ww->weave_sbs_srv.put());
 			}
 			if (FAILED(hr)) {
 				U_LOG_E("#625 weave batch: SBS atlas %ux%u create failed: 0x%08lx", win_w * 2,
 				        win_h, hr);
-				c->render.weave_sbs_srv.reset();
-				c->render.weave_sbs_rtv.reset();
-				c->render.weave_sbs_tex.reset();
+				ww->weave_sbs_srv.reset();
+				ww->weave_sbs_rtv.reset();
+				ww->weave_sbs_tex.reset();
 				if (acquired && in_km) {
 					in_km->ReleaseSync(0);
 				}
 				return false;
 			}
-			c->render.weave_sbs_w = win_w;
-			c->render.weave_sbs_h = win_h;
+			ww->weave_sbs_w = win_w;
+			ww->weave_sbs_h = win_h;
 			U_LOG_W("#625 weave batch: SBS atlas ready %ux%u (one weave per frame)", win_w * 2, win_h);
 		}
 
@@ -36475,9 +38978,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// their own tiles and never read the gaps, so they skip it and keep the
 		// accumulate-across-submits behavior (a >MAX-rect frame clears on its
 		// first submit only; later submits blit into the same atlas).
-		if (weave_frame_first && c->render.weave_sbs_rtv) {
+		if (weave_frame_first && ww->weave_sbs_rtv) {
 			const float sbs_transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-			sys->context->ClearRenderTargetView(c->render.weave_sbs_rtv.get(), sbs_transparent);
+			sys->context->ClearRenderTargetView(ww->weave_sbs_rtv.get(), sbs_transparent);
 		}
 
 		if (dxr_diag_dump) {
@@ -36509,10 +39012,10 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 				}
 				weave_extend_tile_edges(sys, &c->render, in_srv, rx, ry, rw / 2.0f, rh, src_tw, src_th,
 				                        0.0f, rx, ry, rw, rh, (float)win_w, (float)win_h,
-				                        c->render.weave_sbs_rtv.get());
+				                        ww->weave_sbs_rtv.get());
 				weave_extend_tile_edges(sys, &c->render, in_srv, rx + rw / 2.0f, ry, rw / 2.0f, rh, src_tw,
 				                        src_th, (float)win_w, rx, ry, rw, rh, (float)win_w,
-				                        (float)win_h, c->render.weave_sbs_rtv.get());
+				                        (float)win_h, ww->weave_sbs_rtv.get());
 			}
 		}
 		for (uint32_t i = 0; i < rect_count; i++) {
@@ -36535,11 +39038,11 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			// rect's own window position, stretched to full rect width.
 			blit_to_atlas_texture(sys, &c->render, in_srv, rx, ry, rw / 2.0f, rh, src_tw, src_th,
 			                      rx, ry, rw, rh, /*is_srgb*/ false, /*blend*/ nullptr,
-			                      c->render.weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
+			                      ww->weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
 			// Right view: the rect's right half -> the right tile.
 			blit_to_atlas_texture(sys, &c->render, in_srv, rx + rw / 2.0f, ry, rw / 2.0f, rh, src_tw,
 			                      src_th, (float)win_w + rx, ry, rw, rh, /*is_srgb*/ false,
-			                      /*blend*/ nullptr, c->render.weave_sbs_rtv.get(),
+			                      /*blend*/ nullptr, ww->weave_sbs_rtv.get(),
 			                      (float)(win_w * 2), (float)win_h);
 		}
 		// XR_DXR_cursor_depth v8: the weave-rect cursor, into both tiles, on top
@@ -36547,14 +39050,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		if (wc_have) {
 			svc_weave_cursor_draw(sys, c, dp, wc_req, rects, rect_count, nullptr, win_w, win_h,
 			                      svc_weave_cursor_lift_mask(lift_rects, lift_count),
-			                      c->render.weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
+			                      ww->weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
 		}
 
 		if (acquired && in_km) {
 			in_km->ReleaseSync(0);
 		}
 		if (dxr_diag_dump) {
-			dxr_diag_dump_tex(sys, c->render.weave_sbs_tex.get(), "dxr73_weave_sbs");
+			dxr_diag_dump_tex(sys, ww->weave_sbs_tex.get(), "dxr73_weave_sbs");
 		}
 		int64_t t_post_copies_ns = os_monotonic_get_ns();
 
@@ -36571,14 +39074,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		sys->context->RSSetViewports(1, &weave_vp);
 		D3D11_RECT weave_scissor = {0, 0, (LONG)win_w, (LONG)win_h};
 		sys->context->RSSetScissorRects(1, &weave_scissor);
-		cap_dp_srv = c->render.weave_sbs_srv.get();
+		cap_dp_srv = ww->weave_sbs_srv.get();
 		gpu_frame.stamp(WEAVE_TS_PRE_WEAVE);
 		if (seg_split) {
-			weave_seg_record(sys, c, dp, c->render.weave_sbs_srv.get(), win_w, win_h, /*cols*/ 2,
+			weave_seg_record(sys, c, dp, ww->weave_sbs_srv.get(), win_w, win_h, /*cols*/ 2,
 			                 /*rows*/ 1, win_w, win_h);
 		} else {
 			hand_overlay_to_dp();
-			xrt_display_processor_d3d11_process_atlas(dp, sys->context.get(), c->render.weave_sbs_srv.get(),
+			xrt_display_processor_d3d11_process_atlas(dp, sys->context.get(), ww->weave_sbs_srv.get(),
 			                                          /*view_w*/ win_w, /*view_h*/ win_h,
 			                                          /*tile_columns*/ 2, /*tile_rows*/ 1,
 			                                          DXGI_FORMAT_R8G8B8A8_UNORM, win_w, win_h,
@@ -36614,7 +39117,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	if (ov_srv != nullptr && !ov_in_dp) {
 		blit_to_atlas_texture(sys, &c->render, ov_srv, 0.0f, 0.0f, (float)ov_w, (float)ov_h, (float)ov_w,
 		                      (float)ov_h, 0.0f, 0.0f, (float)win_w, (float)win_h, /*is_srgb*/ false,
-		                      sys->blend_premul.get(), c->render.weave_output_rtv.get(), (float)win_w,
+		                      sys->blend_premul.get(), ww->weave_output_rtv.get(), (float)win_w,
 		                      (float)win_h);
 	}
 	ov_hold.release();
@@ -36634,7 +39137,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			dxr_diag_dump_tex(sys, in_tex, nm);
 			svc_weave_capture_dump_srv(sys, cap_dp_srv, cap_stem);
 			snprintf(nm, sizeof(nm), "%s.woven", cap_stem);
-			dxr_diag_dump_tex(sys, c->render.weave_output_texture.get(), nm);
+			dxr_diag_dump_tex(sys, ww->weave_output_texture.get(), nm);
 			U_LOG_W("#2289 weave capture: %%TEMP%%\\%s{.input,,.woven}.png (client '%s', %ux%u)", cap_stem,
 			        c->render.weave_capture_tag, win_w, win_h);
 		}
@@ -36642,9 +39145,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	const uint8_t timing_route = ov_srv == nullptr ? WEAVE_OV_NONE : (ov_in_dp ? WEAVE_OV_DP : WEAVE_OV_FALLBACK);
 	// Route log: first overlay frame and every change only (never per frame).
 	if (ov_srv != nullptr &&
-	    (!c->render.weave_overlay_route_logged || ov_in_dp != c->render.weave_overlay_in_dp)) {
-		c->render.weave_overlay_route_logged = true;
-		c->render.weave_overlay_in_dp = ov_in_dp;
+	    (!ww->weave_overlay_route_logged || ov_in_dp != ww->weave_overlay_in_dp)) {
+		ww->weave_overlay_route_logged = true;
+		ww->weave_overlay_in_dp = ov_in_dp;
 		U_LOG_W("weave v4 overlay %ux%u (win %ux%u): composited by the %s — ADR-027 Amendment", ov_w, ov_h,
 		        win_w, win_h,
 		        ov_in_dp ? "DISPLAY PROCESSOR inside the weave" : "runtime post-weave blit (fallback)");
@@ -36677,8 +39180,44 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			wish_rects = &legacy_rect;
 			wish_rect_count = 1;
 		}
-		service_weave_publish_wish(sys, c, dp, wnd, wish_rects, wish_rect_count, flat_rects, flat_rect_count,
-		                           win_w, win_h);
+		if (ww_is_object) {
+			// ADR-067 R3: one mask for the session's windows together, through
+			// one display processor. This window's makes no lens call.
+			// A frame begins where the output was cleared; a caller that sends
+			// rect lists and has never marked a frame's first submit sends one
+			// submit per frame.
+			const bool frame_start = clear_output || (!legacy_single_rect && !ww->weave_saw_frame_first);
+			svc_window_object_note_woven(sys, c, ww, wnd, wish_rects, wish_rect_count, flat_rects,
+			                             flat_rect_count, win_w, win_h, frame_start);
+			// ADR-067: a display processor that weaves a window follows that
+			// window's viewer, whether or not it writes the screen's mask (a
+			// vendor may start and rest its tracking with its own lens request,
+			// and only the mask's writer makes one). Asked on the first woven
+			// submit, not per frame; ended by svc_window_tracking_idle, so
+			// that the camera rests when no window is woven. The
+			// eye read at the end of this submit is where a display processor
+			// may take the request over; a caller that wants no eyes back has
+			// them read here instead, a few times per second.
+			const int64_t track_ns = (int64_t)os_monotonic_get_ns();
+			const uint32_t track =
+			    comp_weave_window_tracking_woven(&ww->obj_track, track_ns, out_eyes != nullptr);
+			if ((track & COMP_WEAVE_TRACKING_ASK) != 0) {
+				xrt_display_processor_d3d11_set_keep_tracking(dp, true);
+				const int64_t look_ns =
+				    comp_weave_window_tracking_next_ns(&ww->obj_track, dxr_weave_idle_ns());
+				if (look_ns != 0) {
+					u_wdw_call_back_at(svc_desk(sys), (uint64_t)look_ns);
+				}
+			}
+			if ((track & COMP_WEAVE_TRACKING_READ) != 0) {
+				struct xrt_eye_positions own_eyes = {};
+				(void)xrt_display_processor_d3d11_get_predicted_eye_positions(dp, &own_eyes);
+				svc_window_tracking_log(ww, &own_eyes, track_ns);
+			}
+		} else {
+			service_weave_publish_wish(sys, c, dp, wnd, wish_rects, wish_rect_count, flat_rects,
+			                           flat_rect_count, win_w, win_h);
+		}
 	}
 
 	// DIAGNOSTIC ONLY (browser#73): the WOVEN OUTPUT — what the present-owner
@@ -36686,18 +39225,21 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// were both dumped above, so a fault visible only here is the DP's weave or
 	// its transparency reconstruction, not the geometry either side of it.
 	if (dxr_diag_dump) {
-		dxr_diag_dump_tex(sys, c->render.weave_output_texture.get(), "dxr73_weave_output");
+		dxr_diag_dump_tex(sys, ww->weave_output_texture.get(), "dxr73_weave_output");
 	}
 
 	// Signal the fence and flush so the GPU work + signal are submitted (there is
 	// no Present to flush this standalone path), then the caller's Wait completes.
 	gpu_frame.end(timing_path, timing_route, output_cleared);
-	c->render.weave_fence_value++;
+	ww->weave_fence_value++;
 	// v21: the caller's present feedback names this frame by this value.
-	svc_weave_pf_record(c, &c->render.weave_pf_weave, c->render.weave_fence_value);
-	c->render.weave_output_woven = true;
-	c->render.weave_overlay_dirty = false;
-	sys->context->Signal(c->render.weave_fence.get(), c->render.weave_fence_value);
+	svc_weave_pf_record(c, &ww->weave_pf_weave, ww->weave_fence_value);
+	ww->weave_output_woven = true;
+	if (ww_is_object) {
+		ww->obj_state = XRT_WEAVE_WINDOW_STATE_WOVEN;
+	}
+	ww->weave_overlay_dirty = false;
+	sys->context->Signal(ww->weave_fence.get(), ww->weave_fence_value);
 	sys->context->Flush();
 
 	if (out_width != nullptr) {
@@ -36707,18 +39249,22 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		*out_height = win_h;
 	}
 	if (out_fence_value != nullptr) {
-		*out_fence_value = c->render.weave_fence_value;
+		*out_fence_value = ww->weave_fence_value;
 	}
 	// Hand back the DP's current tracked eyes so the caller drives its off-axis
 	// (look-around) projection for the NEXT pre-weave frame. The interlace
 	// itself is DP-internal — this is the only eye flow, and it's OUT.
 	if (out_eyes != nullptr) {
 		xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out_eyes);
+		if (ww_is_object) {
+			// ADR-067: what this window's own display processor says of its viewer.
+			svc_window_tracking_log(ww, out_eyes, (int64_t)os_monotonic_get_ns());
+		}
 	}
 	// #1884: and what this weave did per screen, with every screen's eyes,
 	// for the caller's XrWeaveOutputRectPartsDXR (weave_get_segments). A
 	// client that never enabled segments has nothing to publish.
-	if (seg_split || c->weave_segs != nullptr) {
+	if (seg_split || ww->weave_segs != nullptr) {
 		struct xrt_eye_positions primary_eyes = {};
 		if (out_eyes != nullptr) {
 			primary_eyes = *out_eyes;
@@ -36777,13 +39323,13 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	}
 	// ADR-060 R3: latch the origin this accepted weave used (none for a
 	// window-bound DP: valid false, serial 0, exactly the pre-R3 reply).
-	c->render.weave_woven_valid = c->render.weave_origin_pending;
-	if (c->render.weave_origin_pending) {
-		c->render.weave_woven_x = c->render.weave_origin_pending_x;
-		c->render.weave_woven_y = c->render.weave_origin_pending_y;
-		c->render.weave_woven_serial = ++c->render.weave_woven_next;
+	ww->weave_woven_valid = ww->weave_origin_pending;
+	if (ww->weave_origin_pending) {
+		ww->weave_woven_x = ww->weave_origin_pending_x;
+		ww->weave_woven_y = ww->weave_origin_pending_y;
+		ww->weave_woven_serial = ++ww->weave_woven_next;
 	} else {
-		c->render.weave_woven_serial = 0;
+		ww->weave_woven_serial = 0;
 	}
 	return true;
 }
@@ -36801,12 +39347,12 @@ comp_d3d11_service_weave_get_woven_origin(struct xrt_compositor *xc,
 		return false;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	if (!c->render.weave_woven_valid) {
+	if (!svc_win_cur(c)->weave_woven_valid) {
 		return false;
 	}
-	*out_x = c->render.weave_woven_x;
-	*out_y = c->render.weave_woven_y;
-	*out_serial = c->render.weave_woven_serial;
+	*out_x = svc_win_cur(c)->weave_woven_x;
+	*out_y = svc_win_cur(c)->weave_woven_y;
+	*out_serial = svc_win_cur(c)->weave_woven_serial;
 	return true;
 }
 
@@ -36824,15 +39370,15 @@ comp_d3d11_service_weave_export_output(struct xrt_compositor *xc,
 		return false;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	if (c->render.weave_output_handle == nullptr) {
+	if (svc_win_cur(c)->weave_output_handle == nullptr) {
 		return false;
 	}
-	*out_handle = (xrt_graphics_buffer_handle_t)c->render.weave_output_handle;
+	*out_handle = (xrt_graphics_buffer_handle_t)svc_win_cur(c)->weave_output_handle;
 	if (out_width != nullptr) {
-		*out_width = c->render.weave_output_w;
+		*out_width = svc_win_cur(c)->weave_output_w;
 	}
 	if (out_height != nullptr) {
-		*out_height = c->render.weave_output_h;
+		*out_height = svc_win_cur(c)->weave_output_h;
 	}
 	return true;
 }
@@ -36848,10 +39394,10 @@ comp_d3d11_service_weave_export_fence(struct xrt_compositor *xc, xrt_graphics_sy
 		return false;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	if (c->render.weave_fence_handle == nullptr) {
+	if (svc_win_cur(c)->weave_fence_handle == nullptr) {
 		return false;
 	}
-	*out_handle = (xrt_graphics_sync_handle_t)c->render.weave_fence_handle;
+	*out_handle = (xrt_graphics_sync_handle_t)svc_win_cur(c)->weave_fence_handle;
 	return true;
 }
 
@@ -36926,9 +39472,9 @@ comp_d3d11_service_weave_snap_window_rect(struct xrt_compositor *xc,
 	// this session or on a sibling session bound to the same window, so that
 	// weaver answers. The panel DP has no viewing distance for it and declines,
 	// which leaves the window on raw drag positions (visible 3D judder).
-	struct d3d11_service_compositor *owner = svc_weave_snap_owner(c);
+	struct svc_weave_window *owner = svc_weave_snap_owner(c);
 	if (owner != nullptr) {
-		sdp = owner->render.weave_dp;
+		sdp = owner->weave_dp;
 	}
 
 	// #1884 (ADR-047 Amendment 4): a present-owner whose window is woven per
@@ -36937,7 +39483,7 @@ comp_d3d11_service_weave_snap_window_rect(struct xrt_compositor *xc,
 	// drag across the seam does not flip lattices under the cursor). That
 	// screen's segment DP answers; a DP without snap support falls back to the
 	// panel DP below, which is the pre-#1884 answer.
-	struct d3d11_service_compositor *seg_owner = owner != nullptr ? owner : c;
+	struct svc_weave_window *seg_owner = owner != nullptr ? owner : svc_win_cur(c);
 	struct xrt_display_processor_d3d11 *seg_dp = weave_seg_snap_dp(seg_owner, target_x, target_y);
 	if (seg_dp != nullptr) {
 		int32_t gx = target_x, gy = target_y;
@@ -37096,7 +39642,7 @@ comp_d3d11_service_weave_get_segments(struct xrt_compositor *xc, struct xrt_segm
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	*out = c->weave_seg_out;
+	*out = svc_win_cur(c)->weave_seg_out;
 	return out->count > 0;
 }
 
@@ -37113,8 +39659,8 @@ comp_d3d11_service_weave_get_display_time(struct xrt_compositor *xc, struct xrt_
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// Written by this session's own weave_submit (same IPC thread, before this
 	// call); a prediction for an older fence than the one just returned is stale.
-	const struct svc_weave_pf_route *r = &c->render.weave_pf_weave;
-	if (r->published_fence == 0 || r->published_fence != c->render.weave_fence_value || r->published.valid == 0) {
+	const struct svc_weave_pf_route *r = &svc_win_cur(c)->weave_pf_weave;
+	if (r->published_fence == 0 || r->published_fence != svc_win_cur(c)->weave_fence_value || r->published.valid == 0) {
 		return false;
 	}
 	*out = r->published;
@@ -37129,7 +39675,7 @@ comp_d3d11_service_weave_segment_count(struct xrt_compositor *xc)
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	return c->weave_seg_out.count <= XRT_MAX_SEGMENTS ? c->weave_seg_out.count : 0;
+	return svc_win_cur(c)->weave_seg_out.count <= XRT_MAX_SEGMENTS ? svc_win_cur(c)->weave_seg_out.count : 0;
 }
 
 extern "C" bool
@@ -37151,7 +39697,7 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
 	// The window its locates are framed against - the precedence of
 	// comp_d3d11_service_get_zone_weave_screen. HWNDs are pointer-sized and
 	// owned by the render thread; a stale read costs one tick.
-	HWND hwnd = c->render.weave_hwnd;
+	HWND hwnd = svc_win_lead(c)->weave_hwnd;
 	if (hwnd == nullptr) {
 		hwnd = c->app_hwnd;
 	}
@@ -37164,10 +39710,10 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
 	// (an unfocused direct client keeps its window's table, as in-process),
 	// so a focus change never flips the app's table back and forth.
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	if (c->view_eff_ns == 0) {
+	if (svc_win_lead(c)->view_eff_ns == 0) {
 		return false; // never computed: a peer weaving the same window, else the head's table
 	}
-	*out_table = c->view_eff;
+	*out_table = svc_win_lead(c)->view_eff;
 	return out_key->valid;
 }
 
@@ -37194,7 +39740,7 @@ comp_d3d11_service_get_zone_weave_screen(struct xrt_system_compositor *xsysc,
 
 	// The window this client's locates are framed against — the same
 	// precedence as comp_d3d11_service_get_client_app_window_metrics.
-	HWND hwnd = self->render.weave_hwnd;
+	HWND hwnd = svc_win_cur(self)->weave_hwnd;
 	if (hwnd == nullptr || !IsWindow(hwnd)) {
 		hwnd = self->app_hwnd;
 	}
@@ -37214,18 +39760,19 @@ comp_d3d11_service_get_zone_weave_screen(struct xrt_system_compositor *xsysc,
 	// top-level window, so the table its element locates need is the GPU
 	// session's.
 	auto consider = [&](struct d3d11_service_compositor *cand) {
-		if (cand == nullptr || cand->render.weave_hwnd != hwnd) {
+		if (cand == nullptr || svc_win_lead(cand)->weave_hwnd != hwnd) {
 			return;
 		}
 		std::lock_guard<std::mutex> lk(cand->seg_mutex); // leaf
-		if (cand->weave_seg_out.count == 0 || cand->weave_seg_out.count > XRT_MAX_SEGMENTS ||
-		    now_ns - cand->weave_seg_out_ns > SVC_SEG_PUB_FRESH_NS) {
+		if (svc_win_lead(cand)->weave_seg_out.count == 0 ||
+		    svc_win_lead(cand)->weave_seg_out.count > XRT_MAX_SEGMENTS ||
+		    now_ns - svc_win_lead(cand)->weave_seg_out_ns > SVC_SEG_PUB_FRESH_NS) {
 			return; // one display processor, or no weave of this window lately
 		}
-		if (src == nullptr || cand->weave_seg_out_ns > src_ns) {
+		if (src == nullptr || svc_win_lead(cand)->weave_seg_out_ns > src_ns) {
 			src = cand;
-			src_ns = cand->weave_seg_out_ns;
-			*out = cand->weave_seg_out;
+			src_ns = svc_win_lead(cand)->weave_seg_out_ns;
+			*out = svc_win_lead(cand)->weave_seg_out;
 		}
 	};
 
@@ -37275,11 +39822,11 @@ comp_d3d11_service_get_zone_weave_screen(struct xrt_system_compositor *xsysc,
 			break;
 		}
 	}
-	if (still_here && src->weave_segs != nullptr) {
+	if (still_here && svc_win_lead(src)->weave_segs != nullptr) {
 		struct xrt_segment_metric *g = &out->seg[k];
 		struct xrt_eye_positions eyes;
 		memset(&eyes, 0, sizeof(eyes));
-		if (comp_d3d11_segments_get_eyes(src->weave_segs, g->screen_id, &eyes) && eyes.valid) {
+		if (comp_d3d11_segments_get_eyes(svc_win_lead(src)->weave_segs, g->screen_id, &eyes) && eyes.valid) {
 			g->eyes = eyes;
 			g->have_eyes = true;
 		}
@@ -37556,7 +40103,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		xrt_result_t mc_ret = multi_compositor_ensure_output(sys);
 		if (mc_ret != XRT_SUCCESS) {
 			U_LOG_E("Workspace mode: failed to create multi-comp output");
-			fini_client_render_resources(&c->render);
+			fini_client_render_resources(&c->render, svc_win_cur(c));
 			delete c;
 			return mc_ret;
 		}
@@ -37567,7 +40114,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		}
 		if (slot < 0) {
 			U_LOG_E("Workspace mode: max clients (%d) reached", D3D11_MULTI_MAX_CLIENTS);
-			fini_client_render_resources(&c->render);
+			fini_client_render_resources(&c->render, svc_win_cur(c));
 			delete c;
 			return XRT_ERROR_D3D11;
 		}
@@ -37764,6 +40311,17 @@ system_destroy(struct xrt_system_compositor *xsysc)
 	// XR_DXR_lift (ADR-042): first — the lift thread calls back into this
 	// system for eyes, and owns a DP + device of its own.
 	svc_lift_destroy(sys);
+
+	// ADR-067 R4: the desktop tracker's thread takes render_mutex in its
+	// callback, so it is stopped here, with nothing held and everything it
+	// reaches still alive.
+	{
+		sys->weave_desk_screen.store(0, std::memory_order_release);
+		struct u_weave_desktop_win32 *desk = sys->weave_desk.exchange(nullptr, std::memory_order_acq_rel);
+		u_wdw_destroy(&desk);
+		sys->weave_desk_srv.reset();
+		sys->weave_desk_tex.reset();
+	}
 
 	/*
 	 * #918: stop the bridge BEFORE the multi-compositor goes, and before either
@@ -38346,7 +40904,8 @@ svc_any_client_weave_idle_released(struct d3d11_service_system *sys)
 	}
 	for (int i = 0; i < D3D11_MULTI_MAX_CLIENTS; i++) {
 		const struct d3d11_multi_client_slot *slot = &mc->clients[i];
-		if (slot->active && slot->compositor != nullptr && slot->compositor->weave_idle_released) {
+		if (slot->active && slot->compositor != nullptr &&
+		    svc_win_idle(slot->compositor)->weave_idle_released) {
 			return true;
 		}
 	}
@@ -38639,7 +41198,10 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 		s_last_holder = nullptr;
 		return false;
 	}
-	std::unique_lock<std::mutex> dp_guard(holder->weave_dp_mutex, std::try_to_lock);
+	// ADR-067: of the holder's windows, one that is woven now (svc_win_eye_lead);
+	// its implicit window without window objects, as before.
+	struct svc_weave_window *eye_w = svc_win_eye_lead(holder);
+	std::unique_lock<std::mutex> dp_guard(eye_w->weave_dp_mutex, std::try_to_lock);
 	if (!dp_guard.owns_lock()) {
 		// A weave submit has it for a moment, a DP create for longer.
 		if (!comp_eye_dp_reuse_own(s_last_holder == holder, s_last_ns, now_ns)) {
@@ -38648,7 +41210,7 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 		*out_eyes = s_last_eyes;
 		return true;
 	}
-	struct xrt_display_processor_d3d11 *own_dp = holder->render.weave_dp;
+	struct xrt_display_processor_d3d11 *own_dp = eye_w->weave_dp;
 	if (own_dp == nullptr || own_dp == mc->display_processor) {
 		return false;
 	}
@@ -38689,6 +41251,70 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 	return true;
 }
 
+/*!
+ * ADR-067: the eyes for a locate without a window, while window objects are
+ * woven somewhere. In that service every client's eye query is answered by the
+ * shared panel display processor (comp_eye_dp_select: the pipeline is always
+ * on), which weaves nothing while the windows are woven by their own display
+ * processors; a vendor rests its tracking then and it answers one point for
+ * both eyes. So the display processor of a woven window object is asked first:
+ * one of the asking session (svc_win_eye_lead), else one of another session
+ * (svc_cross_woven_dp). It wins by comp_eye_dp_use_own: always when it follows
+ * a viewer, and not while only the usual one does.
+ *
+ * Returns false when the usual resolution applies; always, and without a vendor
+ * call, in a service without window objects. Caller holds render_mutex.
+ */
+static bool
+svc_woven_window_eyes(struct d3d11_service_system *sys,
+                      struct xrt_compositor *xc,
+                      int64_t target_ns,
+                      struct xrt_eye_positions *out_eyes)
+{
+	if (!svc_weave_multi_window_enabled() || sys->multi_comp == nullptr || service_device_removed(sys)) {
+		return false;
+	}
+	static struct svc_eye_cross_state s_no_session; // under render_mutex
+	struct d3d11_service_compositor *c =
+	    (xc != nullptr && xc->destroy == compositor_destroy) ? d3d11_service_compositor_from_xrt(xc) : nullptr;
+	struct xrt_display_processor_d3d11 *dp = nullptr;
+	if (c != nullptr && comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		const struct svc_weave_window *lead_w = svc_win_eye_lead(c);
+		if (svc_win_is_object(c, lead_w) && lead_w->weave_dp != nullptr &&
+		    (lead_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0) {
+			dp = lead_w->weave_dp;
+		}
+	}
+	struct xrt_display_processor_d3d11 *cross =
+	    svc_cross_woven_dp(sys, c, nullptr, dp != nullptr, c != nullptr ? &c->eye_cross : &s_no_session);
+	if (cross != nullptr) {
+		dp = cross;
+	}
+	struct xrt_display_processor_d3d11 *usual = resolve_eye_display_processor(sys, xc);
+	if (dp == nullptr || dp == usual) {
+		return false;
+	}
+	struct xrt_eye_positions woven_eyes = {};
+	const struct comp_eye_dp_answer woven = svc_dp_eyes(dp, target_ns, &woven_eyes);
+	if (!woven.valid) {
+		return false;
+	}
+	if (!woven.tracking) {
+		// Only now does the usual one decide: one more read, and only while
+		// the weaving one follows nobody.
+		struct xrt_eye_positions usual_eyes = {};
+		if (!comp_eye_dp_use_own(woven, svc_dp_eyes(usual, target_ns, &usual_eyes))) {
+			return false;
+		}
+	}
+	*out_eyes = woven_eyes;
+	if (c != nullptr) {
+		c->conv_eyes_key.store(svc_conv_eyes_key(dp), std::memory_order_relaxed);
+	}
+	svc_publish_eyes(sys, dp, out_eyes);
+	return true;
+}
+
 bool
 comp_d3d11_service_get_predicted_eye_positions_full_for_client(struct xrt_system_compositor *xsysc,
                                                                 struct xrt_compositor *xc,
@@ -38711,6 +41337,9 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client(struct xrt_system
 	render_mutex_fair_lock render_lock(sys);
 
 	if (svc_override_holder_eyes(sys, xc, /*target_ns=*/0, out_eyes)) { // #3100
+		return true;
+	}
+	if (svc_woven_window_eyes(sys, xc, /*target_ns=*/0, out_eyes)) { // ADR-067
 		return true;
 	}
 
@@ -38792,6 +41421,9 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
 		// Same lock + DP resolution as the "latest" query (#363, #625).
 		render_mutex_fair_lock render_lock(sys);
 		if (svc_override_holder_eyes(sys, xc, target_ns, out_eyes)) { // #3100
+			return true;
+		}
+		if (svc_woven_window_eyes(sys, xc, target_ns, out_eyes)) { // ADR-067
 			return true;
 		}
 		struct xrt_display_processor_d3d11 *dp = resolve_eye_display_processor(sys, xc);
@@ -39762,6 +42394,66 @@ comp_d3d11_service_get_client_window_pose(struct xrt_system_compositor *xsysc,
 	return true;
 }
 
+//! The client area of @p hwnd relative to the session screen (ADR-067 R3: split out, unchanged).
+static bool
+svc_hwnd_window_metrics(struct d3d11_service_system *sys, HWND hwnd, struct xrt_window_metrics *out_metrics)
+{
+	float disp_w_m = sys->base.info.display_width_m;
+	float disp_h_m = sys->base.info.display_height_m;
+	uint32_t disp_px_w = sys->base.info.display_pixel_width;
+	uint32_t disp_px_h = sys->base.info.display_pixel_height;
+	int32_t disp_left = sys->base.info.display_screen_left;
+	int32_t disp_top = sys->base.info.display_screen_top;
+	if (disp_w_m <= 0.0f || disp_h_m <= 0.0f || disp_px_w == 0 || disp_px_h == 0) {
+		return false;
+	}
+
+	RECT rect;
+	if (!GetClientRect(hwnd, &rect)) {
+		return false;
+	}
+	uint32_t win_px_w = static_cast<uint32_t>(rect.right - rect.left);
+	uint32_t win_px_h = static_cast<uint32_t>(rect.bottom - rect.top);
+	if (win_px_w == 0 || win_px_h == 0) {
+		return false;
+	}
+
+	POINT client_origin = {0, 0};
+	ClientToScreen(hwnd, &client_origin);
+
+	float pixel_size_x = disp_w_m / (float)disp_px_w;
+	float pixel_size_y = disp_h_m / (float)disp_px_h;
+
+	float win_center_px_x = (float)(client_origin.x - disp_left) + (float)win_px_w / 2.0f;
+	float win_center_px_y = (float)(client_origin.y - disp_top) + (float)win_px_h / 2.0f;
+	float disp_center_px_x = (float)disp_px_w / 2.0f;
+	float disp_center_px_y = (float)disp_px_h / 2.0f;
+
+	out_metrics->display_width_m = disp_w_m;
+	out_metrics->display_height_m = disp_h_m;
+	out_metrics->display_pixel_width = disp_px_w;
+	out_metrics->display_pixel_height = disp_px_h;
+	out_metrics->display_screen_left = disp_left;
+	out_metrics->display_screen_top = disp_top;
+
+	out_metrics->window_pixel_width = win_px_w;
+	out_metrics->window_pixel_height = win_px_h;
+	out_metrics->window_screen_left = static_cast<int32_t>(client_origin.x);
+	out_metrics->window_screen_top = static_cast<int32_t>(client_origin.y);
+
+	out_metrics->window_width_m = (float)win_px_w * pixel_size_x;
+	out_metrics->window_height_m = (float)win_px_h * pixel_size_y;
+	out_metrics->window_center_offset_x_m = (win_center_px_x - disp_center_px_x) * pixel_size_x;
+	out_metrics->window_center_offset_y_m = -((win_center_px_y - disp_center_px_y) * pixel_size_y);
+	out_metrics->window_orientation.x = 0.0f;
+	out_metrics->window_orientation.y = 0.0f;
+	out_metrics->window_orientation.z = 0.0f;
+	out_metrics->window_orientation.w = 1.0f;
+	out_metrics->valid = true;
+
+	return true;
+}
+
 bool
 comp_d3d11_service_get_client_window_metrics(struct xrt_system_compositor *xsysc,
                                               struct xrt_compositor *xc,
@@ -39798,7 +42490,7 @@ comp_d3d11_service_get_client_window_metrics(struct xrt_system_compositor *xsysc
 	}
 	if (pipeline_always_on(sys) && !placed_tile) {
 		// SELF (present-owner) resolves through the same call: its window is
-		// `render.weave_hwnd`, which the HWND resolution there now considers.
+		// the window's `weave_hwnd`, which the HWND resolution there now considers.
 		if (c->presenter == PRESENTER_APP_HWND || c->presenter == PRESENTER_CLIENT_TEXTURE ||
 		    c->presenter == PRESENTER_SELF) {
 			if (comp_d3d11_service_get_client_app_window_metrics(xsysc, xc, out_metrics)) {
@@ -39931,7 +42623,7 @@ comp_d3d11_service_get_client_app_window_metrics(struct xrt_system_compositor *x
 	// - Otherwise the client's HWND lives on the per-client render resources:
 	//   its external binding, or (since #1014) the runtime-created window a
 	//   hosted client presents into — either way the right rect.
-	HWND hwnd = c->render.weave_hwnd;
+	HWND hwnd = svc_win_lead(c)->weave_hwnd;
 	if (hwnd == nullptr || !IsWindow(hwnd)) {
 		hwnd = c->app_hwnd;
 	}
@@ -39942,60 +42634,7 @@ comp_d3d11_service_get_client_app_window_metrics(struct xrt_system_compositor *x
 		return false;
 	}
 
-	float disp_w_m = sys->base.info.display_width_m;
-	float disp_h_m = sys->base.info.display_height_m;
-	uint32_t disp_px_w = sys->base.info.display_pixel_width;
-	uint32_t disp_px_h = sys->base.info.display_pixel_height;
-	int32_t disp_left = sys->base.info.display_screen_left;
-	int32_t disp_top = sys->base.info.display_screen_top;
-	if (disp_w_m <= 0.0f || disp_h_m <= 0.0f || disp_px_w == 0 || disp_px_h == 0) {
-		return false;
-	}
-
-	RECT rect;
-	if (!GetClientRect(hwnd, &rect)) {
-		return false;
-	}
-	uint32_t win_px_w = static_cast<uint32_t>(rect.right - rect.left);
-	uint32_t win_px_h = static_cast<uint32_t>(rect.bottom - rect.top);
-	if (win_px_w == 0 || win_px_h == 0) {
-		return false;
-	}
-
-	POINT client_origin = {0, 0};
-	ClientToScreen(hwnd, &client_origin);
-
-	float pixel_size_x = disp_w_m / (float)disp_px_w;
-	float pixel_size_y = disp_h_m / (float)disp_px_h;
-
-	float win_center_px_x = (float)(client_origin.x - disp_left) + (float)win_px_w / 2.0f;
-	float win_center_px_y = (float)(client_origin.y - disp_top) + (float)win_px_h / 2.0f;
-	float disp_center_px_x = (float)disp_px_w / 2.0f;
-	float disp_center_px_y = (float)disp_px_h / 2.0f;
-
-	out_metrics->display_width_m = disp_w_m;
-	out_metrics->display_height_m = disp_h_m;
-	out_metrics->display_pixel_width = disp_px_w;
-	out_metrics->display_pixel_height = disp_px_h;
-	out_metrics->display_screen_left = disp_left;
-	out_metrics->display_screen_top = disp_top;
-
-	out_metrics->window_pixel_width = win_px_w;
-	out_metrics->window_pixel_height = win_px_h;
-	out_metrics->window_screen_left = static_cast<int32_t>(client_origin.x);
-	out_metrics->window_screen_top = static_cast<int32_t>(client_origin.y);
-
-	out_metrics->window_width_m = (float)win_px_w * pixel_size_x;
-	out_metrics->window_height_m = (float)win_px_h * pixel_size_y;
-	out_metrics->window_center_offset_x_m = (win_center_px_x - disp_center_px_x) * pixel_size_x;
-	out_metrics->window_center_offset_y_m = -((win_center_px_y - disp_center_px_y) * pixel_size_y);
-	out_metrics->window_orientation.x = 0.0f;
-	out_metrics->window_orientation.y = 0.0f;
-	out_metrics->window_orientation.z = 0.0f;
-	out_metrics->window_orientation.w = 1.0f;
-	out_metrics->valid = true;
-
-	return true;
+	return svc_hwnd_window_metrics(sys, hwnd, out_metrics);
 }
 
 /*
@@ -40348,7 +42987,9 @@ comp_d3d11_service_set_client_segment_screens(struct xrt_system_compositor *xsys
 		c->seg_sys_info = info_copy;
 		c->seg_pinned_display_id = pinned_display_id;
 		c->seg_rebuild = true;
-		c->weave_seg_rebuild = true; // #1884: the present-owner's weave manager too
+		for (uint32_t wi = 0; wi < COMP_WEAVE_WINDOW_SLOTS; wi++) {
+			c->weave_win[wi].weave_seg_rebuild = true; // #1884: the present-owner's weave managers too
+		}
 		// ...and nothing may frame views from the old table meanwhile.
 		struct xrt_segment_metrics none;
 		memset(&none, 0, sizeof(none));
@@ -40378,11 +43019,11 @@ comp_d3d11_service_weave_offer_screens(struct xrt_system_compositor *xsysc,
 	*copy = *list;
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		free(c->weave_offered_screens);
-		c->weave_offered_screens = copy;
+		free(svc_win_cur(c)->weave_offered_screens);
+		svc_win_cur(c)->weave_offered_screens = copy;
 	}
 	// A rebind to a new window of a client already weaving windowless.
-	svc_weave_activate_offered_screens(sys, c);
+	svc_weave_activate_offered_screens(sys, c, svc_win_cur(c));
 }
 
 //! The screen of @p list with id @p id, or nullptr.
@@ -40436,7 +43077,7 @@ comp_d3d11_service_refresh_segment_screens(struct xrt_system_compositor *xsysc, 
 
 	// Lifetime: a compositor found in all_clients under clients_mutex stays
 	// whole (compositor_destroy leaves the list first). seg_mutex is a leaf.
-	std::lock_guard<std::mutex> reg_lock(sys->clients_mutex);
+	std::unique_lock<std::mutex> reg_lock(sys->clients_mutex);
 	for (struct d3d11_service_compositor *c : sys->all_clients) {
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
 		const struct xrt_screen_list *old = c->seg_screens;
@@ -40543,11 +43184,17 @@ comp_d3d11_service_refresh_segment_screens(struct xrt_system_compositor *xsysc, 
 		// client: the old segment DPs are released, and the lifecycle makes
 		// each again from its screen's (new) registry entry.
 		c->seg_rebuild = true;
-		c->weave_seg_rebuild = true; // #1884: the present-owner's weave manager too
+		for (uint32_t wi = 0; wi < COMP_WEAVE_WINDOW_SLOTS; wi++) {
+			c->weave_win[wi].weave_seg_rebuild = true; // #1884: the present-owner's weave managers too
+		}
 		struct xrt_segment_metrics none;
 		memset(&none, 0, sizeof(none));
 		(void)comp_segments_publish(&c->seg_pub, &none);
 	}
+	reg_lock.unlock();
+	// ADR-067 R4: the window objects' tracker learns of a screen that came,
+	// went or changed, and judges every window again (takes clients_mutex itself).
+	svc_desk_sync_screens(sys);
 }
 
 /*
@@ -40934,10 +43581,10 @@ svc_other_tracking_client_segments(struct d3d11_service_compositor *c, int64_t n
 	}
 	// The present-owner's weave: its eyes as the last submit predicted them
 	// (weave_segs itself is swapped under render_mutex, which is not taken here).
-	if (c->weave_seg_out.count > 0 && c->weave_seg_out.count <= XRT_MAX_SEGMENTS &&
-	    now_ns - c->weave_seg_out_ns <= SVC_SEG_PUB_FRESH_NS) {
-		for (uint32_t k = 0; k < c->weave_seg_out.count; k++) {
-			const struct xrt_segment_metric *s = &c->weave_seg_out.seg[k];
+	if (svc_win_lead(c)->weave_seg_out.count > 0 && svc_win_lead(c)->weave_seg_out.count <= XRT_MAX_SEGMENTS &&
+	    now_ns - svc_win_lead(c)->weave_seg_out_ns <= SVC_SEG_PUB_FRESH_NS) {
+		for (uint32_t k = 0; k < svc_win_lead(c)->weave_seg_out.count; k++) {
+			const struct xrt_segment_metric *s = &svc_win_lead(c)->weave_seg_out.seg[k];
 			if (!s->is_primary && s->have_eyes && s->eyes.valid) {
 				svc_other_tracking_note(t, s->screen_id, &s->eyes);
 			}
@@ -42543,6 +45190,69 @@ svc_ws_synth_press_settle(struct d3d11_multi_compositor *mc)
  *
  */
 
+/*!
+ * browser-pvt#473: may this queued mode transition still be applied? It was
+ * checked against the panel lease when it was queued; the lease may have moved
+ * since. The rule is comp_mode_lease_check(); this reads its inputs, and tells a
+ * requester that is still there that its request was dropped (its standing wish
+ * stays, and is replayed when it gets the panel back).
+ *
+ * The slot table is the authority here, not `state_focused`: that mirrors the
+ * table at 20 Hz. Caller holds render_mutex.
+ */
+static bool
+service_mode_transition_still_allowed(struct d3d11_service_system *sys, const struct ws_command *cmd)
+{
+	if (!cmd->mode_lease_required) {
+		return true;
+	}
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	const int32_t fs = mc != nullptr ? mc->focused_slot : -1;
+	struct d3d11_service_compositor *holder =
+	    (fs >= 0 && fs < D3D11_MULTI_MAX_CLIENTS && mc->clients[fs].active) ? mc->clients[fs].compositor : nullptr;
+
+	struct comp_mode_lease_state st = {};
+	st.lease_required = true;
+	st.workspace_mode = sys->workspace_mode;
+	st.have_holder = holder != nullptr;
+	st.requester_is_holder = holder != nullptr && holder == cmd->xc;
+	st.want_3d = cmd->mode_want_3d;
+	{
+		// A client leaves this list first thing in its teardown, before it can
+		// take render_mutex to give up its slot.
+		std::lock_guard<std::mutex> reg(sys->clients_mutex);
+		for (const struct d3d11_service_compositor *other : sys->all_clients) {
+			if (other == cmd->xc) {
+				st.requester_alive = true;
+				break;
+			}
+		}
+	}
+	if (!st.requester_alive) {
+		st.survivor_wants_3d = service_presenting_survivor_wanting_3d(sys, cmd->xc) >= 0;
+	}
+
+	const enum comp_mode_lease_verdict v = comp_mode_lease_check(&st);
+	if (v == COMP_MODE_LEASE_APPLY) {
+		return true;
+	}
+	U_LOG_W("[lease] queued mode transition dropped (%s, content=%d hw3d=%d): %s",
+	        cmd->mode_tag != nullptr ? cmd->mode_tag : "queued",
+	        cmd->mode_target_idx == UINT32_MAX ? -1 : (int)cmd->mode_target_idx, (int)cmd->mode_want_3d,
+	        v == COMP_MODE_LEASE_DROP_WORKSPACE ? "a workspace controller owns the mode now"
+	        : v == COMP_MODE_LEASE_DROP_MOVED   ? "another client holds the panel now"
+	                                            : "its client left and the panel is not for it to change");
+	// A slotted requester cannot be freed while we hold render_mutex.
+	if (st.requester_alive && multi_comp_find_slot(mc, cmd->xc) >= 0 &&
+	    (cmd->mode_req_content != 0xFFFFFFFFu || cmd->mode_req_hw >= 0)) {
+		push_mode_request_denied(cmd->xc, cmd->mode_req_content, cmd->mode_req_hw,
+		                         v == COMP_MODE_LEASE_DROP_WORKSPACE
+		                             ? XRT_DISPLAY_MODE_DENIAL_REASON_WORKSPACE_OWNS_MODE
+		                             : XRT_DISPLAY_MODE_DENIAL_REASON_NOT_FOCUSED);
+	}
+	return false;
+}
+
 static void
 service_ws_cmd_apply(struct d3d11_service_system *sys, const struct ws_command *cmd)
 {
@@ -42554,11 +45264,16 @@ service_ws_cmd_apply(struct d3d11_service_system *sys, const struct ws_command *
 		struct xrt_device *head = sys->xsysd != NULL ? sys->xsysd->static_roles.head : nullptr;
 		struct xrt_display_processor_d3d11 *xdp = cmd->mode_skip_dp ? nullptr : panel_dp(sys, nullptr);
 		const char *tag = cmd->mode_tag != nullptr ? cmd->mode_tag : "queued";
-		bool landed = apply_mode_transition(sys, head, xdp, cmd->mode_target_idx, cmd->mode_want_3d, tag);
+		const bool allowed = service_mode_transition_still_allowed(sys, cmd);
+		bool landed =
+		    allowed && apply_mode_transition(sys, head, xdp, cmd->mode_target_idx, cmd->mode_want_3d, tag);
 		if (cmd->mode_target_idx != UINT32_MAX) {
 			// No longer pending - unless a newer transition was queued since.
 			uint32_t expected = cmd->mode_target_idx + 1;
 			sys->queued_mode_target_plus1.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+		}
+		if (!allowed) {
+			return; // said above
 		}
 		U_LOG_W("[%s] via=queue applied on the render thread: content=%d hw3d=%d dp=%s landed=%d", tag,
 		        cmd->mode_target_idx == UINT32_MAX ? -1 : (int)cmd->mode_target_idx,
@@ -43717,7 +46432,7 @@ comp_d3d11_service_ensure_workspace_window(struct xrt_system_compositor *xsysc)
 				U_LOG_W(
 				    "[pipeline] activate: slot %d is a present-owner (weave hwnd=%p) — left on the "
 				    "desktop, not a workspace window (#1323)",
-				    i, (void *)slot->compositor->render.weave_hwnd);
+				    i, (void *)svc_win_lead(slot->compositor)->weave_hwnd);
 				continue;
 			}
 			// #1014: a hosted client's window is runtime-owned, so it is on
@@ -44518,9 +47233,9 @@ comp_d3d11_service_lift_set_weave_rects(struct xrt_compositor *xc,
 				return false;
 			}
 		}
-		memcpy(c->render.lift_rects, rects, count * sizeof(rects[0]));
+		memcpy(svc_win_cur(c)->lift_rects, rects, count * sizeof(rects[0]));
 	}
-	c->render.lift_owner = owner;
-	c->render.lift_rect_count = count;
+	svc_win_cur(c)->lift_owner = owner;
+	svc_win_cur(c)->lift_rect_count = count;
 	return true;
 }

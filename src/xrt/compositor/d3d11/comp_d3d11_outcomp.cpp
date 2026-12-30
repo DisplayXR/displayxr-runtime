@@ -31,6 +31,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 /*!
  * Masked 2D-over-3D composite constant buffer (unified-2d-3d-compositing #439,
@@ -233,9 +235,36 @@ outcomp_probe_release(struct outcomp_probe *pr)
 	SAFE_RELEASE(pr->tex);
 }
 
+/*!
+ * Compile @p source once per process and hand out the bytecode (AddRef'd; the
+ * caller releases it as before). D3DCompile costs ~15 ms per unit on the CPU,
+ * and a unit is made per window object in the D3D11 service, under the render
+ * lock: the running windows waited that long every time a window opened
+ * (ADR-067). Bytecode does not depend on the device, so one compile serves every
+ * unit; the sources are static strings, so the pointer is the key.
+ */
 static xrt_result_t
 outcomp_compile_shader(const char *source, const char *entry, const char *target, ID3DBlob **out_blob)
 {
+	struct cached
+	{
+		const char *source;
+		const char *entry;
+		const char *target;
+		ID3DBlob *blob; // kept for the life of the process
+	};
+	static std::mutex s_mutex;
+	static std::vector<cached> s_cache;
+
+	std::lock_guard<std::mutex> lock(s_mutex);
+	for (const cached &e : s_cache) {
+		if (e.source == source && strcmp(e.entry, entry) == 0 && strcmp(e.target, target) == 0) {
+			e.blob->AddRef();
+			*out_blob = e.blob;
+			return XRT_SUCCESS;
+		}
+	}
+
 	ID3DBlob *errors = nullptr;
 	HRESULT hr =
 	    D3DCompile(source, strlen(source), nullptr, nullptr, nullptr, entry, target, 0, 0, out_blob, &errors);
@@ -249,6 +278,8 @@ outcomp_compile_shader(const char *source, const char *entry, const char *target
 	if (errors != nullptr) {
 		errors->Release();
 	}
+	(*out_blob)->AddRef();
+	s_cache.push_back({source, entry, target, *out_blob});
 	return XRT_SUCCESS;
 }
 

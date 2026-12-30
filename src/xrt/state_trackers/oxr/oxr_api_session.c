@@ -339,14 +339,28 @@ oxr_xrLocateViews(XrSession session,
 	// only (the window metrics read during it); xrEndFrame's value is untouched.
 	oxr_texture_target_locate(&log, sess, viewLocateInfo);
 #endif
+#ifdef OXR_HAVE_DXR_weave
+	// XR_DXR_weave v27 (ADR-067): a chained select names the weave window these
+	// views are for.
+	XrResult res = oxr_weave_window_locate_views( //
+	    &log,                                     //
+	    sess,                                     //
+	    viewLocateInfo,                           //
+	    viewState,                                //
+	    viewCapacityInput,                        //
+	    viewCountOutput,                          //
+	    views);                                   //
+#else
 	XrResult res = oxr_session_locate_views( //
 	    &log,                                //
 	    sess,                                //
 	    viewLocateInfo,                      //
+	    0,                                   //
 	    viewState,                           //
 	    viewCapacityInput,                   //
 	    viewCountOutput,                     //
 	    views);                              //
+#endif
 #ifdef OXR_HAVE_DXR_win32_window_binding
 	oxr_texture_target_locate_end(sess);
 #endif
@@ -1413,6 +1427,12 @@ oxr_xrRequestDisplayModeDXR(XrSession session, XrDisplayModeDXR displayMode)
 		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "Invalid displayMode %d", (int)displayMode);
 	}
 
+#ifdef OXR_HAVE_DXR_weave
+	if (oxr_weave_window_ignore_mode_request(sess, "xrRequestDisplayModeDXR")) {
+		return XR_SUCCESS;
+	}
+#endif
+
 	// #542: HARDWARE-only override for the current mode. A rendering mode is
 	// a complete recipe (layout, view count, scales, default hardware state);
 	// xrRequestDisplayRenderingModeDXR requests one and the hardware follows.
@@ -1513,6 +1533,12 @@ oxr_xrRequestDisplayRenderingModeDXR(XrSession session, uint32_t modeIndex)
 	struct oxr_session *sess;
 	struct oxr_logger log;
 	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrRequestDisplayRenderingModeDXR");
+
+#ifdef OXR_HAVE_DXR_weave
+	if (oxr_weave_window_ignore_mode_request(sess, "xrRequestDisplayRenderingModeDXR")) {
+		return XR_SUCCESS;
+	}
+#endif
 
 	// An explicit mode choice: auto-2D (util/u_mono_auto_2d.h) stays out of
 	// this session's way from here on, whatever the outcome below. An engaged

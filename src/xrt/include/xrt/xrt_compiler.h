@@ -155,7 +155,8 @@ xrt_atomic_s32_cmpxchg(xrt_atomic_s32_t *p, int32_t old_, int32_t new_)
 #if defined(__GNUC__)
 	return __sync_val_compare_and_swap(p, old_, new_);
 #elif defined(_MSC_VER)
-	return InterlockedCompareExchange((volatile LONG *)p, old_, new_);
+	// Win32 takes the new value first, then the one to compare with.
+	return InterlockedCompareExchange((volatile LONG *)p, new_, old_);
 #else
 #error "compiler not supported"
 #endif

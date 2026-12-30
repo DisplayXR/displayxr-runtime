@@ -1185,7 +1185,30 @@ receives PQ through the base's existing `set_atlas_encoding` (slot 14) before `p
 Windows weave-on-scanout split the Vulkan atlas is woven by the D3D11 DP on the output adapter, so there
 the D3D11 slot above is the one asked.
 
-## Shared sessions keep their viewer: `set_keep_tracking` (D3D11)
+## A DP that weaves tracks its viewer: `set_keep_tracking` (D3D11)
+
+**The rule: a DP that is asked to weave is asked to weave for a viewer, and must know where that viewer
+is, even if it makes no lens request and publishes no mask.** The runtime does not promise that the DP
+that weaves is the DP that switches the lens. With several woven windows on one screen (ADR-067) each
+window has its own DP, the screen's one mask is written through one of them, and the others get no lens
+call at all. A DP that starts tracking at its first lens request, or rests it when its own lens is not
+shown, would weave those windows for nobody. `set_keep_tracking` is how the runtime says so explicitly.
+
+The runtime passes true while it needs the DP's viewer for a reason the DP cannot see from its lens
+calls, and false when the last such reason ended. One DP gets the OR of its reasons, on change only:
+
+- **It weaves a window object** (ADR-067): from the window's first woven frame, whether or not it writes
+  the mask, until the window is hidden, covered, held in 2D, empty or silent for the weave idle time
+  (`DXR_WEAVE_IDLE_MS`), or is closed, or its client is gone. A mask that moves to another window's DP
+  changes nothing.
+- **A 3D screen share** (ADR-061 arm 2) is fed from the session, as below.
+
+The request also keeps a camera awake, so the runtime takes it back whenever nothing needs the viewer;
+after false the DP's own rules apply again and its camera should rest as it otherwise would. A true is
+followed by the eye read of the same frame, and a false by one `get_predicted_eye_positions` while the DP
+still exists, so a DP that applies the request at its next eye read applies both. With
+`DXR_WEAVE_MULTI_WINDOW` on, each change writes `[weave_tracking] window=0x<hwnd> tracking=on|off
+reason=<why> valid= tracked= eyes=` to the service log (`DXR_WEAVE_TRACKING_LOG=1` adds eye-state changes).
 
 `void (*set_keep_tracking)(xdp, bool keep)` — an optional slot appended to the D3D11 vtable after
 `set_output_entry` (ADR-020, ABI unchanged, `#ifdef XRT_DP_D3D11_HAS_KEEP_TRACKING`; helper

@@ -201,6 +201,18 @@
  * move-synchronised drag. (13..19: see the per-version notes below; 20 =
  * XrWeaveSubmitSyncDXR / XrWeaveOutputSyncDXR accepted on Android.)
  *
+ * Several windows of one session (SPEC_VERSION 27, ADR-067, #3059). New object
+ * XrWeaveWindowDXR with xrCreateWeaveWindowDXR / xrDestroyWeaveWindowDXR /
+ * xrWeaveWindowSnapRectDXR / xrWeaveWindowSetScreenFlatRegionsDXR, the select
+ * struct XrWeaveWindowSelectDXR that names the window a call is about, and
+ * XrWeaveOutputWindowStateDXR that says whether that window was woven. A session
+ * uses either its one implicit window (xrWeaveBindWindowDXR, everything before
+ * v27, unchanged) or window objects, never both. A caller gates on
+ * extensionVersion >= 27 AND on resolving xrCreateWeaveWindowDXR, and keeps its
+ * single window when the create reports XR_ERROR_FEATURE_UNSUPPORTED. Version 26
+ * is RESERVED for another pending addition: extensionVersion >= 27 alone does
+ * not promise it.
+ *
  * An unreadable overlay refuses the submit on desktop Linux (SPEC_VERSION 16).
  * No new structure: from v16 the desktop-Linux engine, like the D3D11 service
  * always did, refuses a submit whose chained v4 overlay it cannot import
@@ -417,7 +429,7 @@ extern "C" {
 #endif
 
 #define XR_DXR_weave 1
-#define XR_DXR_weave_SPEC_VERSION 25
+#define XR_DXR_weave_SPEC_VERSION 27
 #define XR_DXR_WEAVE_EXTENSION_NAME "XR_DXR_weave"
 
 // Reserved 1004999190..199. Final values reconcile with the Khronos registry
@@ -466,6 +478,22 @@ extern "C" {
 #define XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR      ((XrStructureType)1004999294)
 // Spec v24: the caller's input is ready at a value of the runtime's input fence (no keyed mutex).
 #define XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR       ((XrStructureType)1004999295)
+// 1004999296 is RESERVED for a pending addition (README.md). Do not assign it here.
+// Spec v27 (ADR-067): several windows per session. Last values of the 290..299 decade.
+#define XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR       ((XrStructureType)1004999297)
+#define XR_TYPE_WEAVE_WINDOW_SELECT_DXR            ((XrStructureType)1004999298)
+#define XR_TYPE_WEAVE_OUTPUT_WINDOW_STATE_DXR      ((XrStructureType)1004999299)
+
+// Reserved 1004999500..509 — the fourth weave decade. Same registry.
+// An XrObjectType, not an XrStructureType.
+#define XR_OBJECT_TYPE_WEAVE_WINDOW_DXR            ((XrObjectType)1004999500)
+
+//! One OS window of a session that weaves several (spec v27). Child of the session.
+XR_DEFINE_HANDLE(XrWeaveWindowDXR)
+
+//! Upper bound on live XrWeaveWindowDXR objects per session (spec v27). The
+//! service may refuse earlier; both report XR_ERROR_LIMIT_REACHED.
+#define XR_WEAVE_MAX_WINDOWS_DXR 8
 
 //! Upper bound on eye positions carried by XrWeaveSubmitInfoDXR (mirrors the
 //! runtime's XRT_MAX_VIEWS). Phase 1: carried but unused.
@@ -640,7 +668,7 @@ typedef struct XrWeaveSubmitHandlesDXR {
 typedef struct XrWeaveSubmitRectsDXR {
     XrStructureType          type;      //!< XR_TYPE_WEAVE_SUBMIT_RECTS_DXR
     const void* XR_MAY_ALIAS next;
-    uint32_t                 rectCount; //!< 1..XR_WEAVE_SUBMIT_MAX_RECTS_DXR
+    uint32_t                 rectCount; //!< 1..XR_WEAVE_SUBMIT_MAX_RECTS_DXR; 0 too for a window object (v27)
     const XrRect2Di*         rects;     //!< window-relative sub-rects, device px (y-down)
 } XrWeaveSubmitRectsDXR;
 
@@ -1476,6 +1504,83 @@ typedef struct XrWeaveOutputRectPartsDXR {
     uint64_t                generation; //!< bumped on a segment-geometry change
 } XrWeaveOutputRectPartsDXR;
 
+/*!
+ * @brief What a submit for one XrWeaveWindowDXR did (spec v27).
+ *
+ * Every value other than WOVEN means: nothing was woven, the window's output
+ * texture was not updated and MUST NOT be shown. The caller draws ONE view, flat,
+ * and never the side-by-side input or an output from an earlier submit. More
+ * values may be added; treat an unknown one like any other FLAT value.
+ */
+typedef enum XrWeaveWindowStateDXR {
+    XR_WEAVE_WINDOW_STATE_WOVEN_DXR          = 1, //!< The output of this submit is woven; show it.
+    XR_WEAVE_WINDOW_STATE_FLAT_HIDDEN_DXR    = 2, //!< Minimised, cloaked or fully covered.
+    XR_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN_DXR = 3, //!< On a screen without a display processor.
+    XR_WEAVE_WINDOW_STATE_FLAT_NOT_READY_DXR = 4, //!< The runtime's side is still starting; submit again.
+    XR_WEAVE_WINDOW_STATE_FLAT_BUDGET_DXR    = 5, //!< Held back so that other windows keep their rate.
+    XR_WEAVE_WINDOW_STATE_FLAT_GONE_DXR      = 6, //!< The OS window no longer exists; destroy the object.
+    XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR     = 7, //!< The submit declared no 3D area (rectCount 0).
+    //! The display is held in 2D by the user or a workspace controller. The areas
+    //! stay declared; draw one view. 3D comes back by itself: a later submit is WOVEN.
+    XR_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D_DXR = 8,
+    XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR       = 0x7FFFFFFF
+} XrWeaveWindowStateDXR;
+
+/*!
+ * @brief Parameters of xrCreateWeaveWindowDXR (spec v27).
+ *
+ * @c windowHandle has the meaning of XrWeaveBindWindowInfoDXR::windowHandle. An
+ * XrWeaveWindowGeometryDXR, and with it an XrWeaveWindowLogicalOriginDXR, may be
+ * chained as on a bind; where a bind needs the geometry, so does a create.
+ */
+typedef struct XrWeaveWindowCreateInfoDXR {
+    XrStructureType          type; //!< XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR
+    const void* XR_MAY_ALIAS next;
+    void*                    windowHandle;
+} XrWeaveWindowCreateInfoDXR;
+
+/*!
+ * @brief Names the window a call is about (spec v27).
+ *
+ * Chain it on:
+ * - XrWeaveSubmitInfoDXR: REQUIRED on every submit of a session with window
+ *   objects. Such a submit also REQUIRES a chained XrWeaveSubmitRectsDXR (the v3
+ *   layout; there is no single-rect layout for window objects), whose rectCount
+ *   may be 0: the window then declares that it has no 3D area.
+ * - XrWeaveBindWindowInfoDXR: new geometry for that window. @c windowHandle must
+ *   be NULL or the handle the object was created with; it never re-binds.
+ * - XrWeaveSnapGridInfoDXR: REQUIRED on a session with window objects.
+ * - XrViewLocateInfo: frame the views for that window. They are always the views
+ *   of the display's 3D mode, also while the display shows 2D.
+ *
+ * On a session without window objects it reports XR_ERROR_VALIDATION_FAILURE. A
+ * destroyed window, or one of another session, reports XR_ERROR_HANDLE_INVALID.
+ */
+typedef struct XrWeaveWindowSelectDXR {
+    XrStructureType          type; //!< XR_TYPE_WEAVE_WINDOW_SELECT_DXR
+    const void* XR_MAY_ALIAS next;
+    XrWeaveWindowDXR         window;
+} XrWeaveWindowSelectDXR;
+
+/*!
+ * @brief Whether the submitted window was woven, chained on XrWeaveOutputDXR
+ * (spec v27).
+ *
+ * With it chained, a submit for a window that cannot be woven now returns
+ * XR_SUCCESS and says why, with weavedTexture and fence NULL and width, height
+ * and fenceValue 0. Without it such a submit reports XR_ERROR_RUNTIME_FAILURE, so
+ * a caller that does not read the state cannot show a stale output. (An empty
+ * submit, rectCount 0, did what was asked and always returns XR_SUCCESS.)
+ *
+ * On a submit without a select it is written as WOVEN / generation 0.
+ */
+typedef struct XrWeaveOutputWindowStateDXR {
+    XrStructureType       type; //!< XR_TYPE_WEAVE_OUTPUT_WINDOW_STATE_DXR
+    void* XR_MAY_ALIAS    next;
+    XrWeaveWindowStateDXR state;
+    uint64_t              geometryGeneration; //!< changes when the window moved, resized or changed screen
+} XrWeaveOutputWindowStateDXR;
+
 typedef XrResult (XRAPI_PTR *PFN_xrWeaveBindWindowDXR)(
     XrSession session, void* windowHandle);
 
@@ -1499,6 +1604,17 @@ typedef XrResult (XRAPI_PTR *PFN_xrWeaveSnapWindowGridDXR)(
 
 typedef XrResult (XRAPI_PTR *PFN_xrWeaveSetScreenFlatRegionsDXR)(
     XrSession session, uint32_t rectCount, const XrRect2Di* screenRects);
+
+typedef XrResult (XRAPI_PTR *PFN_xrCreateWeaveWindowDXR)(
+    XrSession session, const XrWeaveWindowCreateInfoDXR* createInfo, XrWeaveWindowDXR* window);
+
+typedef XrResult (XRAPI_PTR *PFN_xrDestroyWeaveWindowDXR)(XrWeaveWindowDXR window);
+
+typedef XrResult (XRAPI_PTR *PFN_xrWeaveWindowSnapRectDXR)(
+    XrWeaveWindowDXR window, const XrRect2Di* originRect, const XrRect2Di* targetRect, XrRect2Di* snappedRect);
+
+typedef XrResult (XRAPI_PTR *PFN_xrWeaveWindowSetScreenFlatRegionsDXR)(
+    XrWeaveWindowDXR window, uint32_t rectCount, const XrRect2Di* screenRects);
 
 #ifndef XR_NO_PROTOTYPES
 
@@ -1593,6 +1709,43 @@ XRAPI_ATTR XrResult XRAPI_CALL xrWeaveSnapWindowGridDXR(
 //! session.
 XRAPI_ATTR XrResult XRAPI_CALL xrWeaveSetScreenFlatRegionsDXR(
     XrSession session, uint32_t rectCount, const XrRect2Di* screenRects);
+
+//! Create the runtime's side of one more OS window of this session (spec v27,
+//! ADR-067). From the first successful create on, the session weaves window
+//! objects only: xrWeaveBindWindowDXR, xrWeaveSnapWindowRectDXR,
+//! xrWeaveSetScreenFlatRegionsDXR and every call that needs an
+//! XrWeaveWindowSelectDXR and has none report XR_ERROR_VALIDATION_FAILURE, for
+//! the session's life. The reverse holds too: once a session has bound or
+//! submitted its implicit window, this reports XR_ERROR_VALIDATION_FAILURE. A
+//! create that fails changes nothing.
+//!
+//! Reports XR_ERROR_FEATURE_UNSUPPORTED on an in-process session, on a platform
+//! whose service weaves one window per session, and where the feature is switched
+//! off: keep to the implicit window then. XR_ERROR_LIMIT_REACHED past
+//! XR_WEAVE_MAX_WINDOWS_DXR live windows, or earlier if the service says so; the
+//! session and its other windows are unaffected.
+//!
+//! A session with window objects has one way to say where it is 3D: the areas its
+//! windows declare (submitted rects minus flat regions). The runtime ignores its
+//! xrRequestDisplayModeDXR and xrRequestDisplayRenderingModeDXR calls (they
+//! return XR_SUCCESS, logged once).
+XRAPI_ATTR XrResult XRAPI_CALL xrCreateWeaveWindowDXR(
+    XrSession session, const XrWeaveWindowCreateInfoDXR* createInfo, XrWeaveWindowDXR* window);
+
+//! Destroy a window object (spec v27). The window's areas are withdrawn from the
+//! panel's 3D regions before this returns. The OS window is not touched. Handles
+//! the runtime exported for it (output, fence) stay the caller's to close.
+//! Destroying the session destroys its windows.
+XRAPI_ATTR XrResult XRAPI_CALL xrDestroyWeaveWindowDXR(XrWeaveWindowDXR window);
+
+//! xrWeaveSnapWindowRectDXR for one window object (spec v27).
+XRAPI_ATTR XrResult XRAPI_CALL xrWeaveWindowSnapRectDXR(
+    XrWeaveWindowDXR window, const XrRect2Di* originRect, const XrRect2Di* targetRect, XrRect2Di* snappedRect);
+
+//! xrWeaveSetScreenFlatRegionsDXR for one window object (spec v27): the latch
+//! belongs to the window and goes with it.
+XRAPI_ATTR XrResult XRAPI_CALL xrWeaveWindowSetScreenFlatRegionsDXR(
+    XrWeaveWindowDXR window, uint32_t rectCount, const XrRect2Di* screenRects);
 
 //! Export a FRESH, CONNECTED, UN-HANDSHAKEN runtime IPC endpoint so another
 //! process can adopt it (spec v9, browser#103).

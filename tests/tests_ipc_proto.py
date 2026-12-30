@@ -53,9 +53,16 @@ APP_SNAP_CALLS = ['compositor_snap_window_rect']
 #: The status snapshot's failure ring (DIAG, one row per reply), appended LAST (after the app snap).
 STATUS_FAILURE_CALLS = ['system_get_recent_failure']
 
+#: XR_DXR_weave v27 (ADR-067): several weave windows per session, appended LAST (after the failure ring).
+WEAVE_WINDOW_CALLS = ['weave_window_create', 'weave_window_destroy', 'weave_window_select',
+                      'weave_window_submit_empty', 'weave_window_submit', 'weave_window_submit_dmabuf',
+                      'weave_window_submit_sync', 'weave_window_locate_views']
+
 #: Calls whose non-success result the generated dispatch records (status failure ring + last_error).
 RECORD_FAILURE_CALLS = ['session_create', 'swapchain_create', 'swapchain_import', 'weave_bind_window',
-                        'weave_submit', 'weave_submit_dmabuf', 'weave_submit_sync', 'weave_get_output']
+                        'weave_submit', 'weave_submit_dmabuf', 'weave_submit_sync', 'weave_get_output',
+                        'weave_window_create', 'weave_window_submit_empty', 'weave_window_submit',
+                        'weave_window_submit_dmabuf', 'weave_window_submit_sync']
 
 #: ADR-034 Amendment 5 (#2181): per-client input selection, appended after the spec-4 family.
 INPUT_SELECTION_CALLS = ['input_providers_enumerate', 'input_set_provider_preference', 'system_get_input_holders']
@@ -195,7 +202,7 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
                  "workspace_set_overlay_on_screen", "conv_hint_interest", "compositor_set_cursor_draw_request",
                  "compositor_set_cursor_measure_request", "system_request_component_reselect",
                  "conv_warm") + tuple(SPEC4_CONV_CALLS) + tuple(INPUT_SELECTION_CALLS) + tuple(SPEC5_CONV_CALLS) + \
-            tuple(SERVICE_LINK_CALLS) + tuple(APP_SNAP_CALLS)
+            tuple(SERVICE_LINK_CALLS) + tuple(APP_SNAP_CALLS) + tuple(WEAVE_WINDOW_CALLS)
         self.assertTrue(all(n.startswith("system_get_") or n in later
                             for n in names[i + 3:]), names[i + 3:])
         enable = self._call("compositor_segments_enable")
@@ -365,9 +372,14 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
         self.assertIn("ipc_handle_system_get_conv_provider_row(", text)
         self.assertIn("ipc_handle_system_get_conv_task_row(", text)
 
+    def _names_before_weave_windows(self):
+        names = [c.name for c in self.p.calls]
+        self.assertEqual(names[-len(WEAVE_WINDOW_CALLS):], WEAVE_WINDOW_CALLS)
+        return names[:-len(WEAVE_WINDOW_CALLS)]
+
     def _names_before_status_failures(self):
         """Command names up to the failure-ring read, appended LAST."""
-        names = [c.name for c in self.p.calls]
+        names = self._names_before_weave_windows()
         self.assertEqual(names[-len(STATUS_FAILURE_CALLS):], STATUS_FAILURE_CALLS)
         return names[:-len(STATUS_FAILURE_CALLS)]
 
@@ -656,14 +668,69 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
         self.assertFalse(snap.in_handles or snap.out_handles or snap.varlen)
 
     def test_status_failure_ring_call_is_appended(self):
-        # The failure ring's DIAG read rides at the very END, so every earlier
+        # The failure ring's DIAG read rides at the END (only the weave window calls follow), so every earlier
         # command keeps its enum value: an index in, one fixed-size row out.
-        names = [c.name for c in self.p.calls]
+        names = self._names_before_weave_windows()
         self.assertEqual(names[-len(STATUS_FAILURE_CALLS):], STATUS_FAILURE_CALLS)
         call = self._call("system_get_recent_failure")
         self.assertEqual([(a.name, a.typename) for a in call.in_args], [("index", "uint32_t")])
         self.assertEqual([(a.name, a.typename) for a in call.out_args], [("row", "struct xrt_status_failure")])
         self.assertFalse(call.in_handles or call.out_handles or call.varlen or call.record_failure)
+
+    def test_weave_window_calls_are_appended(self):
+        # XR_DXR_weave v27 (ADR-067): a window object's messages are its own,
+        # at the very END. A window submit is the v1..v24 submit with the window
+        # in front and its state behind, so the two cannot drift apart.
+        self._names_before_weave_windows()
+        create = self._call("weave_window_create")
+        self.assertEqual([(a.name, a.typename) for a in create.in_args],
+                         [("hwnd", "uint64_t"), ("geometry", "struct xrt_weave_window_geometry")])
+        self.assertEqual([(a.name, a.typename) for a in create.out_args], [("window_id", "uint32_t")])
+        for name in ("weave_window_destroy", "weave_window_select", "weave_window_submit_empty"):
+            call = self._call(name)
+            self.assertEqual([(a.name, a.typename) for a in call.in_args], [("window_id", "uint32_t")], name)
+            self.assertFalse(call.in_handles or call.out_handles or call.varlen, name)
+        for suffix in ("", "_dmabuf", "_sync"):
+            old = self._call("weave_submit" + suffix)
+            new = self._call("weave_window_submit" + suffix)
+            self.assertEqual((new.in_args[0].name, new.in_args[0].typename), ("window_id", "uint32_t"))
+            self.assertEqual([(a.name, a.typename) for a in new.in_args[1:]],
+                             [(a.name, a.typename) for a in old.in_args], suffix)
+            self.assertEqual([(a.name, a.typename) for a in new.out_args[:-1]],
+                             [(a.name, a.typename) for a in old.out_args], suffix)
+            self.assertEqual((new.out_args[-1].name, new.out_args[-1].typename),
+                             ("window_state", "struct xrt_weave_window_state"))
+            self.assertEqual(new.in_handles.typename, old.in_handles.typename)
+            self.assertEqual(bool(new.out_handles), bool(old.out_handles))
+
+    def test_weave_window_locate_names_its_window(self):
+        # The window's locate is the rig locate with the window in front, on a
+        # message of its own: the session's locate stays what it was.
+        old = self._call("session_locate_views_rig")
+        self.assertEqual([(a.name, a.typename) for a in old.in_args],
+                         [("rig", "struct ipc_view_rig_info"), ("at_timestamp_ns", "int64_t"),
+                          ("view_count", "uint32_t")])
+        self.assertEqual([(a.name, a.typename) for a in old.out_args],
+                         [("info", "struct ipc_info_locate_views_rig")])
+        new = self._call("weave_window_locate_views")
+        self.assertEqual((new.in_args[0].name, new.in_args[0].typename), ("window_id", "uint32_t"))
+        self.assertEqual([(a.name, a.typename) for a in new.in_args[1:]],
+                         [(a.name, a.typename) for a in old.in_args])
+        self.assertEqual([(a.name, a.typename) for a in new.out_args],
+                         [(a.name, a.typename) for a in old.out_args])
+        self.assertFalse(new.in_handles or new.out_handles or new.varlen)
+
+    def test_session_level_weave_calls_name_no_window(self):
+        # A session without window objects sends what it sent before v27: no
+        # session-level weave message carries a window.
+        seen = 0
+        for call in self.p.calls:
+            if not call.name.startswith(("weave_", "lift_weave_")) or call.name in WEAVE_WINDOW_CALLS:
+                continue
+            seen += 1
+            for arg in list(call.in_args) + list(call.out_args):
+                self.assertNotIn(arg.name, ("window_id", "window_state"), call.name)
+        self.assertGreater(seen, 15)
 
     def test_record_failure_hook(self):
         # Exactly the marked calls hand a non-success result to the failure

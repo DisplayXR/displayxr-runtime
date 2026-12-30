@@ -207,7 +207,9 @@ px at its own scale, the output as the drawable); the D3D11 service follows a
 direct client's app window, a present-owner's bound window and a workspace tile's footprint over the
 presenter screens (ADR-052 D2). A session that weaves nothing — the DisplayXR Browser enumerates
 from its browser process and weaves from its GPU process — is told the table of the session weaving
-the same window (`util/u_weave_peer.h`). On desktop Linux a present-owner's locate of a window or an
+the same window (`util/u_weave_peer.h`). A session with several weave windows (ADR-067) is told the
+table of its oldest weaving window, and its windows are matched to another session's by id only, never
+by rect. On desktop Linux a present-owner's locate of a window or an
 element wholly on a non-primary screen is framed from that screen's own eyes and geometry
 (`u_weave_locate_reframe`), never the session (3D panel) DP's tracked camera.
 

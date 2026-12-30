@@ -697,6 +697,89 @@ TEST_CASE("weave peer: the same window, named or by its rect")
 	CHECK_FALSE(u_weave_window_key_same(&a, &b)); // an empty rect matches nothing
 }
 
+TEST_CASE("weave peer: a window object is matched by its id only (ADR-067)")
+{
+	u_weave_window_key a = {};
+	a.valid = true;
+	a.window_id = 1;
+	a.x = 100;
+	a.y = 200;
+	a.w = 1280;
+	a.h = 720;
+	a.is_object = true;
+	u_weave_window_key b = a;
+	CHECK(u_weave_window_key_same(&a, &b));
+	// The locating process may know an older rect: the id still says it.
+	b.x = 900;
+	b.w = 640;
+	CHECK(u_weave_window_key_same(&a, &b));
+	// Two windows of equal size, one exactly over the other.
+	b = a;
+	b.window_id = 2;
+	CHECK_FALSE(u_weave_window_key_same(&a, &b));
+	// An object without an id, against anything of the same rect.
+	b.window_id = 0;
+	CHECK_FALSE(u_weave_window_key_same(&a, &b));
+	CHECK_FALSE(u_weave_window_key_same(&b, &a));
+	u_weave_window_key c = b;
+	CHECK_FALSE(u_weave_window_key_same(&b, &c));
+	// Against an implicit window: its id (HWND / XID) counts, its rect does not.
+	c = a;
+	c.is_object = false;
+	CHECK(u_weave_window_key_same(&a, &c));
+	CHECK(u_weave_window_key_same(&c, &a));
+	c.window_id = 0;
+	CHECK_FALSE(u_weave_window_key_same(&a, &c));
+	CHECK_FALSE(u_weave_window_key_same(&c, &a));
+	b = a;
+	b.valid = false;
+	CHECK_FALSE(u_weave_window_key_same(&a, &b));
+}
+
+TEST_CASE("weave peer: equal-sized window objects each get their own window's table (ADR-067)")
+{
+	u_weave_table_source peers[2];
+	std::memset(peers, 0, sizeof(peers));
+	for (uint32_t i = 0; i < 2; i++) {
+		peers[i].key.valid = true;
+		peers[i].key.is_object = true;
+		peers[i].key.window_id = i + 1;
+		peers[i].key.w = 800;
+		peers[i].key.h = 600;
+		peers[i].weaves = true;
+		peers[i].table.valid = true;
+		peers[i].table.majority_screen_id = i == 0 ? PRIMARY_ID : SECOND_ID;
+	}
+	u_weave_table_source self = peers[1];
+	self.weaves = false;
+	std::memset(&self.table, 0, sizeof(self.table));
+	xrt_effective_mode_table out;
+	CHECK(u_weave_pick_effective_table(&self, peers, 2, &out) == 1);
+	CHECK(out.majority_screen_id == SECOND_ID);
+	self.key.window_id = 1;
+	CHECK(u_weave_pick_effective_table(&self, peers, 2, &out) == 0);
+	CHECK(out.majority_screen_id == PRIMARY_ID);
+	self.key.window_id = 3; // a window nobody weaves
+	CHECK(u_weave_pick_effective_table(&self, peers, 2, &out) == -1);
+	CHECK_FALSE(out.valid);
+}
+
+TEST_CASE("weave peer: a session with several windows is told its oldest weaving window's table (ADR-067)")
+{
+	u_weave_table_source w[3];
+	std::memset(w, 0, sizeof(w));
+	CHECK(u_weave_session_table_window(w, 0) == nullptr);
+	CHECK(u_weave_session_table_window(nullptr, 3) == nullptr);
+	CHECK(u_weave_session_table_window(w, 3) == nullptr); // none is placed
+	w[1].key.valid = true;
+	w[2].key.valid = true;
+	CHECK(u_weave_session_table_window(w, 3) == &w[1]); // the oldest placed one
+	w[2].weaves = true;
+	CHECK(u_weave_session_table_window(w, 3) == &w[2]); // a weaving one says more
+	w[1].weaves = true;
+	CHECK(u_weave_session_table_window(w, 3) == &w[1]);
+}
+
 TEST_CASE("weave peer: the enumerating session is told its weaving session's table")
 {
 	u_weave_table_source browser;

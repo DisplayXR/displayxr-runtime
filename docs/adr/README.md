@@ -70,3 +70,4 @@
 - [ADR-064](ADR-064-component-catalog-and-third-party-trust.md) — Component catalog and third-party trust
 - [ADR-065](ADR-065-two-runtime-rendering-modes.md) — Two run-time rendering modes per display driver; the 3D kind is a start-up setting
 - [ADR-066](ADR-066-live-display-driver-settings-envelope-sizing.md) — Display-driver settings apply live; envelope sizing first, swapchain recreation as the rare path
+- [ADR-067](ADR-067-several-woven-windows-per-present-owner.md) — Several woven windows per present-owner
