@@ -327,6 +327,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_weave_windows
 	     tests_comp_weave_mask_log
 	     tests_comp_panel_vote_policy
+	     tests_comp_flat_repaint_policy
 	     tests_comp_primary_lens_policy
 	     tests_comp_client_present_policy
 	     tests_comp_present_owner_policy
@@ -2223,6 +2224,11 @@ if(XRT_HAVE_D3D11)
 	# Pure header, no device.
 	target_include_directories(
 		tests_comp_panel_vote_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3200 -- when an app window that does not hold the panel is repainted flat
+	# under the output-device split. Pure header, no device.
+	target_include_directories(
+		tests_comp_flat_repaint_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
 	# #3134 -- the primary screen's lens while the presenter's window is on another
 	# screen, and which screen weaves it. Pure header, no device.

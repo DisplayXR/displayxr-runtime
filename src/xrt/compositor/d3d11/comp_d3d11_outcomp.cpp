@@ -783,17 +783,18 @@ outcomp_ensure_blit(struct comp_d3d11_outcomp *oc)
 }
 
 extern "C" xrt_result_t
-comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
-                             void *src_srv,
-                             int32_t src_x,
-                             int32_t src_y,
-                             uint32_t src_w,
-                             uint32_t src_h,
-                             void *rtv,
-                             int32_t dst_x,
-                             int32_t dst_y,
-                             uint32_t dst_w,
-                             uint32_t dst_h)
+comp_d3d11_outcomp_blit_rect_flip(struct comp_d3d11_outcomp *outcomp,
+                                  void *src_srv,
+                                  int32_t src_x,
+                                  int32_t src_y,
+                                  uint32_t src_w,
+                                  uint32_t src_h,
+                                  bool flip_y,
+                                  void *rtv,
+                                  int32_t dst_x,
+                                  int32_t dst_y,
+                                  uint32_t dst_w,
+                                  uint32_t dst_h)
 {
 	if (outcomp == nullptr || src_srv == nullptr || rtv == nullptr || src_w == 0 || src_h == 0 || dst_w == 0 ||
 	    dst_h == 0) {
@@ -848,6 +849,11 @@ comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
 	constants.post_transform[1] = static_cast<float>(src_y) / static_cast<float>(desc.Height);
 	constants.post_transform[2] = static_cast<float>(src_w) / static_cast<float>(desc.Width);
 	constants.post_transform[3] = static_cast<float>(src_h) / static_cast<float>(desc.Height);
+	if (flip_y) {
+		// The strip's v runs from the bottom edge of the source rect to its top.
+		constants.post_transform[1] += constants.post_transform[3];
+		constants.post_transform[3] = -constants.post_transform[3];
+	}
 	constants.color_scale[0] = 1.0f;
 	constants.color_scale[1] = 1.0f;
 	constants.color_scale[2] = 1.0f;
@@ -868,6 +874,29 @@ comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
 	ID3D11ShaderResourceView *null_srv = nullptr;
 	ctx->PSSetShaderResources(0, 1, &null_srv);
 	return XRT_SUCCESS;
+}
+
+extern "C" xrt_result_t
+comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
+                             void *src_srv,
+                             int32_t src_x,
+                             int32_t src_y,
+                             uint32_t src_w,
+                             uint32_t src_h,
+                             void *rtv,
+                             int32_t dst_x,
+                             int32_t dst_y,
+                             uint32_t dst_w,
+                             uint32_t dst_h)
+{
+	return comp_d3d11_outcomp_blit_rect_flip(outcomp, src_srv, src_x, src_y, src_w, src_h, /*flip_y=*/false, rtv,
+	                                         dst_x, dst_y, dst_w, dst_h);
+}
+
+extern "C" bool
+comp_d3d11_outcomp_prepare_blit(struct comp_d3d11_outcomp *outcomp)
+{
+	return outcomp != nullptr && outcomp_ensure_blit(outcomp);
 }
 
 

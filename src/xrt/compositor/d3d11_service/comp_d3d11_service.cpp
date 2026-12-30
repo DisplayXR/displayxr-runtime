@@ -18,6 +18,7 @@
 #include "comp_wish_replay_policy.h"
 #include "comp_mode_request_policy.h"
 #include "comp_panel_vote_policy.h"
+#include "comp_flat_repaint_policy.h"
 #include "comp_primary_lens_policy.h"
 #include "comp_present_owner_policy.h"
 #include "comp_present_pace.h"
@@ -1717,6 +1718,86 @@ struct svc_client_cursor_measure
 //! render tick's, which runs at its own rate).
 #define SVC_CURSOR_OUTCOME_MAX_LAG 3u
 
+/*!
+ * #3200: what carries one app window's view 0 to the output device while the
+ * window does not hold the panel: a bridge of its own (never the shared one,
+ * whose layout generation, ring size and counters belong to the focused client)
+ * and the unit that scales the picture into the window's back buffer.
+ */
+struct svc_flat_stream
+{
+	struct comp_xbridge *xb = nullptr;
+	struct comp_d3d11_outcomp *oc = nullptr;
+	uint32_t max_w = 0, max_h = 0; //!< Largest view it carries.
+};
+
+/*!
+ * #3200: the flat repaint of one app window under the output-device split.
+ *
+ * Three threads. The render thread shows pictures and says whether it needs the
+ * stream. The client's IPC thread decides when a stream is made and dropped
+ * (svc_flat_split_maintain, once per commit). A worker thread makes and destroys
+ * it, because both take long: a bridge compiles shaders when it is made, and
+ * joins its watchdog and drains two copy queues when it goes.
+ */
+struct svc_flat_split
+{
+	/*! @name Changed by the client's IPC thread under render_mutex; the render thread reads.
+	 * @{ */
+	struct svc_flat_stream *stream = nullptr;
+	struct u_window_visibility *vis = nullptr; //!< NULL reads as visible.
+	/*! @} */
+
+	/*! @name Render thread, under render_mutex. Reset with a new stream.
+	 * @{ */
+	uint64_t seq = 0;           //!< Newest submit.
+	uint64_t first_seq = 0;     //!< See @ref comp_flat_repaint_state. 0 = start over.
+	uint64_t presented_seq = 0; //!< The submit the window shows.
+	uint32_t submitted_paint_seq = 0;
+	int64_t last_submit_ns = 0;
+	uint64_t presented_chain_gen = 0;
+	uint32_t presented_w = 0, presented_h = 0;
+	/*! @} */
+
+	/*! @name The render thread's wish, read by the IPC thread.
+	 * @{ */
+	std::atomic<int64_t> wanted_ns{0};
+	std::atomic<uint64_t> need_dims{0}; //!< View 0, width << 32 | height.
+	/*! @} */
+
+	/*!
+	 * Bumped by the client's IPC thread at the END of every commit that painted
+	 * the atlas. @ref witness_paint_seq moves earlier, before a composing commit
+	 * copies its result into the atlas, so a client that then stopped painting
+	 * would be left with the frame before its last.
+	 */
+	std::atomic<uint32_t> paint_seq{0};
+
+	/*! @name The client's IPC thread only.
+	 * @{ */
+	bool vis_tried = false;
+	int64_t hidden_since_ns = 0;
+	int64_t build_not_before_ns = 0;
+	uint32_t build_failures = 0;
+	struct svc_flat_stream *old_stream = nullptr; //!< Taken from the render thread, to be destroyed.
+	struct u_window_visibility *old_vis = nullptr;
+	/*! @} */
+
+	//! One job at a time. The IPC thread fills it before the start and reads it
+	//! after the join; the worker owns it in between.
+	struct
+	{
+		std::thread thread;
+		std::atomic<bool> done{false};
+		struct d3d11_service_system *sys = nullptr;
+		struct svc_flat_stream *retire = nullptr;
+		struct u_window_visibility *retire_vis = nullptr;
+		uint32_t build_w = 0, build_h = 0; //!< 0 = nothing to make.
+		struct svc_flat_stream *built = nullptr;
+		const char *fail_reason = nullptr;
+	} job;
+};
+
 struct d3d11_service_compositor
 {
 	//! Base native compositor - must be first!
@@ -2035,6 +2116,9 @@ struct d3d11_service_compositor
 	//! of this chain. At depth 1 it is the only one: losing it would freeze the
 	//! window until the desync watchdog. Under render_mutex.
 	bool app_grant_held;
+	//! #3200: this window's flat repaint while another client holds the panel
+	//! and its chain is on the output device.
+	struct svc_flat_split flat_split;
 	//! How the present that comes next got its slot, set by
 	//! pipeline_app_hwnd_ready. Diagnostics only. Under render_mutex.
 	enum svc_slot_source slot_source;
@@ -3458,7 +3542,8 @@ struct d3d11_service_system
 	 * @{ */
 	//! Panel-DP rebinds that CROSSED devices (the eligibility boundary).
 	std::atomic<uint32_t> render_diag_pipe_dev_rebind{0};
-	//! Unfocused-APP_HWND flat repaints skipped because the split is on.
+	//! Ticks on which an unfocused APP_HWND could not be repainted flat under the
+	//! split: its stream is not made yet, has degraded, or is turned off (#3200).
 	std::atomic<uint32_t> render_diag_flat_skip_split{0};
 	//! Zone-mask publishes skipped because the mask and the DP are on different
 	//! devices. PR 3's cause (an ineligible presenter under an active split) is
@@ -15706,6 +15791,11 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 	}
 	c->force_unpaced_present = false;
 	c->slot_source = SVC_SLOT_NONE;
+	if (is_active) {
+		// #3200: from here on the window shows woven frames. When it loses the
+		// panel its flat repaint starts over, also without new content.
+		c->flat_split.first_seq = 0;
+	}
 
 	/*
 	 * #918: this chain is on the wrong DEVICE. Since PR 4 the split never moves
@@ -16067,6 +16157,157 @@ svc_flat_blit_view0(struct d3d11_service_system *sys,
 	return true;
 }
 
+//! #3200: DXR_SPLIT_FLAT_REPAINT, latched for the process lifetime. Default on;
+//! `0` leaves an app window without the panel as it is under the split.
+static bool
+svc_split_flat_repaint_enabled(void)
+{
+	static const bool on = [] {
+		const char *e = getenv("DXR_SPLIT_FLAT_REPAINT");
+		return e == nullptr || e[0] != '0';
+	}();
+	return on;
+}
+
+/*!
+ * #3200: the flat repaint of an app window whose back buffer is on the output
+ * device. View 0 crosses on the window's own bridge (@ref svc_flat_stream).
+ *
+ * At most one step per tick, and neither waits: send view 0 (one copy on the app
+ * device and two on the copy queues), or present a copy that has already landed.
+ * No display processor, no lens request, no wish. The view is stretched over the
+ * back buffer, as the display processor does with it for the client on the panel.
+ */
+static void
+pipeline_flat_present_split(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+{
+	struct svc_flat_split *f = &c->flat_split;
+	const uint32_t view_w = c->pipe_content_w;
+	const uint32_t view_h = c->pipe_content_h;
+	if (view_w == 0 || view_h == 0) {
+		return;
+	}
+	if (!svc_split_flat_repaint_enabled()) {
+		sys->render_diag_flat_skip_split.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	f->need_dims.store(((uint64_t)view_w << 32) | view_h, std::memory_order_relaxed);
+	f->wanted_ns.store(now_ns, std::memory_order_relaxed);
+
+	struct svc_flat_stream *st = f->stream;
+	if (st == nullptr || comp_xbridge_is_degraded(st->xb)) {
+		sys->render_diag_flat_skip_split.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	uint32_t bb_w = 0, bb_h = 0;
+	pipeline_rtv_dims(c->render.back_buffer_rtv.get(), &bb_w, &bb_h);
+	if (bb_w == 0 || bb_h == 0) {
+		return;
+	}
+
+	struct comp_flat_repaint_state s = {};
+	s.hidden = u_window_visibility_hidden(f->vis);
+	s.fits = view_w <= st->max_w && view_h <= st->max_h;
+	s.target_changed =
+	    f->presented_chain_gen != c->render.chain_gen || f->presented_w != bb_w || f->presented_h != bb_h;
+	s.paint_seq = f->paint_seq.load(std::memory_order_acquire);
+	s.submitted_paint_seq = f->submitted_paint_seq;
+	s.first_seq = f->first_seq;
+	s.submitted_seq = f->seq;
+	s.presented_seq = f->presented_seq;
+	s.last_submit_ns = f->last_submit_ns;
+	int32_t slot = -1;
+	if (!s.hidden) {
+		slot = comp_xbridge_pick_slot(st->xb, /*want_gen*/ 1);
+		if (slot >= 0) {
+			(void)comp_xbridge_slot_seq(st->xb, slot, &s.landed_seq);
+		}
+	}
+
+	switch (comp_flat_repaint_decide(&s, now_ns)) {
+	case COMP_FLAT_REPAINT_NONE: return;
+
+	case COMP_FLAT_REPAINT_SUBMIT: {
+		D3D11_TEXTURE2D_DESC ad = {};
+		c->render.atlas_texture->GetDesc(&ad);
+		if (view_w > ad.Width || view_h > ad.Height) {
+			return; // the atlas is being replaced; the next commit describes the new one
+		}
+		// #1018: skip rather than tear, as svc_flat_blit_view0 does.
+		atlas_read_guard flat_guard(sys, c);
+		if (!flat_guard.held) {
+			sys->render_diag_pipe_flat_skip.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		// Counted by the commit after its last write, so the count read here is
+		// never ahead of the pixels: at worst this frame is sent once more.
+		f->submitted_paint_seq = f->paint_seq.load(std::memory_order_acquire);
+		f->seq++;
+		if (f->first_seq == 0) {
+			f->first_seq = f->seq;
+			f->presented_seq = 0;
+		}
+		f->last_submit_ns = now_ns;
+		comp_xbridge_submit(st->xb, f->seq, /*layout_gen*/ 1, c->render.atlas_texture.get(), view_w, view_h);
+		return;
+	}
+
+	case COMP_FLAT_REPAINT_PRESENT: break;
+	}
+
+	uint64_t slot_gen = 0;
+	uint32_t slot_w = 0, slot_h = 0;
+	auto *srv = static_cast<ID3D11ShaderResourceView *>(comp_xbridge_get_srv(st->xb, slot));
+	if (srv == nullptr || !comp_xbridge_slot_layout(st->xb, slot, &slot_gen, &slot_w, &slot_h)) {
+		return;
+	}
+	// The same free-buffer probe as every other present to a foreign window: a
+	// stall here stalls the client on the panel.
+	if (!pipeline_app_hwnd_ready(c, now_ns, /*is_active*/ false, nullptr)) {
+		sys->render_diag_pipe_flat_skip.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	// Every way out before the present keeps the slot the probe consumed.
+	const bool granted = c->render.frame_latency_waitable != nullptr;
+
+	comp_xbridge_gpu_wait_slot(st->xb, slot);
+	const xrt_result_t xret =
+	    comp_d3d11_outcomp_blit_rect_flip(st->oc, srv, 0, 0, slot_w, slot_h, /*flip_y*/ c->atlas_flip_y,
+	                                      c->render.back_buffer_rtv.get(), 0, 0, bb_w, bb_h);
+	// Leave no binding of this window's back buffer behind: its own commit resizes it.
+	sys->out_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	if (xret != XRT_SUCCESS) {
+		sys->render_diag_pipe_flat_skip.fetch_add(1, std::memory_order_relaxed);
+		c->app_grant_held = granted;
+		return;
+	}
+	// The next submit writes another slot, so this one stays whole for a repeat.
+	comp_xbridge_set_weave_slot(st->xb, slot);
+
+	// Never vsync-pace an unfocused window: sync interval 0 either way.
+	const HRESULT phr = pipeline_present_app_hwnd(c, /*paced*/ false);
+	if (phr == DXGI_ERROR_WAS_STILL_DRAWING) {
+		c->app_grant_held = granted; // nothing was queued, so the slot was not used
+	}
+	if (phr != S_OK) {
+		sys->render_diag_pipe_flat_skip.fetch_add(1, std::memory_order_relaxed);
+		return; // not on the window; tried again when it takes presents
+	}
+	sys->render_diag_pipe_flat_present.fetch_add(1, std::memory_order_relaxed);
+	if (f->presented_seq == 0) {
+		U_LOG_W(
+		    "[pipeline] app window %p does not hold the panel: flat repaint started across the "
+		    "output-device split (view %ux%u, window %ux%u) (#3200)",
+		    (void *)c->render.hwnd, slot_w, slot_h, bb_w, bb_h);
+	}
+	f->presented_seq = s.landed_seq;
+	f->presented_chain_gen = c->render.chain_gen;
+	f->presented_w = bb_w;
+	f->presented_h = bb_h;
+}
+
 /*!
  * #964 (D-3): non-focused APP_HWND presenters get a FLAT 2D present — view 0
  * of their atlas, no DP. Their windows are then neither frozen (stale pixels
@@ -16087,30 +16328,16 @@ pipeline_flat_present(struct d3d11_service_system *sys, struct d3d11_service_com
 	}
 
 	/*
-	 * #918 — SKIPPED under the split (supervisor ruling).
-	 *
-	 * The courtesy repaint is a single `CopySubresourceRegion` from the client's
-	 * APP-DEVICE atlas into its OUT-DEVICE back buffer. That is a cross-device
-	 * copy, which D3D11 does not perform and does not report: the window would
-	 * go black rather than stale. Serving it properly means a second bridge
-	 * stream per unfocused client — real transport cost for a window nobody is
-	 * looking at — and the panel-loss rule already minimizes these windows
-	 * (`pipeline_park_app_hwnd`), so the case is rare by construction. Counted
-	 * so "rare" stays a measurement rather than an assumption; one WARN names
-	 * the trade-off once per process.
+	 * Under the split the atlas is on the app device and the back buffer on the
+	 * output device. A `CopySubresourceRegion` between them is a cross-device
+	 * copy, which D3D11 neither performs nor reports, so the picture crosses on a
+	 * bridge first (#3200).
 	 *
 	 * #3118: a presenter on the render device has its atlas and its back buffer
-	 * on one device, so it keeps the repaint, as with the split off.
+	 * on one device, so it is repainted below, as with the split off.
 	 */
 	if (svc_client_split(sys, c, PRESENTER_APP_HWND)) {
-		sys->render_diag_flat_skip_split.fetch_add(1, std::memory_order_relaxed);
-		static std::atomic<bool> s_logged{false};
-		bool expected = false;
-		if (s_logged.compare_exchange_strong(expected, true)) {
-			U_LOG_W(
-			    "[pipeline] unfocused app-HWND flat repaints are skipped while the output-device split "
-			    "is active — those windows are parked anyway (#918; see [RENDER] flat_skip_split)");
-		}
+		pipeline_flat_present_split(sys, c);
 		return;
 	}
 
@@ -27745,6 +27972,240 @@ svc_client_follow_window_screen(struct d3d11_service_system *sys, struct d3d11_s
 	}
 }
 
+//! #3200: destroy a stream that the render thread can no longer reach. Waits for
+//! the bridge's watchdog and copies; never under render_mutex.
+static void
+svc_flat_stream_destroy(struct svc_flat_stream **st_ptr)
+{
+	struct svc_flat_stream *st = *st_ptr;
+	if (st == nullptr) {
+		return;
+	}
+	*st_ptr = nullptr;
+	if (st->xb != nullptr) {
+		comp_xbridge_destroy(&st->xb);
+	}
+	comp_d3d11_outcomp_destroy(&st->oc);
+	delete st;
+}
+
+/*!
+ * #3200: make a stream for views up to @p w x @p h. Everything is allocated here,
+ * at that size, so that the render thread never allocates.
+ */
+static struct svc_flat_stream *
+svc_flat_stream_create(struct d3d11_service_system *sys, uint32_t w, uint32_t h, const char **out_reason)
+{
+	auto adapter_of = [](ID3D11Device *dev) {
+		wil::com_ptr<IDXGIDevice> dxgi_dev;
+		wil::com_ptr<IDXGIAdapter> adapter;
+		if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(dxgi_dev.put())))) {
+			(void)dxgi_dev->GetAdapter(adapter.put());
+		}
+		return adapter;
+	};
+	wil::com_ptr<IDXGIAdapter> app_adapter = adapter_of(sys->device.get());
+	wil::com_ptr<IDXGIAdapter> out_adapter = adapter_of(sys->out_dev);
+	if (!app_adapter || !out_adapter) {
+		*out_reason = "no DXGI adapter";
+		return nullptr;
+	}
+
+	struct svc_flat_stream *st = new svc_flat_stream();
+	st->max_w = w;
+	st->max_h = h;
+
+	struct comp_xbridge_info xbi = {};
+	xbi.app_device = sys->device.get();
+	xbi.app_context = sys->context.get();
+	xbi.app_adapter = app_adapter.get();
+	xbi.out_device = sys->out_dev;
+	xbi.out_context = sys->out_ctx;
+	xbi.out_adapter = out_adapter.get();
+	xbi.max_width = w;
+	xbi.max_height = h;
+
+	const char *xb_reason = nullptr;
+	if (comp_xbridge_create(&xbi, &st->xb, &xb_reason) != XRT_SUCCESS) {
+		st->xb = nullptr;
+		*out_reason = xb_reason != nullptr ? xb_reason : "bridge";
+	} else if (!comp_xbridge_force_staged_ingress(st->xb)) {
+		// Staged, so that the client's next frame may overwrite its atlas at once:
+		// only the focused client's writes wait for the producer's copy.
+		*out_reason = "staged ingress ring unavailable";
+	} else if (!comp_xbridge_alloc_worstcase_egress(st->xb)) {
+		*out_reason = "egress share failed";
+	} else if (comp_d3d11_outcomp_create(sys->out_dev, sys->out_ctx, &st->oc) != XRT_SUCCESS) {
+		st->oc = nullptr;
+		*out_reason = "scaler";
+	} else if (!comp_d3d11_outcomp_prepare_blit(st->oc)) {
+		*out_reason = "scaler shaders";
+	} else {
+		return st;
+	}
+	svc_flat_stream_destroy(&st);
+	return nullptr;
+}
+
+//! #3200: the worker's body.
+static void *
+svc_flat_split_job_run(void *arg)
+{
+	struct svc_flat_split *f = static_cast<struct svc_flat_split *>(arg);
+	svc_flat_stream_destroy(&f->job.retire);
+	u_window_visibility_destroy(&f->job.retire_vis);
+	if (f->job.build_w != 0) {
+		f->job.built = svc_flat_stream_create(f->job.sys, f->job.build_w, f->job.build_h, &f->job.fail_reason);
+	}
+	f->job.done.store(true, std::memory_order_release);
+	return nullptr;
+}
+
+//! #3200: start the worker on what is waiting to be destroyed, and on a new
+//! stream when @p build_w is not 0. No job is running.
+static void
+svc_flat_split_job_start(struct d3d11_service_system *sys, struct svc_flat_split *f, uint32_t build_w, uint32_t build_h)
+{
+	f->job.done.store(false, std::memory_order_relaxed);
+	f->job.sys = sys;
+	f->job.retire = f->old_stream;
+	f->job.retire_vis = f->old_vis;
+	f->job.build_w = build_w;
+	f->job.build_h = build_h;
+	f->job.built = nullptr;
+	f->job.fail_reason = nullptr;
+	f->old_stream = nullptr;
+	f->old_vis = nullptr;
+	f->job.thread = std::thread([f]() { (void)u_crash_guard_run("flat-stream", svc_flat_split_job_run, f); });
+}
+
+//! #3200: take the stream (and with @p with_vis the tracker) away from the render thread.
+static void
+svc_flat_split_detach(struct d3d11_service_system *sys, struct svc_flat_split *f, bool with_vis)
+{
+	render_mutex_fair_lock lock(sys);
+	f->old_stream = f->stream;
+	f->stream = nullptr;
+	if (with_vis) {
+		f->old_vis = f->vis;
+		f->vis = nullptr;
+	}
+}
+
+/*!
+ * #3200: make, replace and drop the stream of an app window that does not hold
+ * the panel. Per commit, on the client's IPC thread; one atomic load for a client
+ * that never needed one. render_mutex is taken only to swap pointers.
+ */
+static void
+svc_flat_split_maintain(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+{
+	struct svc_flat_split *f = &c->flat_split;
+	const int64_t wanted_ns = f->wanted_ns.load(std::memory_order_relaxed);
+	if (wanted_ns == 0) {
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+
+	if (f->job.thread.joinable()) {
+		if (!f->job.done.load(std::memory_order_acquire)) {
+			return;
+		}
+		f->job.thread.join();
+		if (f->job.built != nullptr) {
+			render_mutex_fair_lock lock(sys);
+			f->old_stream = f->stream;
+			f->stream = f->job.built;
+			f->job.built = nullptr;
+			// The new bridge counts from the start, and holds no picture yet.
+			f->seq = 0;
+			f->first_seq = 0;
+			f->last_submit_ns = 0;
+			f->build_failures = 0;
+			f->build_not_before_ns = now_ns + 1000LL * 1000000LL;
+		} else if (f->job.build_w != 0) {
+			f->build_failures++;
+			const bool give_up = f->build_failures >= 3;
+			f->build_not_before_ns = give_up ? INT64_MAX : now_ns + 10LL * 1000LL * 1000000LL;
+			U_LOG_W("[pipeline] app window %p: no stream for its flat repaint (%s)%s (#3200)",
+			        (void *)c->render.hwnd, f->job.fail_reason != nullptr ? f->job.fail_reason : "unknown",
+			        give_up ? " — not tried again, the window keeps its last frame" : "");
+		}
+	}
+	if (f->old_stream != nullptr || f->old_vis != nullptr) {
+		svc_flat_split_job_start(sys, f, 0, 0);
+		return;
+	}
+	if (service_device_removed(sys)) {
+		return;
+	}
+
+	if (!comp_flat_stream_wanted(wanted_ns, now_ns)) {
+		f->vis_tried = false;
+		f->hidden_since_ns = 0;
+		if (f->stream != nullptr || f->vis != nullptr) {
+			svc_flat_split_detach(sys, f, /*with_vis*/ true);
+			svc_flat_split_job_start(sys, f, 0, 0);
+		}
+		return;
+	}
+
+	if (!f->vis_tried) {
+		f->vis_tried = true;
+		// No panel name: judged over the whole window, on every screen it covers.
+		struct u_window_visibility *vis =
+		    u_window_visibility_create(c->render.hwnd, nullptr, "service flat repaint", nullptr, nullptr);
+		if (vis != nullptr) {
+			render_mutex_fair_lock lock(sys);
+			f->vis = vis;
+		}
+	}
+	if (!u_window_visibility_hidden(f->vis)) {
+		f->hidden_since_ns = 0;
+	} else if (f->hidden_since_ns == 0) {
+		f->hidden_since_ns = now_ns;
+	}
+
+	const uint64_t need = f->need_dims.load(std::memory_order_relaxed);
+	const uint32_t need_w = (uint32_t)(need >> 32);
+	const uint32_t need_h = (uint32_t)need;
+	struct comp_flat_stream_state s = {};
+	s.have = f->stream != nullptr;
+	s.fits = s.have && need_w <= f->stream->max_w && need_h <= f->stream->max_h;
+	s.wanted_ns = wanted_ns;
+	s.hidden_since_ns = f->hidden_since_ns;
+	s.build_not_before_ns = f->build_not_before_ns;
+	switch (comp_flat_stream_decide(&s, now_ns)) {
+	case COMP_FLAT_STREAM_KEEP: break;
+	case COMP_FLAT_STREAM_BUILD:
+		// Rounded up, so that a few pixels more do not need another one.
+		svc_flat_split_job_start(sys, f, (need_w + 255u) & ~255u, (need_h + 255u) & ~255u);
+		break;
+	case COMP_FLAT_STREAM_DROP:
+		svc_flat_split_detach(sys, f, /*with_vis*/ false);
+		svc_flat_split_job_start(sys, f, 0, 0);
+		break;
+	}
+}
+
+/*!
+ * #3200: the client goes. It has left the slot table, so the render thread is out
+ * of its flat repaint for good; the caller does not hold render_mutex.
+ */
+static void
+svc_flat_split_fini(struct d3d11_service_compositor *c)
+{
+	struct svc_flat_split *f = &c->flat_split;
+	if (f->job.thread.joinable()) {
+		f->job.thread.join();
+	}
+	svc_flat_stream_destroy(&f->job.built);
+	svc_flat_stream_destroy(&f->old_stream);
+	svc_flat_stream_destroy(&f->stream);
+	u_window_visibility_destroy(&f->old_vis);
+	u_window_visibility_destroy(&f->vis);
+}
+
 static xrt_result_t
 compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
 {
@@ -27988,6 +28449,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	 */
 	if (pipeline_always_on(sys)) {
 		svc_client_follow_window_screen(sys, c);
+		svc_flat_split_maintain(sys, c); // #3200
 	}
 	const bool chain_device_stale = c->render.hwnd != nullptr && c->render.swap_chain &&
 	                                c->presenter == PRESENTER_APP_HWND && pipeline_always_on(sys) &&
@@ -31221,6 +31683,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 			std::lock_guard<std::mutex> lk(c->seg_mutex);
 			c->pipe_seg_content = c->seg_content_painted;
 		}
+		if (content_dims_painted) {
+			c->flat_split.paint_seq.fetch_add(1, std::memory_order_release); // #3200
+		}
 
 		// ADR-061: the atlas is final. Not on a zero-copy frame, which never wrote
 		// it (the first commit after an attach can still be one).
@@ -32606,6 +33071,7 @@ compositor_destroy(struct xrt_compositor *xc)
 		svc_seg_release(c);
 		weave_seg_release(c); // #1884: the present-owner's weave segment DPs
 	}
+	svc_flat_split_fini(c); // #3200: may wait for a copy queue, so with no lock held
 	free(c->seg_screens);
 	c->seg_screens = nullptr;
 	free(c->seg_sys_info);

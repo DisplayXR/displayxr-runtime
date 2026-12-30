@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 94 levers: 73 Tier 1 (next launch), 21 Tier 2 (service-scoped).
+ * 95 levers: 74 Tier 1 (next launch), 21 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -78,6 +78,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_PRESENT_OPAQUE", 1, "App", "off", "Opaque flip chain instead of the composed chain."},
 	{"DXR_SERVICE_FOLLOW_WINDOW_SCREEN", 1, "Svc", "on (a false spelling kills)", "#3118: under the output-device split, an app window whose screen the RENDER adapter scans out has its swapchain and weaver on the render device, at create and after a move (500 ms dwell; presenter..."},
 	{"DXR_SPLIT_D3D12_HYBRID_REROUTE", 1, "App", "on on a cross-adapter box (a false spelling kills; DXR_HUB=0 also kills it when this is unset)", "#2375: hybrid d3d12 sessions weave through the D3D11 hub by default, with legs still open (single-dGPU #2371, Unreal, 2D-to-3D and view-count keys, eye-tracking change)."},
+	{"DXR_SPLIT_FLAT_REPAINT", 1, "Svc", "on (0 kills)", "#3200: under the output-device split, a visible app window that does not hold the panel keeps showing view 0 of its live content, flat, on a cross-adapter bridge of its own (at most about 30..."},
 	{"DXR_SPLIT_INGRESS", 1, "App", "adaptive", "adaptive reads a still source in place; staged pins the PR 3-5 per-frame copy."},
 	{"DXR_STEREO_CAMERA", 1, "Svc", "on", "ADR-043 admin/dev kill switch: 0 = the service enumerates zero stereo cameras (indistinguishable from \"none\", on purpose) and every start returns XR_ERROR_STEREO_CAMERA_DISABLED_DXR."},
 	{"DXR_STEREO_CAMERA_D3D11", 1, "Svc", "off", "XR_DXR_stereo_camera spec v10: 1 = a camera advertises XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_BIT_DXR and a D3D11_TEXTURE stream gets its frames in shared D3D11 textures on the client's adapter."},
