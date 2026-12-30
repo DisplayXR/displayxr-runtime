@@ -352,7 +352,7 @@ struct comp_d3d11_window
 };
 
 // Forward declarations
-static void set_fullscreen(HWND hWnd, bool fullscreen);
+static void set_fullscreen(HWND hWnd, bool fullscreen, bool show = true);
 
 // Custom message IDs (posted to window thread from compositor thread)
 #define WM_WORKSPACE_SET_FOREGROUND (WM_USER + 100)
@@ -610,7 +610,7 @@ kb_reset(struct comp_d3d11_window *w)
  * Set window fullscreen state.
  */
 static void
-set_fullscreen(HWND hWnd, bool fullscreen)
+set_fullscreen(HWND hWnd, bool fullscreen, bool show)
 {
 	static int windowPrevX = 0;
 	static int windowPrevY = 0;
@@ -637,9 +637,14 @@ set_fullscreen(HWND hWnd, bool fullscreen)
 		// worked, which is what made this look like a wndproc problem). Neither
 		// bit draws anything without WS_CAPTION, so the window stays borderless.
 		SetWindowLong(hWnd, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_SYSMENU | WS_MINIMIZEBOX);
+		// A window that is created hidden (#964 start_hidden) gets its geometry
+		// only: showing it here activated it for a moment, and when it was
+		// hidden again Windows gave the foreground to the next window in the
+		// z-order, an app the user had not touched.
 		SetWindowPos(hWnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
 		             mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-		             SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+		             SWP_NOOWNERZORDER | SWP_FRAMECHANGED |
+		                 (show ? SWP_SHOWWINDOW : (SWP_NOACTIVATE | SWP_NOZORDER)));
 	} else {
 		MONITORINFO mi = {sizeof(mi)};
 		UINT flags = SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
@@ -1816,16 +1821,17 @@ window_thread_body(struct comp_d3d11_window *w)
 		bool start_fullscreen = !debug_get_bool_option_start_windowed();
 		if (start_fullscreen) {
 			InterlockedExchange(&w->is_fullscreen, TRUE);
-			set_fullscreen(hwnd, true);
+			set_fullscreen(hwnd, true, /*show=*/!w->start_hidden);
 		}
 
 		if (w->start_hidden) {
 			// #964: geometry is set (client rect is native-res, which is
 			// what the DP and the swap chain are sized against), but the
 			// window stays off-screen until it becomes the active
-			// presenter. set_fullscreen's SWP_SHOWWINDOW ran above; this
-			// undoes it before the message loop starts pumping, so the
-			// window is never composited.
+			// presenter. set_fullscreen did not show or activate it above
+			// (a brief activation handed the foreground to another app's
+			// window when it was hidden again); this keeps it hidden in
+			// the start-windowed case too.
 			ShowWindow(hwnd, SW_HIDE);
 		} else {
 			ShowWindow(hwnd, SW_SHOW);
