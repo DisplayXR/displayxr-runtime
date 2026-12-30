@@ -6200,6 +6200,11 @@ vk_linux_apply_not_1to1(struct comp_vk_native_compositor *c, bool not_1to1)
 	}
 	c->linux_surface_not_1to1 = not_1to1;
 	vk_linux_apply_hold(c);
+	if (c->target != NULL) {
+		// The weave mode flips and the desktop reconfigures: feedback pacing
+		// must not judge slips across it.
+		comp_vk_native_target_note_surface_change(c->target);
+	}
 }
 
 /*!
@@ -19727,6 +19732,10 @@ comp_vk_native_compositor_set_wayland_surface_geometry(struct xrt_compositor *xc
 	c->wl_declared_height = height;
 	if (refresh_mhz > 0) {
 		c->wayland_handle.refresh_mhz = refresh_mhz;
+	}
+	if (changed && c->target != NULL) {
+		// A configure (resize / fullscreen toggle): feedback pacing settles.
+		comp_vk_native_target_note_surface_change(c->target);
 	}
 	os_mutex_unlock(&c->mutex);
 

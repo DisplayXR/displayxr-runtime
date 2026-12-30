@@ -965,6 +965,8 @@ struct comp_vk_native_target
 	//! When the last paced APP frame's wait returned (the doubled-frame test).
 	uint64_t fb_pace_last_ns;
 	uint32_t fb_pace_suspend_logs;
+	//! The compositor reported a surface change (comp_vk_native_target_note_surface_change).
+	bool fb_pace_settle_pending;
 	//! The swapchain's real image count has been logged (queue depth).
 	bool swapchain_depth_logged;
 
@@ -1550,6 +1552,11 @@ create_swapchain(struct comp_vk_native_target *target)
 	// not this swapchain: kept across a recreate, reset on a period change.)
 #endif
 #ifdef XRT_OS_LINUX_DESKTOP
+	// A new swapchain: what feedback pacing learned described the old one.
+	if (target->fb_pace_inited) {
+		comp_fb_pace_surface_changed(&target->fb_pace, os_monotonic_get_ns());
+	}
+	target->fb_pace_last_ns = 0;
 	const bool min_images = dxr_vk_min_images_linux();
 	if (min_images) {
 		image_count = caps.minImageCount;
@@ -5177,6 +5184,18 @@ comp_vk_native_target_mark_wait_frame(struct comp_vk_native_target *target)
 }
 
 void
+comp_vk_native_target_note_surface_change(struct comp_vk_native_target *target)
+{
+#ifdef XRT_OS_LINUX_DESKTOP
+	if (target != NULL) {
+		target->fb_pace_settle_pending = true;
+	}
+#else
+	(void)target;
+#endif
+}
+
+void
 comp_vk_native_target_note_predicted_display(struct comp_vk_native_target *target, int64_t display_ns)
 {
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -5612,52 +5631,59 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 		} else {
 			if (!target->fb_pace_inited) {
 				target->fb_pace_inited = true;
-				comp_fb_pace_init(&target->fb_pace, dxr_late_weave_linux_pace_latency(),
-				                  dxr_late_weave_autobackoff());
+				comp_fb_pace_init_feedback(&target->fb_pace, dxr_late_weave_linux_pace_latency(),
+				                           dxr_late_weave_autobackoff(), os_monotonic_get_ns());
+			}
+			// A surface change the compositor reported since the last frame
+			// (NOT_1TO1 / surface geometry): settle before judging anything.
+			if (target->fb_pace_settle_pending) {
+				target->fb_pace_settle_pending = false;
+				comp_fb_pace_settle(&target->fb_pace, os_monotonic_get_ns());
+			}
+			// Suspended (the surface stopped being presented): resume as soon
+			// as the desktop presents frames of this surface again, judged on
+			// the feeder's presented count, not on our newest commit.
+			if (!comp_fb_pace_blocking(&target->fb_pace) && !target->fb_pace.off) {
+				target_feed_present_feedback(target);
+				if (comp_fb_pace_try_resume(&target->fb_pace, target->pf_state.accepted,
+				                            os_monotonic_get_ns()) &&
+				    target->fb_pace_suspend_logs < 6) {
+					target->fb_pace_suspend_logs++;
+					U_LOG_W(
+					    "#902: feedback pacing resumed at latency %d — the desktop presents this "
+					    "surface "
+					    "again (%d frames since the suspension); 1 s settle",
+					    comp_fb_pace_effective(&target->fb_pace), COMP_FB_PACE_RESUME_PRESENTS);
+				}
 			}
 			const uint64_t wait_seq = comp_fb_pace_wait_target(&target->fb_pace, target->pf_seq);
 			have_fb_pacing = !target->fb_pace.off;
-			if (wait_seq != 0) {
+			if (wait_seq != 0 && comp_fb_pace_blocking(&target->fb_pace)) {
 				const uint64_t period_ns = target->vblank_grid.period_ns;
-				// A surface that stopped being presented (hidden, minimised)
-				// is polled, not waited on: it must never cost a hidden window
-				// 1.5 periods per frame.
-				const bool blocking = comp_fb_pace_blocking(&target->fb_pace);
 				const uint64_t t0 = os_monotonic_get_ns();
 				const bool ok = comp_vk_native_present_feedback_wait(
-				    target->present_fb, wait_seq,
-				    blocking ? comp_fb_pace_timeout_ns(period_ns) : 200ULL * 1000);
+				    target->present_fb, wait_seq, comp_fb_pace_timeout_ns(period_ns));
 				const uint64_t t1 = os_monotonic_get_ns();
-				const int from = target->fb_pace.depth;
-				enum comp_fb_pace_event e = COMP_FB_PACE_NONE;
-				if (blocking || ok) {
-					// The interval between paced APP frames is the doubled-frame
-					// test; a repaint is not judged on it.
-					const uint64_t interval = (!is_repaint && target->fb_pace_last_ns != 0)
-					                              ? t1 - target->fb_pace_last_ns
-					                              : 0;
-					e = comp_fb_pace_on_frame(&target->fb_pace, ok, interval, period_ns, t1 - t0,
-					                          t1);
-				}
+				const int from = comp_fb_pace_effective(&target->fb_pace);
+				// The interval between paced APP frames is the doubled-frame
+				// test; a repaint is not judged on it.
+				const uint64_t interval =
+				    (!is_repaint && target->fb_pace_last_ns != 0) ? t1 - target->fb_pace_last_ns : 0;
+				const enum comp_fb_pace_event e = comp_fb_pace_on_frame(
+				    &target->fb_pace, ok, interval, period_ns, t1 - t0, t1, target->pf_state.accepted);
 				if (!is_repaint) {
 					target->fb_pace_last_ns = t1;
 				}
-				const bool now_blocking = comp_fb_pace_blocking(&target->fb_pace);
-				if (now_blocking != blocking && target->fb_pace_suspend_logs < 6) {
+				if (!comp_fb_pace_blocking(&target->fb_pace) && !target->fb_pace.off &&
+				    target->fb_pace_suspend_logs < 6) {
 					target->fb_pace_suspend_logs++;
-					if (now_blocking) {
-						U_LOG_W(
-						    "#902: feedback pacing resumed — this surface's feedback is "
-						    "arriving again");
-					} else {
-						U_LOG_W(
-						    "#902: feedback pacing suspended — %u waits in a row timed out "
-						    "after feedback "
-						    "had arrived (surface hidden or not presented); polling, not "
-						    "waiting, until it "
-						    "returns",
-						    (unsigned)COMP_FB_PACE_STALLED);
-					}
+					U_LOG_W(
+					    "#902: feedback pacing suspended — %u waits in a row timed out after "
+					    "feedback had "
+					    "arrived, outside a settle (surface hidden or not presented); not waiting "
+					    "until "
+					    "the desktop presents it again",
+					    (unsigned)COMP_FB_PACE_STALLED);
 				}
 				if (ok && !target->fb_pace_logged) {
 					target->fb_pace_logged = true;
@@ -5670,11 +5696,14 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 					          "off");
 				}
 				if (e == COMP_FB_PACE_DEEPER || e == COMP_FB_PACE_SHALLOWER) {
-					U_LOG_W("#902: feedback pacing latency %d -> %d (%s)", from,
-					        target->fb_pace.depth,
-					        e == COMP_FB_PACE_DEEPER
-					            ? "slip-rate escalation: timeouts or vsync-doubled frames"
-					            : "return probe");
+					U_LOG_W(
+					    "#902: feedback pacing latency %d -> %d (%s; next return probe after %.0f "
+					    "s clean)",
+					    from, comp_fb_pace_effective(&target->fb_pace),
+					    e == COMP_FB_PACE_DEEPER ? "slip-rate escalation: timeouts or "
+					                               "vsync-doubled frames over two windows"
+					                             : "return probe",
+					    target->fb_pace.dwell_ns / 1e9);
 				} else if (e == COMP_FB_PACE_OFF) {
 					U_LOG_W("#902: feedback pacing OFF for this session — no wp_presentation feedback "
 					        "arrived within 1.5 periods, 3 times in a row, before any did");

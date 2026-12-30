@@ -313,6 +313,15 @@ void
 comp_vk_native_target_note_predicted_display(struct comp_vk_native_target *target, int64_t display_ns);
 
 /*!
+ * The compositor saw the surface change under the swapchain (a 1:1 / NOT_1TO1
+ * transition, new surface geometry): desktop-Linux feedback pacing settles for
+ * a second before judging slips again. Consumed on the next weave. A no-op
+ * elsewhere.
+ */
+void
+comp_vk_native_target_note_surface_change(struct comp_vk_native_target *target);
+
+/*!
  * Seed the panel period used by the #867 lookahead estimate.
  */
 void
