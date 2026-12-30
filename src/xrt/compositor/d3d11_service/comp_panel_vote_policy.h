@@ -51,11 +51,13 @@ struct comp_panel_vote_state
 	bool wish_standing;
 	//! The standing wish certainly asks for no 3D (@ref comp_panel_vote_wish_is_flat).
 	bool wish_flat;
-	//! Its last weave submit, 0 = never. With window objects: the latest of its windows.
+	//! Its last weave submit, 0 = never. With window objects: the latest of its
+	//! windows, closed ones included.
 	int64_t last_submit_ns;
 	//! It weaves window objects (XR_DXR_weave v27), each on a display processor of
 	//! its own. It never weaves on the panel's, so having none of its own now means
-	//! that they were given back (weave-idle), or that the next is being made.
+	//! that they were given back (weave-idle), that its last window was closed, or
+	//! that the next is being made.
 	bool window_objects;
 };
 

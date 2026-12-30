@@ -2082,6 +2082,9 @@ struct d3d11_service_compositor
 	//! session's lens calls: the oldest live window object that has one. 0
 	//! without window objects. Written under render_mutex.
 	std::atomic<uint32_t> weave_carrier{0};
+	//! ADR-067: the latest submit of a window object that is gone, 0 = none
+	//! (svc_client_last_submit_ns). Under render_mutex.
+	int64_t weave_closed_last_submit_ns{0};
 	//! ADR-067: slot of the window whose display processor answers for the
 	//! session's viewer (svc_win_eye_lead). 0 = none picked. Under render_mutex.
 	uint32_t weave_eye_lead{0};
@@ -2464,6 +2467,35 @@ static inline bool
 svc_win_is_object(const struct d3d11_service_compositor *c, const struct svc_weave_window *ww)
 {
 	return ww != &c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT];
+}
+
+/*!
+ * ADR-067: does client @p c, which uses window objects, have no window left?
+ * It is still connected and may hold the panel, with nothing on it. Caller
+ * holds render_mutex.
+ */
+static inline bool
+svc_client_all_windows_closed(const struct d3d11_service_compositor *c)
+{
+	return comp_weave_window_table_all_closed(&c->weave_tab) &&
+	       c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT].weave_hwnd == nullptr;
+}
+
+/*!
+ * ADR-067: the latest weave submit of client @p c in any of its windows,
+ * closed ones included; 0 = never. Caller holds render_mutex.
+ */
+static inline int64_t
+svc_client_last_submit_ns(const struct d3d11_service_compositor *c)
+{
+	int64_t last_ns = c->weave_closed_last_submit_ns;
+	for (uint32_t i = 0; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (svc_win_slot_used(c, i)) {
+			const int64_t ns = c->weave_win[i].weave_last_submit_ns.load(std::memory_order_acquire);
+			last_ns = ns > last_ns ? ns : last_ns;
+		}
+	}
+	return last_ns;
 }
 
 /*
@@ -14748,13 +14780,7 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 	const int64_t grace_ns = dxr_weave_idle_ns();
 	// ADR-067 R3: the client is idle when none of its windows was submitted for
 	// the idle time; one window for a session without window objects.
-	int64_t last_ns = 0;
-	for (uint32_t i = 0; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
-		if (svc_win_slot_used(fc, i)) {
-			const int64_t ns = fc->weave_win[i].weave_last_submit_ns.load(std::memory_order_acquire);
-			last_ns = ns > last_ns ? ns : last_ns;
-		}
-	}
+	const int64_t last_ns = svc_client_last_submit_ns(fc);
 	struct svc_weave_window *iw = svc_win_idle(fc);
 	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	// A workspace controller owns the panel; a client that has never woven has
@@ -18239,17 +18265,11 @@ pipeline_panel_vote_tick(struct d3d11_service_system *sys,
 		    st.has_own_dp && service_dp_accepts_zone_mask(own) && !holder->zone_mask_dp_rejected;
 		st.wish_standing = holder->zone_published;
 		st.wish_flat = holder->wish_flat;
-		st.last_submit_ns = svc_win_lead(holder)->weave_last_submit_ns.load(std::memory_order_acquire);
-		// ADR-067: the lead may be a window that was never submitted, or the
-		// implicit one, once the display processors are given back.
-		st.window_objects = comp_weave_window_table_uses_objects(&holder->weave_tab);
-		for (uint32_t i = 0; st.window_objects && i < COMP_WEAVE_WINDOW_SLOTS; i++) {
-			if (svc_win_slot_used(holder, i)) {
-				const int64_t ns =
-				    holder->weave_win[i].weave_last_submit_ns.load(std::memory_order_acquire);
-				st.last_submit_ns = ns > st.last_submit_ns ? ns : st.last_submit_ns;
-			}
-		}
+		// ADR-067: any window counts. The lead may be one that was never
+		// submitted, or the implicit one, once every window is closed.
+		st.last_submit_ns = svc_client_last_submit_ns(holder);
+		st.window_objects =
+		    comp_weave_window_table_uses_objects(&holder->weave_tab) || svc_client_all_windows_closed(holder);
 	}
 	const bool yield = comp_panel_vote_must_yield(&st, (int64_t)os_monotonic_get_ns());
 	struct xrt_display_processor_d3d11 *dp = mc->display_processor;
@@ -18629,6 +18649,9 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		break;
 	default: break;
 	}
+	// ADR-067: a present-owner that closed its last window still holds the panel,
+	// but shows nothing on it.
+	const bool windowless = kind == PRESENTER_SELF && present_hwnd == nullptr && svc_client_all_windows_closed(fc);
 	if (present_hwnd == nullptr || (kind != PRESENTER_SELF && present_rtv == nullptr)) {
 		kind = PRESENTER_NONE;
 	}
@@ -18647,7 +18670,8 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	}
 
 	// #3105: a flat present-owner must not be seen through a lens the panel DP holds.
-	pipeline_panel_vote_tick(sys, mc, kind == PRESENTER_SELF ? fc : nullptr);
+	// ADR-067: the same when its last window was closed: the lens must not stay on.
+	pipeline_panel_vote_tick(sys, mc, kind == PRESENTER_SELF || windowless ? fc : nullptr);
 
 	// #3134: nor the primary screen's lens be held by a window on another screen.
 	pipeline_primary_lens_tick(sys, mc, kind != PRESENTER_NONE ? fc : nullptr);
@@ -18691,6 +18715,11 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		// Nothing presenting yet (no client, or none past its first frame).
 		// The panel keeps whatever it last showed; nothing to weave.
 		svc_pace_publish(&mc->app_pace, 0, nullptr); // #964: no app chain to pace on
+		if (windowless) {
+			// ADR-067: the panel DP and its camera are given back as for a page
+			// that stopped weaving; the next window's first submit brings them back.
+			(void)pipeline_weave_idle_release_if_due(sys, mc, fc);
+		}
 		return;
 	}
 
@@ -37250,6 +37279,10 @@ svc_window_object_release(struct d3d11_service_compositor *c, uint32_t slot)
 {
 	struct svc_weave_window *ww = &c->weave_win[slot];
 	svc_object_hwnd_note(ww->weave_hwnd, /*live*/ false);
+	const int64_t last_ns = ww->weave_last_submit_ns.load(std::memory_order_acquire);
+	if (last_ns > c->weave_closed_last_submit_ns) {
+		c->weave_closed_last_submit_ns = last_ns; // it still counts when no window is left
+	}
 	if (c->sys != nullptr && ww->obj_owner != 0) {
 		// ADR-067 R4: out of every screen's mask, and what it covered is seen again.
 		u_wdw_window_remove(c->sys->weave_desk.load(std::memory_order_acquire), ww->obj_owner);
