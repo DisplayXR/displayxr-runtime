@@ -2837,7 +2837,9 @@ run_windows(Vk &vk,
 		LOG("windows: both windows empty -> %d hardware-state event(s), last %s "
 		    "(%s)",
 		    n, last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
-		    ok ? "one 2D event for the session, OK" : "WRONG");
+		    ok ? "one 2D event for the session, OK"
+		       : "WRONG; on a real display processor this needs the display processor to act on the mask "
+		         "content, an all-zero mask = no 3D area (plug-in PR pending)");
 		pass = pass && ok;
 		ok = windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
 		     windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s1) &&

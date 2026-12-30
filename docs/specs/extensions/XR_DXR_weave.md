@@ -1540,6 +1540,13 @@ several threads; the runtime runs them one at a time.
 
 **What differs on desktop Linux** (the service weave engine):
 
+- *No 3D area is a declaration too.* While no window object on a screen has a visible 3D area
+  (all `FLAT_EMPTY`, hidden or held), the runtime hands the display processor an **all-zero**
+  mask, with a new generation, and also when the screen starts with zero areas. An empty mask
+  means "no 3D area"; a clear of the mask means "back to the display mode" and is sent only to a
+  display-processor instance that no longer writes the screen's mask (after the new writer has
+  it) and at teardown. What the panel does with an empty mask is the display processor's
+  decision.
 - *A window that is gone* is never reported: no `FLAT_GONE` (see the state table). An X11 window
   that closes keeps the object; its submits report what the desktop shell says of it, and the app
   destroys the object.

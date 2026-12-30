@@ -4462,9 +4462,14 @@ weave_run_frame(struct vk_bundle *vk,
  * processor's business: nothing here switches a lens, and nothing here reduces
  * the mask to a yes / no for a display processor that takes one.
  *
+ * "None" is a declaration too: while no window has a visible 3D area, the
+ * carrier publishes an ALL-ZERO mask (a new generation, also on a screen that
+ * starts empty). A clear means "back to the display mode", never "no 3D area".
+ *
  * ONE writer per screen: the carrier, the oldest live window whose display
  * processor takes a mask. Every other window's instance is given no mask, and
- * one that held it (the carrier before) has it cleared. A window reports at
+ * one that held it (the carrier before) has it cleared once the new carrier
+ * holds it (make before break), or at teardown. A window reports at
  * its own submits, on its client's thread; the carrier's instance is then
  * brought up to date from that thread when the carrier's lock is free, and
  * from the carrier's own thread at its next submit when it is not. So a mask
@@ -4668,8 +4673,41 @@ weave_mask_dp_takes_mask(struct xrt_display_processor *dp)
 }
 
 /*!
+ * The screen's carrier holds a mask now, or no window there could take one
+ * (none elected, gone, no display processor yet): a former carrier may then
+ * clear without leaving the panel with no mask in between. g_wmask.lock held;
+ * the mask fields are only written under it.
+ */
+static bool
+weave_mask_carrier_holds_locked(const struct u_wsm_screen *s)
+{
+	if (s->carrier == 0) {
+		return true;
+	}
+	for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES; i++) {
+		if (g_wmask.states[i].owner != s->carrier) {
+			continue;
+		}
+		const struct multi_weave_linux *c = g_wmask.states[i].w;
+		if (c == NULL || c->dp == NULL || !c->engine_initialized || !weave_mask_dp_takes_mask(c->dp)) {
+			return true;
+		}
+		// Held, or this generation was tried and refused (waiting would then
+		// keep the old instance's mask for good).
+		return c->mask_published || c->mask_published_seq == s->seq;
+	}
+	return true;
+}
+
+/*!
  * Bring ONE window's display processor up to date with the screen's mask.
  * g_wmask.lock and @p w's lock are held; @p w may be another client's window.
+ *
+ * The carrier publishes every generation of the mask, an all-zero one too: an
+ * empty mask is the true "no 3D area on this screen", and the display
+ * processor alone decides what the panel does with it. A clear means "back to
+ * the display mode" and goes only to an instance that is no longer the carrier
+ * (after the carrier holds the mask) and at teardown (weave_mask_report).
  */
 static void
 weave_mask_sync_locked(struct vk_bundle *vk, struct multi_weave_linux *w, const struct u_weave_panel_frame *panel)
@@ -4693,41 +4731,58 @@ weave_mask_sync_locked(struct vk_bundle *vk, struct multi_weave_linux *w, const 
 		}
 		return;
 	}
-	if (s->carrier != w->win_order || !s->any || s->mask == NULL) {
-		// Not the writer, or nothing to write: this instance holds no mask.
-		if (w->mask_published) {
-			(void)xrt_display_processor_clear_local_zone_mask(w->dp);
-			w->mask_published = false;
-			U_LOG_I("weave(v27) window %u: 3D-area mask cleared on its display processor (%s)", w->win_id,
-			        s->carrier != w->win_order ? "another window writes the screen's mask now"
-			                                   : "no 3D area is left on the screen");
-		}
+	const bool is_carrier = s->carrier == w->win_order;
+	const struct u_wsm_sync_facts facts = {
+	    .is_carrier = is_carrier,
+	    .have_mask = s->mask != NULL,
+	    .any = s->any,
+	    .seq = s->seq,
+	    .published = w->mask_published,
+	    .published_seq = w->mask_published_seq,
+	    .carrier_holds_mask = is_carrier || weave_mask_carrier_holds_locked(s),
+	};
+	const enum u_wsm_sync_action action = u_wsm_sync_decide(&facts);
+	if (action == U_WSM_SYNC_NOTHING) {
 		return;
 	}
-	if (w->mask_published && w->mask_published_seq == s->seq) {
+	if (action == U_WSM_SYNC_CLEAR) {
+		// Not the writer (any more), or no screen: this instance holds no mask.
+		(void)xrt_display_processor_clear_local_zone_mask(w->dp);
+		w->mask_published = false;
+		w->mask_published_seq = 0;
+		U_LOG_I(
+		    "weave(v27) window %u: 3D-area mask cleared on its display processor, back to the display "
+		    "mode (%s)",
+		    w->win_id,
+		    s->mask == NULL ? "the screen has no size" : "another window writes the screen's mask now");
 		return;
 	}
 	if (!weave_mask_ensure(vk, w, s->mask_w, s->mask_h)) {
 		U_LOG_E("weave(v27) window %u: could not create the %ux%u mask image", w->win_id, s->mask_w, s->mask_h);
 		return;
 	}
+	// All zero for PUBLISH_EMPTY: the screen raster writes every byte.
 	memcpy(w->mask_map, s->mask, (size_t)s->mask_w * s->mask_h);
 	if (!weave_mask_upload(vk, w)) {
 		U_LOG_E("weave(v27) window %u: the mask upload failed", w->win_id);
 		return;
 	}
+	const bool empty = action == U_WSM_SYNC_PUBLISH_EMPTY;
 	// The mask covers the whole screen: its anchor is the screen's own rect.
 	const bool ok =
 	    xrt_display_processor_publish_local_zone_mask(w->dp, w->mask_view, s->mask_w, s->mask_h, panel->screen_left,
 	                                                  panel->screen_top, s->screen_w, s->screen_h, s->seq);
+	// The first publish of an instance and every change between "some 3D area"
+	// and "none" are lifecycle events; a drag republishes every frame.
+	const bool edge = !w->mask_logged || empty != w->mask_published_empty;
 	w->mask_published = ok;
 	w->mask_published_seq = s->seq;
-	// The first publish of an instance is a lifecycle event; a drag republishes
-	// every frame.
-	U_LOG_IFL((w->mask_logged ? U_LOGGING_INFO : U_LOGGING_WARN), u_log_get_global_level(),
-	          "weave(v27) window %u writes the screen's 3D-area mask: %ux%u cells for a %ux%u screen, generation "
-	          "%" PRIu64 ", hash %016" PRIx64 " (%s)",
-	          w->win_id, s->mask_w, s->mask_h, s->screen_w, s->screen_h, s->seq, s->hash,
+	w->mask_published_empty = empty;
+	U_LOG_IFL((edge ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
+	          "weave(v27) window %u writes the screen's 3D-area mask: %ux%u cells for a %ux%u screen, %s, "
+	          "generation %" PRIu64 ", hash %016" PRIx64 " (%s)",
+	          w->win_id, s->mask_w, s->mask_h, s->screen_w, s->screen_h,
+	          empty ? "EMPTY (no 3D area on the screen)" : "some area is 3D", s->seq, s->hash,
 	          ok ? "published" : "the display processor did not take it");
 	w->mask_logged = true;
 }
@@ -4817,35 +4872,46 @@ weave_mask_report(struct vk_bundle *vk,
 	(void)u_wsm_screen_elect(s, now_ns, INT64_MAX);
 
 	if (vk != NULL) {
-		if (!forget) {
-			weave_mask_sync_locked(vk, w, &panel);
-		}
-		for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES; i++) {
-			struct multi_weave_linux *o = g_wmask.states[i].w;
-			if (g_wmask.states[i].owner == 0 || o == NULL || o == w) {
-				continue;
+		// The carrier first, then everyone else: a carrier change publishes on
+		// the new carrier before the old one clears (make before break; the
+		// old one also waits in weave_mask_sync_locked until the new one holds
+		// the mask, should the new one's lock be busy now).
+		for (int pass = 0; pass < 2; pass++) {
+			if (!forget && (s->carrier == w->win_order) == (pass == 0)) {
+				weave_mask_sync_locked(vk, w, &panel);
 			}
-			// Unlocked hints (a wrong one costs a try, or one submit of delay).
-			const bool carrier = s->carrier == o->win_order;
-			const bool stale =
-			    weave_mask_dp_takes_mask(o->dp)
-			        ? (carrier ? (s->any ? (!o->mask_published || o->mask_published_seq != s->seq)
-			                             : o->mask_published)
-			                   : o->mask_published)
-			        : o->mask_vote != (s->any ? 2 : 1);
-			// TRY only: its client may be in a submit, and it then syncs itself.
-			// Registered = alive: a window leaves this table, under this lock,
-			// before its state is torn down.
-			if (stale && os_mutex_trylock(&o->mutex) == 0) {
-				weave_mask_sync_locked(vk, o, &panel);
-				os_mutex_unlock(&o->mutex);
+			for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES; i++) {
+				struct multi_weave_linux *o = g_wmask.states[i].w;
+				if (g_wmask.states[i].owner == 0 || o == NULL || o == w) {
+					continue;
+				}
+				const bool carrier = s->carrier == o->win_order;
+				if (carrier != (pass == 0)) {
+					continue;
+				}
+				// Unlocked hints (a wrong one costs a try, or one submit of
+				// delay). The carrier is stale on any new generation, an
+				// empty one too; another instance while it holds a mask.
+				const bool stale =
+				    weave_mask_dp_takes_mask(o->dp)
+				        ? (carrier ? (!o->mask_published || o->mask_published_seq != s->seq)
+				                   : o->mask_published)
+				        : o->mask_vote != (s->any ? 2 : 1);
+				// TRY only: its client may be in a submit, and it then syncs
+				// itself. Registered = alive: a window leaves this table,
+				// under this lock, before its state is torn down.
+				if (stale && os_mutex_trylock(&o->mutex) == 0) {
+					weave_mask_sync_locked(vk, o, &panel);
+					os_mutex_unlock(&o->mutex);
+				}
 			}
 		}
-		// Leaving, after the next writer has the mask (make before break):
-		// this instance holds none any more.
+		// Leaving (teardown), after the next writer has the mask where its lock
+		// was free: this instance holds none any more, back to the display mode.
 		if (forget && w->dp != NULL && w->mask_published) {
 			(void)xrt_display_processor_clear_local_zone_mask(w->dp);
 			w->mask_published = false;
+			w->mask_published_seq = 0;
 		}
 	}
 	const bool mask_3d = s->any;

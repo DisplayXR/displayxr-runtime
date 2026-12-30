@@ -208,6 +208,70 @@ u_wsm_screen_contributes(const struct u_wsm_screen *s, uint64_t owner);
 
 /*
  *
+ * What one display-processor instance is given (the carrier's publish, the
+ * others' clear).
+ *
+ */
+
+/*!
+ * The one call that brings one instance up to date with its screen's mask.
+ *
+ * Two different messages, never mixed up:
+ *  - an ALL-ZERO mask means "no 3D area on this screen" (every window declares
+ *    nothing, or nothing of its 3D areas can be seen). It is a declaration like
+ *    any other: the display processor alone decides what the panel does with it.
+ *  - a clear means "this instance no longer speaks for the screen": hand the
+ *    lens back to the display mode. Only for an instance that is not the
+ *    carrier (any more), and at teardown (which the caller does on its own).
+ */
+enum u_wsm_sync_action
+{
+	U_WSM_SYNC_NOTHING = 0,   //!< already up to date, or must wait
+	U_WSM_SYNC_PUBLISH,       //!< publish the mask; it has a 3D area
+	U_WSM_SYNC_PUBLISH_EMPTY, //!< publish the mask; it is all zero (no 3D area)
+	U_WSM_SYNC_CLEAR,         //!< withdraw: back to the display mode
+};
+
+//! What u_wsm_sync_decide looks at, for one instance.
+struct u_wsm_sync_facts
+{
+	bool is_carrier;        //!< this instance writes the screen's mask
+	bool have_mask;         //!< the screen has a mask (it has a size)
+	bool any;               //!< the mask has a set cell
+	uint64_t seq;           //!< the mask's content generation
+	bool published;         //!< this instance holds a published mask
+	uint64_t published_seq; //!< which generation it holds
+	/*!
+	 * The screen's carrier holds a mask now, or there is none that could take
+	 * one. A former carrier clears only then: make before break, so a carrier
+	 * change never leaves the panel with no mask in between.
+	 */
+	bool carrier_holds_mask;
+};
+
+static inline enum u_wsm_sync_action
+u_wsm_sync_decide(const struct u_wsm_sync_facts *f)
+{
+	if (!f->have_mask) {
+		// No screen to describe: nobody speaks for it.
+		return f->published ? U_WSM_SYNC_CLEAR : U_WSM_SYNC_NOTHING;
+	}
+	if (!f->is_carrier) {
+		if (!f->published) {
+			return U_WSM_SYNC_NOTHING;
+		}
+		return f->carrier_holds_mask ? U_WSM_SYNC_CLEAR : U_WSM_SYNC_NOTHING;
+	}
+	// The carrier: publish every new generation, an empty one too, also when
+	// nothing was ever published (a screen that starts with zero 3D areas).
+	if (f->published && f->published_seq == f->seq) {
+		return U_WSM_SYNC_NOTHING;
+	}
+	return f->any ? U_WSM_SYNC_PUBLISH : U_WSM_SYNC_PUBLISH_EMPTY;
+}
+
+/*
+ *
  * Implicit window or window objects (XR_DXR_weave v27).
  *
  */

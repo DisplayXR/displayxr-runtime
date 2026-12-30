@@ -672,11 +672,16 @@ struct xrt_display_processor
 	 * Linux that is the screen's top-left in the window-placement space the
 	 * present origin is derived from (@ref set_present_origin), with the
 	 * screen's device-pixel size; the service engine publishes on a content
-	 * change (a new @p seq), not every frame, and calls
-	 * @ref clear_local_zone_mask on an instance that stops being the screen's
-	 * writer or when no 3D area is left. An instance cannot tell the two
-	 * kinds of mask apart by the call and does not need to: the mask says
-	 * where on the panel 3D is wished, whoever owns the pixels there.
+	 * change (a new @p seq), not every frame. While it writes the screen's
+	 * mask it publishes every generation, an ALL-ZERO one too: an all-zero
+	 * mask means "no 3D area on this screen" (every window declares nothing,
+	 * or none of its 3D areas can be seen), also for a screen that starts
+	 * with zero areas. What the panel then does is the display processor's
+	 * decision alone. It calls @ref clear_local_zone_mask only on an instance
+	 * that is no longer the screen's writer (after the new writer has the
+	 * mask) and at teardown. An instance cannot tell the two kinds of mask
+	 * apart by the call and does not need to: the mask says where on the
+	 * panel 3D is wished, whoever owns the pixels there.
 	 *
 	 * Optional — absent slot or NULL ⟹ not supported (see
 	 * @ref get_local_zone_caps). Appended per ADR-020.
@@ -703,11 +708,19 @@ struct xrt_display_processor
 	                                uint64_t seq);
 
 	/*!
-	 * Withdraw this client's zone contribution (#224 Phase 0) — equivalent
-	 * to (and cheaper than) publishing an all-zero mask. Called when the
+	 * Withdraw this client's zone contribution (#224 Phase 0): this
+	 * instance no longer speaks for the panel, so the panel goes back to its
+	 * display mode as far as this instance is concerned. Called when the
 	 * active mask is destroyed or the session ends; the client's
 	 * contribution disappears from the vendor's union on the next
 	 * arbitration pass.
+	 *
+	 * NOT the same as an all-zero mask. An all-zero publish says "no 3D
+	 * area here" and is a declaration the display processor acts on; a
+	 * clear says "no declaration from me any more". The desktop-Linux weave
+	 * engine (XR_DXR_weave v27, ADR-067 §6.3) publishes an all-zero mask
+	 * when no 3D area is left on the screen, and clears only an instance
+	 * that stopped writing the screen's mask, and at teardown.
 	 *
 	 * Optional — absent slot or NULL ⟹ not supported. Appended per ADR-020.
 	 *

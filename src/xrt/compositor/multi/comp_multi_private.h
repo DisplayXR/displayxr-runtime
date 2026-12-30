@@ -1541,9 +1541,10 @@ struct multi_compositor
 		VkCommandBuffer mask_cmd;
 		VkFence mask_fence;
 		bool mask_first_use;
-		bool mask_published;         //!< this DP holds a published mask
-		uint64_t mask_published_seq; //!< its content generation
-		bool mask_logged;            //!< first publish is a WARN, the rest INFO
+		bool mask_published;         //!< this DP holds a published mask (an all-zero one too)
+		uint64_t mask_published_seq; //!< its content generation (0 after a clear)
+		bool mask_published_empty;   //!< the last publish was all zero: no 3D area on the screen
+		bool mask_logged;            //!< first publish and every empty/non-empty edge are a WARN
 		//! The per-instance vote of a display processor that has no mask slot:
 		//! 0 = none sent, 1 = 2D, 2 = 3D.
 		uint8_t mask_vote;

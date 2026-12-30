@@ -392,6 +392,184 @@ TEST_CASE("window gate: 2D chosen takes the window's areas out of the mask; rele
 	u_wsm_screen_fini(&s);
 }
 
+TEST_CASE("mask sync: the carrier publishes every generation, an empty one too; a clear is only for a former carrier")
+{
+	using F = struct u_wsm_sync_facts;
+	// The carrier, nothing published yet, a mask with a 3D area: publish.
+	F f = {true, true, true, 1, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_PUBLISH);
+	// A screen that starts with zero 3D areas: the carrier publishes the EMPTY mask.
+	f = {true, true, false, 1, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_PUBLISH_EMPTY);
+	// Up to date: nothing, empty or not.
+	f = {true, true, false, 3, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	f = {true, true, true, 3, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	// The last 3D area went (a new generation): publish empty, never clear.
+	f = {true, true, false, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_PUBLISH_EMPTY);
+	// Not the carrier: holds nothing -> nothing; holds a mask -> clear, but
+	// only once the carrier holds one (make before break).
+	f = {false, true, true, 4, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	f = {false, true, true, 4, true, 3, false};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+	f = {false, true, true, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_CLEAR);
+	f = {false, true, false, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_CLEAR);
+	// No screen: whoever holds a mask clears.
+	f = {true, false, false, 4, true, 3, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_CLEAR);
+	f = {true, false, false, 4, false, 0, true};
+	REQUIRE(u_wsm_sync_decide(&f) == U_WSM_SYNC_NOTHING);
+}
+
+TEST_CASE("mask sync: replay of two windows, empty start, last area gone, carrier change")
+{
+	// Two display-processor instances that take a mask, driven the way
+	// weave_mask_report drives them: the carrier first, then the others.
+	struct inst
+	{
+		uint64_t owner;
+		bool published;
+		uint64_t published_seq;
+		bool held_empty;
+		int publishes, empty_publishes, clears;
+	};
+	struct u_wsm_screen s = {};
+	REQUIRE(u_wsm_screen_set_size(&s, 200, 100, 2));
+	const int64_t forever = INT64_MAX;
+	const struct u_wsm_window none = {};
+	struct u_wsm_window a = window_with_area(0, 0, 60, 40);
+	inst i1 = {1, false, 0, false, 0, 0, 0};
+	inst i2 = {2, false, 0, false, 0, 0, 0};
+	std::vector<inst *> all = {&i1, &i2};
+	std::vector<int> lens_holders; // after each sync pass: how many instances hold a mask
+
+	auto holds = [&](uint64_t owner) {
+		for (inst *i : all) {
+			if (i->owner == owner) {
+				return i->published;
+			}
+		}
+		return true; // no such instance: nobody to wait for
+	};
+	auto sync_one = [&](inst *i) {
+		const bool is_carrier = s.carrier == i->owner;
+		const struct u_wsm_sync_facts f = {is_carrier,
+		                                   s.mask != nullptr,
+		                                   s.any,
+		                                   s.seq,
+		                                   i->published,
+		                                   i->published_seq,
+		                                   is_carrier || s.carrier == 0 || holds(s.carrier)};
+		switch (u_wsm_sync_decide(&f)) {
+		case U_WSM_SYNC_PUBLISH:
+			i->published = true;
+			i->published_seq = s.seq;
+			i->held_empty = false;
+			i->publishes++;
+			break;
+		case U_WSM_SYNC_PUBLISH_EMPTY:
+			// What is uploaded is the screen's own bytes: all zero.
+			REQUIRE(count_set(s.mask, s.mask_w * s.mask_h) == 0);
+			i->published = true;
+			i->published_seq = s.seq;
+			i->held_empty = true;
+			i->empty_publishes++;
+			break;
+		case U_WSM_SYNC_CLEAR:
+			i->published = false;
+			i->published_seq = 0;
+			i->clears++;
+			break;
+		case U_WSM_SYNC_NOTHING: break;
+		}
+		int n = 0;
+		for (inst *j : all) {
+			n += j->published ? 1 : 0;
+		}
+		lens_holders.push_back(n);
+	};
+	auto sync_all = [&]() {
+		for (int pass = 0; pass < 2; pass++) {
+			for (inst *i : all) {
+				if ((s.carrier == i->owner) == (pass == 0)) {
+					sync_one(i);
+				}
+			}
+		}
+	};
+	auto report = [&](uint64_t owner, const struct u_wsm_window *w, int64_t t) {
+		REQUIRE(u_wsm_screen_set(&s, owner, w, true, t));
+		(void)u_wsm_screen_elect(&s, t, forever);
+		sync_all();
+	};
+
+	// Both windows start with nothing declared: the carrier (the oldest)
+	// publishes the EMPTY mask; nobody clears.
+	report(1, &none, 10);
+	report(2, &none, 10);
+	REQUIRE(s.carrier == 1);
+	REQUIRE_FALSE(s.any);
+	REQUIRE(i1.published);
+	REQUIRE(i1.held_empty);
+	REQUIRE(i1.empty_publishes == 1);
+	REQUIRE(i2.published == false);
+	REQUIRE(i1.clears + i2.clears == 0);
+
+	// Window 2 declares a 3D area: the carrier publishes it.
+	report(2, &a, 20);
+	REQUIRE(s.any);
+	REQUIRE(i1.publishes == 1);
+	REQUIRE_FALSE(i1.held_empty);
+	const uint64_t seq_3d = s.seq;
+
+	// Its last area goes: a NEW generation, published empty, not a clear.
+	report(2, &none, 30);
+	REQUIRE_FALSE(s.any);
+	REQUIRE(s.seq != seq_3d);
+	REQUIRE(i1.held_empty);
+	REQUIRE(i1.empty_publishes == 2);
+	REQUIRE(i1.published_seq == s.seq);
+	REQUIRE(i1.clears == 0);
+
+	// The same report again: same generation, nothing sent.
+	const int calls = i1.publishes + i1.empty_publishes;
+	report(2, &none, 40);
+	REQUIRE(i1.publishes + i1.empty_publishes == calls);
+
+	// The carrier leaves while window 2 has a 3D area: window 2's instance
+	// publishes first, then window 1's clears (teardown), never zero holders.
+	report(2, &a, 50);
+	lens_holders.clear();
+	u_wsm_screen_remove(&s, 1);
+	REQUIRE(u_wsm_screen_elect(&s, 60, forever) == 2);
+	sync_all(); // window 1 is not the carrier any more
+	REQUIRE(i2.published);
+	REQUIRE(i2.publishes == 1);
+	REQUIRE_FALSE(i1.published);
+	REQUIRE(i1.clears == 1);
+	for (int n : lens_holders) {
+		REQUIRE(n >= 1);
+	}
+
+	// A former carrier whose successor has not taken the mask yet holds on.
+	struct u_wsm_screen s2 = {};
+	REQUIRE(u_wsm_screen_set_size(&s2, 200, 100, 2));
+	REQUIRE(u_wsm_screen_set(&s2, 5, &a, true, 0));
+	REQUIRE(u_wsm_screen_set(&s2, 6, &a, true, 0));
+	REQUIRE(u_wsm_screen_elect(&s2, 0, forever) == 5);
+	u_wsm_screen_remove(&s2, 5);
+	REQUIRE(u_wsm_screen_elect(&s2, 0, forever) == 6);
+	const struct u_wsm_sync_facts old_carrier = {false, true, s2.any, s2.seq, true, 1, false};
+	REQUIRE(u_wsm_sync_decide(&old_carrier) == U_WSM_SYNC_NOTHING);
+	u_wsm_screen_fini(&s2);
+	u_wsm_screen_fini(&s);
+}
+
 TEST_CASE("weave session: its implicit window or window objects, never both")
 {
 	const auto none = U_WEAVE_SESSION_KIND_NONE;
