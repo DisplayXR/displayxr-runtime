@@ -190,6 +190,7 @@ pf_wl_fb_presented(void *data,
 	ev.sample.seq_valid = ev.sample.seq != 0;
 	ev.sample.vsync = (flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC) != 0;
 	ev.sample.hw_clock = (flags & WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK) != 0;
+	ev.sample.zero_copy = (flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY) != 0;
 	ev.sample.discarded = (t == 0);
 	pf_push(pf, &ev);
 	if (pp->tag > pf->last_answered_tag) {
@@ -526,6 +527,7 @@ pf_xcb_pump(struct comp_vk_native_present_feedback *pf)
 			out.sample.seq = cn->msc;
 			out.sample.seq_valid = true;
 			out.sample.hw_clock = true;
+			out.sample.zero_copy = cn->mode == PF_XCB_PRESENT_COMPLETE_MODE_FLIP;
 			// FLIP and COPY both execute at a vblank (the copy is scheduled
 			// on the target msc, and ust/msc are that vblank's). SKIP never
 			// reached the window.

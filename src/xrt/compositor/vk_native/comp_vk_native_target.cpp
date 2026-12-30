@@ -840,6 +840,14 @@ struct comp_vk_native_target
 	struct comp_present_feedback pf_state;
 	bool pf_period_refused_logged;
 	/*!
+	 * Does the desktop scan this surface out directly (ZERO_COPY / FLIP) or
+	 * composite it? -1 = not known yet. Debounced: logged when
+	 * @ref TARGET_ZC_DEBOUNCE presented frames in a row disagree with it.
+	 */
+	int pf_zc_state;
+	uint32_t pf_zc_run;
+	uint32_t pf_zc_changes;
+	/*!
 	 * #2068: per-request bookkeeping, keyed by the feedback tag (a sequence
 	 * number): when the weave started (the #206 residual) and which vblank
 	 * the grid gate aimed it at (0 = not aimed — the gate did not sleep).
@@ -1456,6 +1464,31 @@ target_pt_swapchain_created(struct comp_vk_native_target *target)
 }
 #endif // VK_NATIVE_HAVE_PRESENT_TIMING
 
+#ifdef XRT_OS_LINUX_DESKTOP
+/*!
+ * Desktop-Linux A/B knob, the twin of Android's debug.dxr.vk_min_images:
+ * DXR_VK_MIN_IMAGES=1 requests the surface's minImageCount instead of +1.
+ *
+ * Where the desktop offers wp_fifo_v1 (Mutter 48+, KWin 6.3+), Mesa's FIFO
+ * present no longer waits for the frame callback: every present is committed
+ * at once behind a FIFO barrier and queues in the desktop compositor, and only
+ * running out of images stops the producer. Mesa lowers minImageCount to 3 for
+ * that reason; the +1 makes it 4, one more frame the queue can hold between a
+ * weave and its scan-out. Default OFF: the +1 is acquire headroom for a GPU-
+ * bound app, and its cost there is unmeasured. Read once.
+ */
+static bool
+dxr_vk_min_images_linux(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("DXR_VK_MIN_IMAGES");
+		v = (e != nullptr && e[0] == '1') ? 1 : 0;
+	}
+	return v == 1;
+}
+#endif
+
 static xrt_result_t
 create_swapchain(struct comp_vk_native_target *target)
 {
@@ -1509,6 +1542,12 @@ create_swapchain(struct comp_vk_native_target *target)
 	target->lw_last_shown_vblank_ns = 0;
 	// (The pacing mode and the weave budget describe the app and the panel,
 	// not this swapchain: kept across a recreate, reset on a period change.)
+#endif
+#ifdef XRT_OS_LINUX_DESKTOP
+	const bool min_images = dxr_vk_min_images_linux();
+	if (min_images) {
+		image_count = caps.minImageCount;
+	}
 #endif
 	if (caps.maxImageCount > 0 && image_count > caps.maxImageCount) {
 		image_count = caps.maxImageCount;
@@ -1712,6 +1751,9 @@ create_swapchain(struct comp_vk_native_target *target)
 		// #2629: say which request the debug.dxr.vk_min_images A/B made.
 		requested = min_images ? ", requested minImageCount (debug.dxr.vk_min_images=1)"
 		                       : ", requested minImageCount+1";
+#elif defined(XRT_OS_LINUX_DESKTOP)
+		requested =
+		    min_images ? ", requested minImageCount (DXR_VK_MIN_IMAGES=1)" : ", requested minImageCount+1";
 #endif
 		U_LOG_W(
 		    "#2068: VK native swapchain — %u images (surface minImageCount %u, maxImageCount %u), "
@@ -3949,6 +3991,7 @@ target_log_residual(struct comp_vk_native_target *target)
 static void
 target_present_feedback_create(struct comp_vk_native_target *target, void *hwnd, bool is_wayland)
 {
+	target->pf_zc_state = -1; // not known until presents come back
 	const char *e = getenv("DXR_VK_PRESENT_FEEDBACK");
 	if (e != nullptr && e[0] == '0') {
 		U_LOG_W(
@@ -4078,6 +4121,41 @@ target_pt_live(const struct comp_vk_native_target *target)
 	(void)target;
 	return false;
 #endif
+}
+
+/*!
+ * Whether the desktop scans our buffer out directly or composites it, from the
+ * presentation feedback flags. A composited surface reaches glass one vblank
+ * later at best than a directly scanned one (the desktop's own render pass),
+ * which is the floor the #2068 lead and the #206 residual are read against.
+ * One WARN per debounced change, INFO after the first few (a window that
+ * flaps between the two would otherwise log per change).
+ */
+#define TARGET_ZC_DEBOUNCE 30
+static void
+target_note_zero_copy(struct comp_vk_native_target *target, bool zero_copy, const char *kind)
+{
+	const int now_state = zero_copy ? 1 : 0;
+	if (target->pf_zc_state == now_state) {
+		target->pf_zc_run = 0;
+		return;
+	}
+	if (++target->pf_zc_run < TARGET_ZC_DEBOUNCE) {
+		return;
+	}
+	target->pf_zc_run = 0;
+	target->pf_zc_state = now_state;
+	target->pf_zc_changes++;
+	const char *what =
+	    zero_copy ? "SCANS OUT this surface directly (zero copy" : "COMPOSITES this surface (no zero copy";
+	const char *floor = zero_copy ? "commit-to-glass can reach 1 vblank" : "commit-to-glass is 2 vblanks at best";
+	if (target->pf_zc_changes <= 4) {
+		U_LOG_W("#2068: %s — the desktop %s, %u presents in a row; change #%u): %s", kind, what,
+		        (unsigned)TARGET_ZC_DEBOUNCE, target->pf_zc_changes, floor);
+	} else {
+		U_LOG_I("#2068: %s — the desktop %s, %u presents in a row; change #%u): %s", kind, what,
+		        (unsigned)TARGET_ZC_DEBOUNCE, target->pf_zc_changes, floor);
+	}
 }
 
 //! One present time for the forward predictor.
@@ -4261,6 +4339,9 @@ target_feed_present_feedback(struct comp_vk_native_target *target)
 				U_LOG_W("#902: %s grid — refresh %.3f ms (%.2f Hz)%s%s", kind, p / 1e6, 1e9 / (double)p,
 				        before == 0 ? " [initial]" : " [CHANGED]",
 				        r.period_derived ? " (derived from the vblank counter)" : "");
+			}
+			if (!s->discarded && s->present_ns != 0) {
+				target_note_zero_copy(target, s->zero_copy, kind);
 			}
 			if (r.period_refused && !target->pf_period_refused_logged) {
 				target->pf_period_refused_logged = true;

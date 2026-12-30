@@ -84,6 +84,9 @@ struct comp_present_feedback_sample
 	bool hw_clock;
 	//! The content update never reached the panel.
 	bool discarded;
+	//! The display scanned the client's buffer out directly, no composite
+	//! (Wayland ZERO_COPY, X11 Present FLIP). Diagnostic only.
+	bool zero_copy;
 };
 
 //! What the feed is doing, for the one-line-per-state-change log.
