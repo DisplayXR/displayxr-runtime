@@ -12,9 +12,12 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
    used: mobile GPUs lower their clock under light load, so it says little about the room left.
 2. **Never above the recommended view scale.** Rendering more than the display asks for is a bug in the app, not a
    quality setting.
-3. **The content decides what goes first.** Meshes: render scale. Gaussian splats: count and scale together, because
-   count often costs more than pixels. The count is lowered only for a scene whose lighter levels have been looked at:
-   levels made by dropping splats can leave dark specks, and then only the scale moves. Never save time with fewer views, a flat picture, less depth or tracking.
+3. **The content decides what goes first.** Meshes: render scale. Gaussian splats: render scale too, by default. The
+   splat count is lowered at run time only for a scene whose lighter levels a person has looked at and accepted: levels
+   made by dropping splats look blurry or leave dark specks. A tester with a slow tablet kept every splat at half scale
+   and about 20 frames a second over a quarter of the splats at about 30. A lighter version made with care is another
+   matter: the same tester preferred one to its full scene. Never save time with fewer views, a flat picture, less
+   depth or tracking.
 4. **Lowering should pay (a goal, not yet a rule).** If the frame interval does not improve although work was removed,
    the GPU's pixels are not the limit (CPU, video decoding, a display paced at 30 Hz), and softer and still slow is the
    worst result. Automatic judgements of this kept failing in simulation: windows measured during a load ramp or just
@@ -22,8 +25,9 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
    that they help. The proven rule is the default: lower on repeated misses, raise only by trial.
 5. **Floor.** The render scale never goes below 0.5 of the window per axis. Below that the fine disparity is lost
    before the picture looks soft.
-6. **Target.** 60 Hz, also on a faster panel. If the device cannot reach it, the steadiest rate it can hold is better
-   than alternating between one and two refreshes.
+6. **Target.** 60 Hz, also on a faster panel. If the lowest render scale does not reach it, aim for an even 30 and give
+   back the scale that this allows: a steady rate is better than alternating between one and two refreshes. Only the
+   render scale may be spent on this. If 30 is out of reach too, keep the detail and take the rate as it comes.
 7. **Calm.** A large miss takes one large step, so that the first impression is right. Otherwise down after repeated misses; up only as a trial, with a wait that doubles after each failure. Both eyes
    change in the same frame. Text, menus and 2D stay at full resolution.
 8. **Do not measure** while loading or streaming, during a reveal or transition, while covered or in the background,
