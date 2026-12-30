@@ -76,6 +76,7 @@
 #include "util/u_logging.h"
 #include "util/u_handles.h"
 #include "util/u_debug.h"
+#include "util/u_weave_window_metrics.h"
 
 // Kill-switch for the self-submitting-DP split submission (default ON).
 DEBUG_GET_ONCE_BOOL_OPTION(dxr_android_weave_split, "DXR_ANDROID_WEAVE_SPLIT", true)
@@ -1740,6 +1741,7 @@ comp_multi_weave_set_window_geometry(struct xrt_compositor *xc,
 	mc->weave.win_h = client_h;
 	mc->weave.win_display_id = display_id;
 	mc->weave.geometry_dirty = mc->weave.geometry_dirty || changed;
+	mc->weave.panel_live_stale = mc->weave.panel_live_stale || changed;
 	os_mutex_unlock(&mc->weave.mutex);
 	if (changed) {
 		// The caller re-publishes every frame and a drag / resize changes the
@@ -1750,6 +1752,75 @@ comp_multi_weave_set_window_geometry(struct xrt_compositor *xc,
 		          client_h, display_id);
 	}
 	return true;
+}
+
+
+//! Ask for the panel's held orientation at most this often while the window moves...
+#define WEAVE_PANEL_LIVE_MOVING_NS (100 * U_TIME_1MS_IN_NS)
+//! ...and this often while it does not (a turn that leaves the rect as it is).
+#define WEAVE_PANEL_LIVE_IDLE_NS (1000 * U_TIME_1MS_IN_NS)
+
+/*!
+ * Keep @c panel_live_w/h current. Not under weave.mutex: only the client's IPC
+ * thread touches these, and the call goes to the platform.
+ */
+static void
+weave_refresh_panel_live(struct multi_compositor *mc)
+{
+	const uint64_t now_ns = os_monotonic_get_ns();
+	const uint64_t age_ns = now_ns - mc->weave.panel_live_ns;
+	if (mc->weave.panel_live_ns != 0 &&
+	    age_ns < (mc->weave.panel_live_stale ? WEAVE_PANEL_LIVE_MOVING_NS : WEAVE_PANEL_LIVE_IDLE_NS)) {
+		return;
+	}
+	mc->weave.panel_live_ns = now_ns;
+	mc->weave.panel_live_stale = false;
+	uint32_t w = 0, h = 0;
+	if (android_custom_surface_get_display_real_size(android_globals_get_vm(), android_globals_get_context(), 0, &w,
+	                                                 &h)) {
+		mc->weave.panel_live_w = w;
+		mc->weave.panel_live_h = h;
+	}
+}
+
+bool
+comp_multi_weave_android_window_metrics(struct multi_compositor *mc, struct xrt_window_metrics *out)
+{
+	// Lock-free read, as comp_multi_weave_macos_window_on_panel: the client's
+	// IPC thread is the only writer, serialized with its locates.
+	if (mc == NULL || mc->msc == NULL || !mc->weave.have_geometry || mc->weave.win_w == 0 || mc->weave.win_h == 0) {
+		return false;
+	}
+	// The panel this service weaves for is the built-in display (0). A rect on
+	// another display is not in the panel's coordinates.
+	if (mc->weave.win_display_id > 0) {
+		return false;
+	}
+	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
+	if (info->display_pixel_width == 0 || info->display_pixel_height == 0 || info->display_width_m <= 0.0f) {
+		return false;
+	}
+	weave_refresh_panel_live(mc);
+
+	const bool turned = u_weave_panel_is_turned(info->display_pixel_width, info->display_pixel_height,
+	                                            mc->weave.panel_live_w, mc->weave.panel_live_h, mc->weave.win_x,
+	                                            mc->weave.win_y, mc->weave.win_w, mc->weave.win_h);
+	// Square pixels: the pitch of the native width holds in both orientations.
+	const float pitch = info->display_width_m / (float)info->display_pixel_width;
+	const uint32_t panel_w = turned ? info->display_pixel_height : info->display_pixel_width;
+	const uint32_t panel_h = turned ? info->display_pixel_width : info->display_pixel_height;
+	const struct u_weave_window_metrics_in in = {
+	    .win_x = mc->weave.win_x,
+	    .win_y = mc->weave.win_y,
+	    .win_w = mc->weave.win_w,
+	    .win_h = mc->weave.win_h,
+	    .screen_w = panel_w,
+	    .screen_h = panel_h,
+	    .screen_w_m = (float)panel_w * pitch,
+	    .screen_h_m = (float)panel_h * pitch,
+	};
+	u_weave_window_metrics(&in, out);
+	return out->valid;
 }
 
 

@@ -2221,8 +2221,12 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 	// workspace tile: it gets the identity head below, never the rig head.
 	bool placed_window = false;
 	(void)placed_window;
+	// wm's pixels are the caller's own window in the orientation it is held in
+	// (Android weave present-owner, #3190), so the zone below needs no guess.
+	bool window_held = false;
 
 #ifdef XRT_OS_ANDROID
+	bool session_rect = false; // framed from the session's own window rect
 	// PER-WINDOW Kooima (ADR-036 D6, epic #1031, #1034).
 	//
 	// With N windows on one panel every session composites into ITS OWN window, so
@@ -2262,6 +2266,7 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 				pitch = s->xsysc->info.display_width_m / (float)s->xsysc->info.display_pixel_width;
 			}
 			if (pitch > 0.0f) {
+				session_rect = true;
 				screen_width_m = (float)win_w * pitch;
 				screen_height_m = (float)win_h * pitch;
 				const float win_center_x = (float)win_x + (float)win_w * 0.5f;
@@ -2478,6 +2483,52 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 	}
 #endif
 
+#ifdef XRT_OS_ANDROID
+	// PER-WINDOW Kooima for an Android weave present-owner (the DisplayXR
+	// Browser, #3190) - the Android counterpart of the macOS block above. The
+	// #1034 block near the top does not reach it: that rect lives on
+	// session_render, which a session that presents itself never brings up. The
+	// window is the geometry the caller bound (xrWeaveBindWindow2DXR), the rect
+	// the weave feeds the DP phase slot. Without it the window's offset from
+	// the panel centre was dropped: a browser below the status bar saw its
+	// views half a bar too low, and one half of a split screen a quarter of the
+	// panel off. A session framed from its own rect, a controller-placed window
+	// and a window on another screen keep theirs; no bound geometry ->
+	// display-scoped.
+	if (!session_rect && !placed_window && !reframed && weave_window_id == 0) {
+		struct xrt_window_metrics wwm;
+		if (comp_multi_weave_android_window_metrics(mc, &wwm)) {
+			wm = wwm;
+			have_wm = true;
+			window_held = true;
+			screen_width_m = wwm.window_width_m;
+			screen_height_m = wwm.window_height_m;
+			win_eye_offset_x = wwm.window_center_offset_x_m;
+			win_eye_offset_y = wwm.window_center_offset_y_m;
+			win_eye_offset_z = 0.0f;
+			// Lifecycle only (a window moved or resized, the panel turned),
+			// never per frame.
+			static int32_t logged_x = INT32_MIN, logged_y = INT32_MIN;
+			static uint32_t logged_w = 0, logged_h = 0, logged_pw = 0;
+			if (wwm.window_screen_left != logged_x || wwm.window_screen_top != logged_y ||
+			    wwm.window_pixel_width != logged_w || wwm.window_pixel_height != logged_h ||
+			    wwm.display_pixel_width != logged_pw) {
+				logged_x = wwm.window_screen_left;
+				logged_y = wwm.window_screen_top;
+				logged_w = wwm.window_pixel_width;
+				logged_h = wwm.window_pixel_height;
+				logged_pw = wwm.display_pixel_width;
+				IPC_WARN(s,
+				         "oop Kooima: per-window rect=(%d,%d %ux%u)px on panel %ux%u canvas=%.4fx%.4fm "
+				         "offset=(%.4f,%.4f)m (Android weave, #3190)",
+				         logged_x, logged_y, logged_w, logged_h, wwm.display_pixel_width,
+				         wwm.display_pixel_height, (double)screen_width_m, (double)screen_height_m,
+				         (double)win_eye_offset_x, (double)win_eye_offset_y);
+			}
+		}
+	}
+#endif
+
 	// Full-window meters + pixel dims, captured BEFORE the zone rebase below
 	// overwrites screen_*_m AND wm.window_pixel_* with the zone values — the raw
 	// canvas channel must keep reporting the WHOLE window, not the zone.
@@ -2534,8 +2585,16 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 		};
 		uint32_t canvas_w = 0;
 		uint32_t canvas_h = 0;
-		const bool zone_transposed = u_canvas_zone_canvas_dims(wm.window_pixel_width, wm.window_pixel_height,
-		                                                       &zone_canvas, &canvas_w, &canvas_h);
+		bool zone_transposed = false;
+		if (window_held) {
+			// Known, not inferred: an element that hangs off the bottom of a
+			// landscape window would fit the turned one and be framed there.
+			canvas_w = wm.window_pixel_width;
+			canvas_h = wm.window_pixel_height;
+		} else {
+			zone_transposed = u_canvas_zone_canvas_dims(wm.window_pixel_width, wm.window_pixel_height,
+			                                            &zone_canvas, &canvas_w, &canvas_h);
+		}
 		// Square-pixel pitch from the NATIVE panel dims (orientation-invariant),
 		// so the meters baseline matches the (possibly transposed) canvas pixels
 		// regardless of how the metrics source or the #499 swap oriented them.

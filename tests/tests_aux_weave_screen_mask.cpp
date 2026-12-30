@@ -713,3 +713,58 @@ TEST_CASE("window metrics: each window is placed against the session screen by i
 	REQUIRE(b.window_width_m == 0.0f);
 	REQUIRE(b.window_pixel_height == 600);
 }
+
+TEST_CASE("an Android panel's held orientation: the platform decides, the rect only without it (#3190)")
+{
+	// A panel native in portrait, 1600x2560, held in landscape.
+	const uint32_t nw = 1600, nh = 2560;
+
+	SECTION("the platform's answer decides, also where the rect fits both ways")
+	{
+		// The left half of a landscape split screen.
+		REQUIRE(u_weave_panel_is_turned(nw, nh, 2560, 1600, 0, 60, 1270, 1540));
+		REQUIRE_FALSE(u_weave_panel_is_turned(nw, nh, 1600, 2560, 0, 60, 1270, 1540));
+		// Against the rect too: it is the stale one while the panel turns.
+		REQUIRE_FALSE(u_weave_panel_is_turned(nw, nh, 1600, 2560, 0, 60, 2560, 1540));
+		// Only its orientation counts, not its size.
+		REQUIRE(u_weave_panel_is_turned(nw, nh, 1920, 1200, 0, 0, 100, 100));
+	}
+	SECTION("without it the rect decides, its position included")
+	{
+		REQUIRE(u_weave_panel_is_turned(nw, nh, 0, 0, 0, 60, 2560, 1540));
+		REQUIRE(u_weave_panel_is_turned(nw, nh, 0, 0, 1290, 60, 1270, 1540));
+		REQUIRE_FALSE(u_weave_panel_is_turned(nw, nh, 0, 0, 0, 1310, 1600, 1250));
+		// Fits both: the native one.
+		REQUIRE_FALSE(u_weave_panel_is_turned(nw, nh, 0, 0, 0, 60, 1270, 1540));
+	}
+	SECTION("a panel of unknown size, or a square one, is never turned")
+	{
+		REQUIRE_FALSE(u_weave_panel_is_turned(0, 0, 2560, 1600, 0, 0, 100, 100));
+		REQUIRE_FALSE(u_weave_panel_is_turned(1600, 1600, 2560, 1600, 0, 0, 100, 100));
+	}
+}
+
+TEST_CASE("window metrics on a landscape panel below a status bar: half a bar low (#3190)")
+{
+	const float pitch = 0.163f / 1600.0f;
+	struct u_weave_window_metrics_in in = {};
+	in.screen_w = 2560;
+	in.screen_h = 1600;
+	in.screen_w_m = 2560.0f * pitch;
+	in.screen_h_m = 1600.0f * pitch;
+	struct xrt_window_metrics m;
+
+	in.win_y = 60;
+	in.win_w = 2560;
+	in.win_h = 1540;
+	u_weave_window_metrics(&in, &m);
+	REQUIRE(m.window_center_offset_x_m == Catch::Approx(0.0f).margin(1e-6));
+	REQUIRE(m.window_center_offset_y_m == Catch::Approx(-30.0f * pitch));
+
+	// The right half of a split screen: a quarter of the panel to the right.
+	in.win_x = 1290;
+	in.win_w = 1270;
+	u_weave_window_metrics(&in, &m);
+	REQUIRE(m.window_center_offset_x_m == Catch::Approx(645.0f * pitch));
+	REQUIRE(m.window_center_offset_y_m == Catch::Approx(-30.0f * pitch));
+}

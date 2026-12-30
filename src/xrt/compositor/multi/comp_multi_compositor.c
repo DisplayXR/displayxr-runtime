@@ -33,6 +33,7 @@
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
 #include "util/u_distortion_mesh.h"
+#include "util/u_weave_window_metrics.h"
 
 #include "multi/comp_multi_private.h"
 #include "multi/comp_multi_workspace.h"
@@ -2584,7 +2585,15 @@ multi_compositor_get_window_metrics(struct multi_compositor *mc, struct xrt_wind
 		const int32_t disp_top = 0;
 		const bool may_transpose = true;
 #endif
-		if (may_transpose && panel_w > 0 && panel_h > 0 && (win_w > panel_w || win_h > panel_h)) {
+#ifdef XRT_OS_ANDROID
+		// Half of a split screen fits both orientations: use the held one the
+		// weave engine asked the platform for (#3190).
+		const bool turned = u_weave_panel_is_turned(panel_w, panel_h, mc->weave.panel_live_w,
+		                                            mc->weave.panel_live_h, win_x, win_y, win_w, win_h);
+#else
+		const bool turned = win_w > panel_w || win_h > panel_h;
+#endif
+		if (may_transpose && panel_w > 0 && panel_h > 0 && turned) {
 			uint32_t t_px = panel_w;
 			panel_w = panel_h;
 			panel_h = t_px;

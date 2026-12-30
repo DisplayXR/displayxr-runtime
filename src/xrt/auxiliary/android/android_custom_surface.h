@@ -135,6 +135,18 @@ android_custom_surface_get_display_metrics(struct _JavaVM *vm,
                                            void *activity,
                                            struct xrt_android_display_metrics *out_metrics);
 
+/*!
+ * The extent of display @p display_id in pixels, in the orientation it is held
+ * in now (`Display.getRealSize`). Unlike @ref
+ * android_custom_surface_get_display_metrics this loads no class and asks for
+ * nothing else, so it may be called whenever a window moves.
+ *
+ * @return false when the platform has no such display or the call failed.
+ */
+bool
+android_custom_surface_get_display_real_size(
+    struct _JavaVM *vm, void *context, int32_t display_id, uint32_t *out_width, uint32_t *out_height);
+
 bool
 android_custom_surface_can_draw_overlays(struct _JavaVM *vm, void *context);
 

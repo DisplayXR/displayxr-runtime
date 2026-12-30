@@ -19,11 +19,47 @@
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_display_metrics.h"
 
+#include "util/u_canvas.h"
+
 #include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/*!
+ * Is the panel held rotated by a quarter turn from its native orientation, for
+ * a window rect the app reported in the CURRENT orientation (Android)?
+ *
+ * The platform's own answer decides when there is one (@p live_w x @p live_h:
+ * the panel's extent as the platform reports it now; 0 = unknown). Only its
+ * orientation is used, never its size. A window rect alone cannot tell: half
+ * of a split screen fits inside both orientations. Without the platform's
+ * answer the rect is the only evidence, so the orientation it hangs off the
+ * least wins, and a tie keeps the native one.
+ */
+static inline bool
+u_weave_panel_is_turned(uint32_t native_w,
+                        uint32_t native_h,
+                        uint32_t live_w,
+                        uint32_t live_h,
+                        int32_t win_x,
+                        int32_t win_y,
+                        uint32_t win_w,
+                        uint32_t win_h)
+{
+	if (native_w == 0 || native_h == 0 || native_w == native_h) {
+		return false;
+	}
+	if (live_w > 0 && live_h > 0 && live_w != live_h) {
+		return (live_w > live_h) != (native_w > native_h);
+	}
+	const int64_t right = (int64_t)win_x + (int64_t)win_w;
+	const int64_t bottom = (int64_t)win_y + (int64_t)win_h;
+	const int64_t over_native = u_canvas_overhang(right, native_w) + u_canvas_overhang(bottom, native_h);
+	const int64_t over_turned = u_canvas_overhang(right, native_h) + u_canvas_overhang(bottom, native_w);
+	return over_turned < over_native;
+}
 
 struct u_weave_window_metrics_in
 {
