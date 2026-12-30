@@ -1,5 +1,5 @@
 ---
-status: Proposed
+status: Accepted
 date: 2026-12-29
 deciders: project lead
 issues: [3059, 2699]
@@ -7,8 +7,11 @@ related: [ADR-007, ADR-019, ADR-020, ADR-027, ADR-033, ADR-035, ADR-047, ADR-060
 ---
 # ADR-067: Several woven windows per present-owner
 
-**Status:** Proposed (2026-12-29). Design only: this document carries header and wire
-*sketches*, no implementation. Tracking issue: #3059.
+**Status:** Accepted (2026-12-29). Implemented for the Windows D3D11 service, off by default
+(`DXR_WEAVE_MULTI_WINDOW=1` in the service's environment turns it on). The desktop-Linux
+engine is in review (#3172); macOS and Android are not started. The header
+(`XR_DXR_weave` v27) and `docs/specs/extensions/XR_DXR_weave.md` win over the sketches in
+this document. Tracking issue: #3059.
 
 ## In one paragraph
 
