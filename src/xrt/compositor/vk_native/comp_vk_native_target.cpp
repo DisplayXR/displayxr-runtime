@@ -53,6 +53,9 @@ static std::atomic<uint32_t> g_vk_repaint_presents_since_app{0};
 #include "util/comp_queue_drain.h"
 #include "util/comp_grid_rate_cap.h"
 #include "util/comp_grid_pace_mode.h"
+#ifdef XRT_OS_ANDROID
+#include "util/comp_scanout_forecast.h"
+#endif
 #include "util/comp_frame_witness.h"
 static comp_frame_witness g_frame_witness_vk{"vk"};
 
@@ -761,6 +764,13 @@ struct comp_vk_native_target
 	struct comp_residual_window residual_win;
 
 #ifdef XRT_OS_ANDROID
+	//! #3197: the forward scan-out prediction for each weave, fed by the same
+	//! timing records as @ref residual_ns. Compositor lock.
+	struct comp_scanout_forecast forecast;
+	//! The weave the next present shows (@ref comp_vk_native_target_set_present_weave).
+	struct comp_scanout_weave present_weave;
+	uint64_t forecast_last_log_ns;
+
 	/*!
 	 * #2629: when the swapchain image for this weave was acquired — the start
 	 * of the published #206 horizon (post-acquire weave start -> actual
@@ -1190,6 +1200,8 @@ create_swapchain(struct comp_vk_native_target *target)
 	// A new swapchain starts with an empty queue: nothing to drain, nothing
 	// learned about this one's floor.
 	comp_queue_drain_reset(&target->qdrain);
+	// #3197: the old swapchain's timing records are gone with it.
+	comp_scanout_forecast_reset(&target->forecast);
 	target->residual_start_ns = 0;
 	target->acquire_ns = 0;
 	target->lw_last_shown_vblank_ns = 0;
@@ -3443,6 +3455,83 @@ comp_vk_native_target_weave_to_scanout_ns(struct comp_vk_native_target *target)
 	return target->residual_ns;
 }
 
+#ifdef XRT_OS_ANDROID
+/*!
+ * #3197: `debug.dxr.vk_scanout_forecast` (default 1): 0 gives the display
+ * processor the last measured residual for every weave, the rule before #3197.
+ * Read per weave (a property lookup, no I/O) so both can be compared in one
+ * sitting; logged on change. Both rules are scored whatever this says.
+ */
+static bool
+dxr_vk_scanout_forecast_enabled(void)
+{
+	// Process-wide and unsynchronised: it only decides when to log, so two
+	// sessions racing on it at worst log the change twice.
+	static int last = -1;
+	char prop[PROP_VALUE_MAX] = {0};
+	const int now = (__system_property_get("debug.dxr.vk_scanout_forecast", prop) > 0 && prop[0] == '0') ? 0 : 1;
+	if (now != last) {
+		last = now;
+		U_LOG_W("#3197: weave horizon = %s (debug.dxr.vk_scanout_forecast=%s)",
+		        now != 0 ? "the refresh each weave is predicted to hit" : "the last measured residual",
+		        prop[0] != '\0' ? prop : "<unset>");
+	}
+	return now != 0;
+}
+
+/*!
+ * #3197: both rules on the same weaves, every 5 s. INFO, so it needs
+ * `debug.xrt.XRT_LOG=info` (the default level drops INFO); with
+ * `debug.dxr.weave_cadence_trace=1` it is a WARN row next to the #206 one, which
+ * is gated the same way.
+ */
+static void
+target_log_scanout_forecast(struct comp_vk_native_target *target, uint64_t now_ns)
+{
+	if (target->forecast_last_log_ns == 0) {
+		target->forecast_last_log_ns = now_ns;
+		return;
+	}
+	if (now_ns - target->forecast_last_log_ns <= 5ULL * 1000 * 1000 * 1000) {
+		return;
+	}
+	target->forecast_last_log_ns = now_ns;
+	const struct comp_scanout_stats st = comp_scanout_forecast_take_stats(&target->forecast);
+	if (st.scored == 0) {
+		return; // no timing records: nothing to compare
+	}
+	const enum u_logging_level level = dxr_weave_cadence_trace_target() ? U_LOGGING_WARN : U_LOGGING_INFO;
+	const double pct = 100.0 / (double)st.scored;
+	U_LOG_IFL(level, u_log_get_global_level(),
+	          "#3197: weave scan-out over 5 s, the same %llu weaves, exact/late/early: forecast %.1f/%.1f/%.1f%% "
+	          "last residual %.1f/%.1f/%.1f%%; %llu of them had a forecast; period %.3f ms; published forecast "
+	          "%llu, last residual %llu, none %llu",
+	          (unsigned long long)st.scored, st.fresh.exact * pct, st.fresh.late * pct, st.fresh.early * pct,
+	          st.last.exact * pct, st.last.late * pct, st.last.early * pct, (unsigned long long)st.forecast_scored,
+	          st.period_ns / 1e6, (unsigned long long)st.published[COMP_SCANOUT_RULE_FORECAST],
+	          (unsigned long long)st.published[COMP_SCANOUT_RULE_LAST],
+	          (unsigned long long)st.published[COMP_SCANOUT_RULE_NONE]);
+}
+
+extern "C" uint64_t
+comp_vk_native_target_state_scanout(struct comp_vk_native_target *target,
+                                    uint64_t max_horizon_ns,
+                                    struct comp_scanout_weave *out_weave)
+{
+	const bool use_forecast = dxr_vk_scanout_forecast_enabled();
+	const uint64_t now_ns = os_monotonic_get_ns();
+	target_log_scanout_forecast(target, now_ns);
+	return comp_scanout_forecast_state(&target->forecast, now_ns, comp_vk_native_target_weave_to_scanout_ns(target),
+	                                   max_horizon_ns, use_forecast, out_weave);
+}
+
+extern "C" void
+comp_vk_native_target_set_present_weave(struct comp_vk_native_target *target, const struct comp_scanout_weave *weave)
+{
+	target->present_weave = *weave;
+}
+#endif
+
 extern "C" uint64_t
 comp_vk_native_target_vblank_period_ns(struct comp_vk_native_target *target)
 {
@@ -3984,6 +4073,11 @@ target_feed_vblank_grid(struct comp_vk_native_target *target)
 						    "#2629: grid pacing THROUGHPUT -> AIM (refresh period changed)");
 					}
 					comp_weave_budget_reset(&target->wbudget);
+					// #3197: learned at the old rate. The last residual is used
+					// until records at the new one have come in.
+					if (prev != 0) {
+						comp_scanout_forecast_reset(&target->forecast);
+					}
 #endif
 				}
 			} else {
@@ -4044,10 +4138,19 @@ target_feed_vblank_grid(struct comp_vk_native_target *target)
 		return;
 	}
 
+#ifdef XRT_OS_ANDROID
+	// #3197: a hint, so that an app below the panel rate is not read as a slower panel.
+	comp_weave_pf_set_panel_period(&target->forecast.pf, target->vblank_grid.period_ns);
+#endif
+
 	// Records can arrive out of order; observe() only ever moves the anchor
 	// forward, so feeding them in whatever order the driver returns is safe.
 	for (uint32_t i = 0; i < count; i++) {
 		comp_vblank_grid_observe(&target->vblank_grid, timings[i].actualPresentTime);
+#ifdef XRT_OS_ANDROID
+		(void)comp_scanout_forecast_shown(&target->forecast, timings[i].presentID, timings[i].actualPresentTime,
+		                                  now_ns);
+#endif
 
 		// #206: resolve this record against the weave that produced it.
 		const uint32_t slot = timings[i].presentID % 16;
@@ -5705,6 +5808,13 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 {
 	struct vk_bundle *vk = target->vk;
 
+#ifdef XRT_OS_ANDROID
+	// #3197: this present's own weave. Consumed here, so that no failed present
+	// can leave it to a later one.
+	const struct comp_scanout_weave shown_weave = target->present_weave;
+	target->present_weave = {};
+#endif
+
 	// Witness counts at the dispatch point so the DComp-bridge path (which
 	// never reaches the WSI present below) is counted too — the whole point
 	// of the witness is holding on paths the latency harness cannot see.
@@ -5847,6 +5957,13 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 	VkResult res = vk->vkQueuePresentKHR(queue, &present_info);
 	target_note_swap_result(target, res, TARGET_SWAP_PRESENT);
 #ifdef XRT_OS_ANDROID
+	// #3197: book every present the engine took, in present order and before the
+	// records are read below. An uncounted one still takes a refresh, but has no
+	// id, so no record is expected for it.
+	if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+		comp_scanout_forecast_present(&target->forecast, present_time.presentID, &shown_weave,
+		                              os_monotonic_get_ns());
+	}
 	// #2629: book the vblank this present will be shown at, from where it
 	// actually returned — every present, counted or not (a #1394 recycle
 	// still takes a vblank). An overrun moves it later; the next weave then
