@@ -683,6 +683,12 @@ struct xrt_display_processor
 	 * apart by the call and does not need to: the mask says where on the
 	 * panel 3D is wished, whoever owns the pixels there.
 	 *
+	 * The DP may record and submit work that reads @p mask_view on the
+	 * runtime's queue (the bundle's main queue, under its queue lock) within
+	 * this call; the runtime keeps the image alive until that queue has
+	 * drained, but the DP must not use the view after the call returns
+	 * outside work already submitted.
+	 *
 	 * Optional — absent slot or NULL ⟹ not supported (see
 	 * @ref get_local_zone_caps). Appended per ADR-020.
 	 *
