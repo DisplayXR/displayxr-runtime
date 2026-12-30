@@ -305,6 +305,14 @@ void
 comp_vk_native_target_mark_wait_frame(struct comp_vk_native_target *target);
 
 /*!
+ * #867: the predicted display time the compositor just returned from
+ * xrWaitFrame (after its forward clamp), so the target can score it against
+ * the time that frame really lights. Desktop Linux only; a no-op elsewhere.
+ */
+void
+comp_vk_native_target_note_predicted_display(struct comp_vk_native_target *target, int64_t display_ns);
+
+/*!
  * Seed the panel period used by the #867 lookahead estimate.
  */
 void

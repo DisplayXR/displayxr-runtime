@@ -859,6 +859,8 @@ struct comp_vk_native_target
 		uint32_t queued_ahead;
 		//! #206 forward: the comp_weave_pf key of this present (0 = not recorded).
 		uint64_t fwd_seq;
+		//! #867: the display time xrWaitFrame handed the app for this frame (0 = none).
+		uint64_t display_ns;
 	} pf_ring[16];
 
 	/*!
@@ -881,6 +883,24 @@ struct comp_vk_native_target
 	bool fwd_first_logged;
 	bool fwd_grid_logged;
 	bool fwd_bad;
+
+	/*!
+	 * #867 on desktop Linux: xrWaitFrame's predicted display time from the same
+	 * present statistics as the #206 horizon. la_rwin holds the last measured
+	 * weave start -> first pixel intervals (the start stamp the wait->weave EMA
+	 * ends on). The display time the compositor handed out at the last
+	 * xrWaitFrame is noted, carried by the next app weave to its counted
+	 * present, and scored against that present's real time (la_err).
+	 */
+	struct late_weave_r_window la_rwin;
+	uint64_t la_wait_display_ns;  //!< noted at xrWaitFrame, taken by the next app weave
+	uint64_t la_frame_display_ns; //!< the current app weave's display time, taken by its present
+	struct late_weave_display_err la_err;
+	uint64_t la_last_log_ns;
+	uint64_t la_lookahead_sum_ns; //!< measured lookaheads handed out since the last summary
+	uint32_t la_lookahead_n;
+	uint32_t la_fallback_n; //!< wait_frames that fell back (unmeasured) since the last summary
+	bool la_logged;
 
 #ifdef VK_NATIVE_HAVE_PRESENT_TIMING
 	/*!
@@ -908,6 +928,7 @@ struct comp_vk_native_target
 		uint64_t id;
 		uint64_t weave_start_ns;
 		uint64_t fwd_seq;
+		uint64_t display_ns; //!< #867: see pf_ring
 	} pt_ring[16];
 	PFN_vkSetSwapchainPresentTimingQueueSizeEXT pt_set_queue_size;
 	PFN_vkGetSwapchainTimeDomainPropertiesEXT pt_get_domains;
@@ -974,7 +995,7 @@ struct comp_vk_native_target
 	uint32_t pw_cap_windows;
 	uint32_t pw_drains;
 	//! #2119/#867: xrWaitFrame return (mark) and the EMA of mark -> weave
-	//! start, the app-side half of the lookahead once depth > 1.
+	//! start, the app-side half of the lookahead (every tier since #867 on Linux).
 	uint64_t pw_wait_frame_ns;
 	double pw_wait_to_weave_ema_ns;
 	//! vkQueuePresentKHR return per present id (id % 8, keyed by
@@ -4081,6 +4102,25 @@ target_fwd_report(struct comp_vk_native_target *target, uint64_t fwd_seq, uint64
 	}
 }
 
+/*!
+ * #867: score the display time xrWaitFrame handed the app for one frame
+ * against the time that frame's first pixel really lit (present timing, else
+ * wp_presentation). @p display_ns 0 = the frame carried none (a repaint, or no
+ * xrWaitFrame before it).
+ */
+static void
+target_la_score(struct comp_vk_native_target *target, uint64_t display_ns, uint64_t present_ns)
+{
+	if (display_ns == 0 || present_ns == 0) {
+		return;
+	}
+	const int64_t err = (int64_t)present_ns - (int64_t)display_ns;
+	if (err < -200LL * 1000 * 1000 || err > 200LL * 1000 * 1000) {
+		return; // not the same frame (a correlation gone wrong), not an error sample
+	}
+	late_weave_display_err_add(&target->la_err, err, target->vblank_grid.period_ns);
+}
+
 static void
 target_fwd_log_summary(struct comp_vk_native_target *target, uint64_t now_ns, int mode)
 {
@@ -4181,7 +4221,9 @@ target_feed_present_timing(struct comp_vk_native_target *target)
 				target->residual_ns = present_ns - started;
 				target->residual_samples++;
 				comp_residual_window_add(&target->residual_win, present_ns - started);
+				late_weave_r_window_add(&target->la_rwin, present_ns - started); // #867
 			}
+			target_la_score(target, target->pt_ring[slot].display_ns, present_ns);
 			target_fwd_report(target, target->pt_ring[slot].fwd_seq, present_ns, now_ns);
 			target->pt_ring[slot].id = 0; // one report per present
 		}
@@ -4278,7 +4320,11 @@ target_feed_present_feedback(struct comp_vk_native_target *target)
 					target->residual_ns = res;
 					target->residual_samples++;
 					comp_residual_window_add(&target->residual_win, res);
+					late_weave_r_window_add(&target->la_rwin, res); // #867
 				}
+			}
+			if (!target_pt_live(target) && !s->discarded && s->vsync && s->present_ns != 0) {
+				target_la_score(target, target->pf_ring[tag % 16].display_ns, s->present_ns);
 			}
 			if (!target_pt_live(target) && !s->discarded && s->vsync && s->present_ns != 0) {
 				target_fwd_report(target, target->pf_ring[tag % 16].fwd_seq, s->present_ns, now_ns);
@@ -5025,6 +5071,19 @@ comp_vk_native_target_mark_wait_frame(struct comp_vk_native_target *target)
 }
 
 void
+comp_vk_native_target_note_predicted_display(struct comp_vk_native_target *target, int64_t display_ns)
+{
+#ifdef XRT_OS_LINUX_DESKTOP
+	if (target != NULL) {
+		target->la_wait_display_ns = display_ns > 0 ? (uint64_t)display_ns : 0;
+	}
+#else
+	(void)target;
+	(void)display_ns;
+#endif
+}
+
+void
 comp_vk_native_target_set_display_period(struct comp_vk_native_target *target, uint64_t period_ns)
 {
 #ifdef XRT_OS_WINDOWS
@@ -5061,18 +5120,70 @@ comp_vk_native_target_get_predicted_lookahead_ns(struct comp_vk_native_target *t
 	                               target->period_hint_ns);
 #elif defined(XRT_OS_LINUX_DESKTOP)
 	/*
-	 * #2119: at present_wait depth > 1 the app runs depth-1 frames further
-	 * ahead of glass, so the period x 2 constant (right for an app keeping up
-	 * at depth 1) under-predicts. Use the measured form the Windows paths use
-	 * (#867): xrWaitFrame -> weave start, plus the measured weave -> scanout
-	 * residual. At depth 1 keep the constant (0 = caller's fallback): that
-	 * case is unchanged by #2119.
+	 * #867 on desktop Linux, every pacing tier: the measured form the Windows
+	 * paths use. xrWaitFrame -> weave start (EMA), plus weave start -> first
+	 * pixel from the same present statistics as the #206 horizon (present
+	 * timing, else wp_presentation / X11 Present, else present_wait), as the
+	 * median of the last few frames. Both halves meet at the same weave-start
+	 * stamp, so the sum is xrWaitFrame -> first pixel.
+	 *
+	 * Was measured only at present_wait depth > 1 (#2119) and the period x 2
+	 * constant everywhere else, which is right only when a frame lights two
+	 * periods after xrWaitFrame. On a composited desktop with a FIFO queue it
+	 * lights ~3-4 periods after (an enable1 app: wait -> weave plus ~55 ms
+	 * weave -> scanout measured at 60 Hz), so the app rendered for a moment
+	 * ~20 ms before its frame lit. 0 (the caller's period x 2) until both
+	 * halves are measured; DXR_PREDICT_LEGACY=1 restores the constant.
 	 */
-	if (target == NULL || target_pw_depth(target) <= 1) {
+	if (target == NULL) {
 		return 0;
 	}
-	return late_weave_lookahead_ns(target->pw_wait_to_weave_ema_ns, target->residual_ns,
-	                               (double)comp_vk_native_target_vblank_period_ns(target));
+	const uint64_t period_ns = comp_vk_native_target_vblank_period_ns(target);
+	const uint64_t lookahead_ns =
+	    late_weave_lookahead_from_window_ns(target->pw_wait_to_weave_ema_ns, &target->la_rwin, (double)period_ns);
+	const uint64_t now_ns = os_monotonic_get_ns();
+	if (lookahead_ns != 0) {
+		target->la_lookahead_sum_ns += lookahead_ns;
+		target->la_lookahead_n++;
+		if (!target->la_logged) {
+			target->la_logged = true;
+			U_LOG_W(
+			    "#867: xrWaitFrame display time now measured on this target — wait->weave %.2f ms + "
+			    "weave->first pixel %.2f ms (median of the last %u presents, %s) = %.2f ms ahead, was "
+			    "2 periods = %.2f ms (DXR_PREDICT_LEGACY=1 restores that)",
+			    target->pw_wait_to_weave_ema_ns / 1e6, late_weave_r_window_median(&target->la_rwin) / 1e6,
+			    target->la_rwin.count,
+			    target_pt_live(target)       ? "present timing"
+			    : target->present_fb != NULL ? comp_vk_native_present_feedback_kind(target->present_fb)
+			                                 : "present_wait",
+			    lookahead_ns / 1e6, 2.0 * (double)period_ns / 1e6);
+		}
+	} else {
+		target->la_fallback_n++;
+	}
+	if (now_ns - target->la_last_log_ns > 5ULL * 1000 * 1000 * 1000) {
+		target->la_last_log_ns = now_ns;
+		const struct late_weave_display_err e = late_weave_display_err_take(&target->la_err);
+		if (target->la_lookahead_n != 0 || target->la_fallback_n != 0) {
+			U_LOG_I(
+			    "#867: [vk_native] xrWaitFrame display time over 5 s - %u measured (mean %.2f ms ahead: "
+			    "wait->weave %.2f + weave->first pixel %.2f), %u fallback (2 periods); frame lit minus "
+			    "display time of %u frames: mean %+.2f ms, mean |err| %.2f ms, min %+.2f, max %+.2f, "
+			    "within half a period %.0f%%",
+			    target->la_lookahead_n,
+			    target->la_lookahead_n != 0
+			        ? (double)target->la_lookahead_sum_ns / target->la_lookahead_n / 1e6
+			        : 0.0,
+			    target->pw_wait_to_weave_ema_ns / 1e6, late_weave_r_window_median(&target->la_rwin) / 1e6,
+			    target->la_fallback_n, e.n, e.n != 0 ? (double)e.sum_ns / e.n / 1e6 : 0.0,
+			    e.n != 0 ? (double)e.sum_abs_ns / e.n / 1e6 : 0.0, e.min_ns / 1e6, e.max_ns / 1e6,
+			    e.n != 0 ? 100.0 * e.within_half_period / e.n : 0.0);
+		}
+		target->la_lookahead_sum_ns = 0;
+		target->la_lookahead_n = 0;
+		target->la_fallback_n = 0;
+	}
+	return lookahead_ns;
 #else
 	(void)target;
 	return 0;
@@ -5938,6 +6049,7 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 						target->residual_ns = now_ns - started;
 						target->residual_samples++;
 						comp_residual_window_add(&target->residual_win, now_ns - started);
+						late_weave_r_window_add(&target->la_rwin, now_ns - started); // #867
 						// No feeder to call the trace (it logs from its pump).
 						target_log_residual(target);
 					}
@@ -5956,20 +6068,35 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 				// The weave starts now, after the pacing wait: the budget
 				// and the residual measure from here.
 				target->weave_start_ns = os_monotonic_get_ns();
-				// #2119/#867: xrWaitFrame -> weave start, for the lookahead.
-				if (target->pw_wait_frame_ns != 0 &&
-				    target->weave_start_ns > target->pw_wait_frame_ns) {
-					const double phi = (double)(target->weave_start_ns - target->pw_wait_frame_ns);
-					if (phi < 250e6) {
-						target->pw_wait_to_weave_ema_ns =
-						    target->pw_wait_to_weave_ema_ns == 0.0
-						        ? phi
-						        : target->pw_wait_to_weave_ema_ns * 0.9 + phi * 0.1;
-					}
-					target->pw_wait_frame_ns = 0;
-				}
 			}
 		}
+	}
+
+	/*
+	 * #2119/#867: xrWaitFrame -> weave start, the app-side half of the
+	 * lookahead. Taken here, once every pacing tier above has re-stamped
+	 * weave_start_ns (present_wait, feedback pacing, the grid, or none of them
+	 * and the unconditional stamp), because that stamp is also where every
+	 * measured weave->scanout sample starts: the two halves then add up to
+	 * xrWaitFrame return -> first pixel in every tier. Was taken in the
+	 * present_wait tier only, so an enable1 app (no present_wait) never had
+	 * the app half and kept the period x 2 constant. A repaint is not an app
+	 * frame and leaves the mark for the app weave that follows.
+	 */
+	if (!is_repaint) {
+		if (target->pw_wait_frame_ns != 0 && target->weave_start_ns > target->pw_wait_frame_ns) {
+			const double phi = (double)(target->weave_start_ns - target->pw_wait_frame_ns);
+			if (phi < 250e6) {
+				target->pw_wait_to_weave_ema_ns =
+				    target->pw_wait_to_weave_ema_ns == 0.0
+				        ? phi
+				        : target->pw_wait_to_weave_ema_ns * 0.9 + phi * 0.1;
+			}
+		}
+		target->pw_wait_frame_ns = 0;
+		// The display time this app frame was promised rides to its present.
+		target->la_frame_display_ns = target->la_wait_display_ns;
+		target->la_wait_display_ns = 0;
 	}
 #endif
 
@@ -6406,6 +6533,7 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		target->pf_ring[pf_req_seq % 16].weave_start_ns = target->weave_start_ns;
 		target->pf_ring[pf_req_seq % 16].aimed_vblank_ns = target->lw_aimed_vblank_ns;
 		target->pf_ring[pf_req_seq % 16].commit_ns = 0;
+		target->pf_ring[pf_req_seq % 16].display_ns = target->la_frame_display_ns;
 		// #2119: the ACTUAL number of our presents still outstanding at this
 		// commit (not depth - 1: the swapchain lets the app run further
 		// ahead). Drain the feedback first so the count is current.
@@ -6447,8 +6575,10 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		target->pt_ring[slot].id = pt_id;
 		target->pt_ring[slot].weave_start_ns = target->weave_start_ns;
 		target->pt_ring[slot].fwd_seq = fwd_seq;
+		target->pt_ring[slot].display_ns = target->la_frame_display_ns;
 	}
 #endif
+	target->la_frame_display_ns = 0; // one present carries it (counted or not)
 #endif
 
 	VkResult res = vk->vkQueuePresentKHR(queue, &present_info);

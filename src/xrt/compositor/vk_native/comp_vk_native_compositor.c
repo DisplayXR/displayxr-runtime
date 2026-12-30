@@ -2840,6 +2840,10 @@ vk_compositor_predict_frame(struct xrt_compositor *xc,
 		*out_predicted_display_time_ns = (int64_t)c->last_display_time_ns + 1;
 	}
 	c->last_display_time_ns = (uint64_t)*out_predicted_display_time_ns;
+	if (c->target != NULL) {
+		// #867: scored against the time this frame really lights (desktop Linux).
+		comp_vk_native_target_note_predicted_display(c->target, *out_predicted_display_time_ns);
+	}
 
 	return XRT_SUCCESS;
 }
@@ -2996,6 +3000,10 @@ vk_compositor_wait_frame(struct xrt_compositor *xc,
 		*out_predicted_display_time_ns = (int64_t)c->last_display_time_ns + 1;
 	}
 	c->last_display_time_ns = (uint64_t)*out_predicted_display_time_ns;
+	if (c->target != NULL) {
+		// #867: scored against the time this frame really lights (desktop Linux).
+		comp_vk_native_target_note_predicted_display(c->target, *out_predicted_display_time_ns);
+	}
 
 	return XRT_SUCCESS;
 }
