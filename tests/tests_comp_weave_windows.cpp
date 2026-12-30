@@ -118,6 +118,25 @@ TEST_CASE("weave windows: create, select and destroy")
 	CHECK_FALSE(comp_weave_window_table_select(&t, id_b));
 }
 
+TEST_CASE("weave windows: every window closed is not the same as never having had one")
+{
+	comp_weave_window_table t;
+	comp_weave_window_table_init(&t);
+	CHECK_FALSE(comp_weave_window_table_all_closed(&t));
+
+	uint32_t slot = 0, a = 0, b = 0;
+	REQUIRE(comp_weave_window_table_create(&t, &slot, &a) == XRT_SUCCESS);
+	REQUIRE(comp_weave_window_table_create(&t, &slot, &b) == XRT_SUCCESS);
+	CHECK_FALSE(comp_weave_window_table_all_closed(&t));
+	(void)comp_weave_window_table_destroy(&t, a);
+	CHECK_FALSE(comp_weave_window_table_all_closed(&t));
+	(void)comp_weave_window_table_destroy(&t, b);
+	CHECK(comp_weave_window_table_all_closed(&t));
+
+	REQUIRE(comp_weave_window_table_create(&t, &slot, &a) == XRT_SUCCESS);
+	CHECK_FALSE(comp_weave_window_table_all_closed(&t));
+}
+
 TEST_CASE("weave windows: the limit, and ids are never reused")
 {
 	comp_weave_window_table t;

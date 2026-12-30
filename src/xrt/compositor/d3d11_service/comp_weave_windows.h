@@ -79,6 +79,13 @@ comp_weave_window_table_uses_objects(const struct comp_weave_window_table *t)
 	return t->live > 0;
 }
 
+//! Did this client use window objects and has none left (every window closed)?
+static inline bool
+comp_weave_window_table_all_closed(const struct comp_weave_window_table *t)
+{
+	return t->live == 0 && t->last_id != 0;
+}
+
 //! The slot of window @p id, or COMP_WEAVE_WINDOW_IMPLICIT (0) when there is none.
 static inline uint32_t
 comp_weave_window_table_find(const struct comp_weave_window_table *t, uint32_t id)

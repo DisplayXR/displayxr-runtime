@@ -192,7 +192,9 @@ publishes its per-region 3D wish to its own display processor, withdrawn when it
 override (#3100, `comp_override_wish_policy.h`). While that present-owner is flat, with or
 without a shell, the panel DP asks for 2D: the vendor keeps the lens on as long as any live DP
 asks for 3D, so its standing request would hold the lens over a flat page (#3105,
-`comp_panel_vote_policy.h`). The session's recorded 3D state does not change.
+`comp_panel_vote_policy.h`). The same holds after such a client closed its last weave window
+(ADR-067): nothing is on the panel, so its display processor asks for 2D and is released with
+the weave-idle time. The session's recorded 3D state does not change.
 
 ## 3. What changes, by site (grep by name — lines drift)
 
