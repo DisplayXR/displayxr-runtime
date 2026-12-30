@@ -1074,6 +1074,45 @@ comp_weave_eye_cross_pick(const struct comp_weave_eye_cand *cands, uint32_t coun
 	return r;
 }
 
+/*!
+ * The implicit window of a present-owner session (one without window objects)
+ * as a candidate for @ref comp_weave_eye_cross_pick, so that the one rule also
+ * covers a service without window objects.
+ *
+ * Outside a workspace an eye query without a window went to the panel display
+ * processor, or to the asking client's own. Neither weaves the present-owner's
+ * window, so a vendor may rest its tracking, and it then answers one point for
+ * both eyes: a page stayed flat for 71 s while the display processor that wove
+ * it followed the viewer. Under a workspace controller the implicit window is
+ * no candidate here: the foreground override rule decides there (#3100).
+ *
+ * The implicit window has no "woven" state of its own. Its own display
+ * processor exists while its session weaves and is destroyed when the session
+ * stops (weave-idle release), so having one counts as woven.
+ *
+ * @param present_owner   The session is a weave present-owner.
+ * @param uses_objects    It has window objects: they stand for it, not this window.
+ * @param workspace_mode  A workspace controller runs.
+ * @param has_own_dp      The implicit window has a display processor of its
+ *                        own (not the shared panel one), and it can be read now.
+ * @param own             The session is the one that asks.
+ * @param same_window     It is bound to the OS window the locate is for.
+ */
+static inline struct comp_weave_eye_cand
+comp_weave_eye_cand_implicit(
+    bool present_owner, bool uses_objects, bool workspace_mode, bool has_own_dp, bool own, bool same_window)
+{
+	struct comp_weave_eye_cand c = {false, false, false, false, false, false, 0};
+	c.live = present_owner && !uses_objects && !workspace_mode;
+	c.dp_ready = c.live && has_own_dp;
+	c.woven = c.dp_ready;
+	c.own = own;
+	c.same_window = same_window;
+	c.session_screen = true; // the implicit window's display processor is made for the primary screen
+	// born stays 0: among equals, the implicit window of the lowest client slot.
+	return c;
+}
+
 /*
  *
  * ADR-067: why a window object is not created.

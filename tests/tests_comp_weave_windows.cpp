@@ -1454,3 +1454,73 @@ TEST_CASE("weave window create: a refusal is logged once per session and reason"
 	REQUIRE_FALSE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_OK));
 	REQUIRE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_LIMIT));
 }
+
+// Without window objects: the implicit window of a present-owner session
+// answers through the same rule (comp_weave_eye_cand_implicit).
+
+namespace {
+const bool PRESENT_OWNER = true, NO_OBJECTS = false, NO_WORKSPACE = false, HAS_DP = true;
+} // namespace
+
+TEST_CASE("weave eye cross: outside a workspace a present-owner's own implicit weave DP answers its locates")
+{
+	struct comp_weave_eye_cand c[] = {
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE),
+	};
+	REQUIRE(comp_weave_eye_cross_pick(c, 1, -1).from == COMP_WEAVE_EYE_FROM_OWN);
+	// Its own first, also while another session weaves too.
+	struct comp_weave_eye_cand two[] = {
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE),
+	};
+	REQUIRE(comp_weave_eye_cross_pick(two, 2, 0).from == COMP_WEAVE_EYE_FROM_OWN);
+}
+
+TEST_CASE("weave eye cross: the session that only locates is answered by the implicit window of the one that weaves")
+{
+	// The browser without window objects: the locating session has no display
+	// processor of its own, the weaving session has one on its window.
+	struct comp_weave_eye_cand c[] = {
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OWN, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	};
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 2, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SCREEN);
+	REQUIRE(r.index == 1);
+	// A locate for a window object of the asker, bound to the OS window the other session weaves.
+	c[1] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, SAME);
+	r = comp_weave_eye_cross_pick(c, 2, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW);
+	REQUIRE(r.index == 1);
+}
+
+TEST_CASE("weave eye cross: with no present-owner weaving, the rule from before answers")
+{
+	struct comp_weave_eye_cand c[] = {
+	    // An ordinary client.
+	    comp_weave_eye_cand_implicit(false, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    // A present-owner that weaves on the shared panel DP, or is weave-idle released, or busy.
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OWN, ELSEWHERE),
+	    // A session with window objects: they stand for it, not its implicit window.
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, true, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    // Under a workspace controller the foreground override rule decides (#3100).
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, true, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, true, HAS_DP, OWN, ELSEWHERE),
+	};
+	const struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 6, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	REQUIRE(r.index == -1);
+}
+
+TEST_CASE("weave eye cross: two weaving present-owners do not take turns for a third session")
+{
+	struct comp_weave_eye_cand c[] = {
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	};
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, -1).index == 0);
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, 1).index == 1); // stays with the one that answered
+	c[1] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OTHER, ELSEWHERE);
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, 1).index == 0); // it stopped weaving
+}
