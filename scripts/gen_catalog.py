@@ -10,7 +10,7 @@ https://updates.displayxr.org/catalog/v1/stable.json (+ .sig) by
 
     gen_catalog.py generate --out DIR [--no-sign] [--versions versions.json]
                             [--download-dir DIR] [--verifier powershell|none]
-                            [--previous URL|FILE] [--out-v2 DIR2]
+                            [--previous URL|FILE] [--out-v2 DIR2] [--mirror-base URL]
     gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig] [--assets DIR]
     gen_catalog.py validate-detect displayxr-detect.json
     gen_catalog.py pending  DIR/stable.json [--v2 DIR2/stable.json]
@@ -1972,6 +1972,84 @@ def parse_sha256sums(text):
     return out
 
 
+# A second copy of release assets, for networks where GitHub is slow or blocked (on
+# some networks in China it delivers about 10 KB/s). `--mirror-base` names it; the
+# copy of https://github.com/<o>/<r>/releases/download/<tag>/<file> lives at
+# <base>/<o>/<r>/<tag>/<file>. dxr-get tries `urls` in order and moves on only when a
+# host fails, never when it is merely slow, so a mirror is listed FIRST. It is listed
+# only when it serves exactly the asset's bytes (size and sha256, checked here: dxr-get
+# stops at a hash mismatch rather than trying the next URL). Only Authenticode assets: an
+# ed25519 asset's `.sig` beside each URL is not mirrored.
+GITHUB_RELEASE_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/download/([^/?#]+)/([^/?#]+)$")
+
+
+def mirror_url_for(urls, base):
+    """The mirror URL of an asset whose `urls` hold a GitHub release download URL, else None."""
+    for u in urls or []:
+        m = GITHUB_RELEASE_URL_RE.match(str(u))
+        if m:
+            return base.rstrip("/") + "/" + "/".join(m.groups())
+    return None
+
+
+def mirror_matches(url, size, sha256, timeout=120):
+    """True when url serves exactly `size` bytes hashing to `sha256`. The copy is
+    downloaded and hashed here, because dxr-get stops at a hash mismatch instead of
+    trying its next URL: a damaged mirror copy must never be listed first."""
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    h, n = hashlib.sha256(), 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status != 200 or r.headers.get("Content-Length") != str(size):
+                return False
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if n > size:
+                    return False
+                h.update(chunk)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    return n == size and h.hexdigest() == sha256
+
+
+def add_mirror_urls(catalog2, base, check=mirror_matches):
+    """Put the mirror copy first in every Authenticode asset's `urls` (items and external
+    prerequisites) when the mirror serves the asset's exact bytes (size and sha256).
+    Returns (listed, missing): file names."""
+    if not base.startswith("https://"):
+        raise ValueError("--mirror-base must be an https URL")
+    listed, missing = [], []
+
+    def visit(o):
+        if isinstance(o, dict):
+            sig = o.get("signature")
+            if (isinstance(o.get("urls"), list) and isinstance(o.get("size"), int)
+                    and isinstance(o.get("sha256"), str)
+                    and isinstance(sig, dict) and sig.get("kind") == "authenticode"):
+                url = mirror_url_for(o["urls"], base)
+                if url and url not in o["urls"]:
+                    if check(url, o["size"], o["sha256"]):
+                        o["urls"] = [url] + o["urls"]
+                        listed.append(o.get("file") or url)
+                    else:
+                        missing.append(o.get("file") or url)
+            for v in o.values():
+                visit(v)
+        elif isinstance(o, list):
+            for v in o:
+                visit(v)
+
+    visit(catalog2)
+    info(f"mirror {base}: listed {', '.join(listed) or 'no files'}")
+    if missing:
+        info(f"mirror {base}: not (yet) there or not matching: {', '.join(missing)}")
+    return listed, missing
+
+
 def fetch_text_url(url, limit=1 << 20):
     req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -2725,6 +2803,12 @@ def cmd_generate(args):
         probe = resolve_probe(VERIFIERS[args.verifier], download_dir)
         catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra,
                                     external_assets=external_assets, probe=probe)
+        if getattr(args, "mirror_base", None):
+            _, missing = add_mirror_urls(catalog2, args.mirror_base)
+            # The publish workflow re-runs while copies are still on their way.
+            os.makedirs(args.out_v2, exist_ok=True)
+            with open(os.path.join(args.out_v2, "mirror-pending.txt"), "w", encoding="utf-8") as f:
+                f.write("".join(f"mirror:{m}\n" for m in missing))
         problems = validate_v2(catalog2, pack_hashes(getattr(args, "pack", None)))
         if problems:
             sys.exit("error: generated schema-2 catalog is invalid: " + "; ".join(problems))
@@ -2922,6 +3006,9 @@ def main():
     g.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",
                    help="a model pack manifest (or a directory of *.models.json): no schema-2 asset may "
                         "hash to one of its files or build sources (§5.6.6); repeatable")
+    g.add_argument("--mirror-base", metavar="URL",
+                   help="schema 2 only: list a mirror copy of each signed GitHub release asset first, "
+                        "at URL/<org>/<repo>/<tag>/<file>, when the mirror holds a file of the asset's size")
     g.set_defaults(func=cmd_generate)
 
     v = sub.add_parser("verify", help="check a catalog's signature and basic invariants")

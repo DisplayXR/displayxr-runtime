@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | **Extension Name** | `XR_DXR_stereo_camera` |
-| **Spec Version** | 9 |
+| **Spec Version** | 10 |
 | **Extension Type** | Instance extension, service path only (an in-process instance enumerates zero cameras) |
 | **Header** | [`src/external/openxr_includes/openxr/XR_DXR_stereo_camera.h`](../../../src/external/openxr_includes/openxr/XR_DXR_stereo_camera.h) (+ its `index.json` catalog note) |
 | **Status** | **R1 implemented** (runtime, hardware-free): header, plug-in slots, service camera manager, IPC, OpenXR entry points, sim_display fake, `displayxr-cli camera`, selftest check. **R2 implemented**: the service-side rectifier (`u_stereo_rectify`, CPU) — RECTIFIED frames + rectified calibration from any CALIBRATED source, golden-tested against OpenCV, and a distorted sim fake with ground truth. **Not yet:** consent / indicator / foreground rule (R3 — deny-by-default hooks in place), GPU transports (the rectifier has the seam), state-change events, the Leia provider (L1), the browser (B1). **Amendment 4 implemented** (2026-10-07): a vendor-neutral, service-owned source for plain UVC side-by-side stereo webcams (§9a) — Windows Media Foundation; desktop Linux V4L2 since 2026-10-18 (§9a; no SBS webcam has run on it yet). Provisional type values `1004999300–310` (relocated from `290–300` when `XR_DXR_weave` v14 took `290`; `XR_DXR_lift` holds `270–289`), pending Khronos registry |
@@ -11,6 +11,7 @@
 | **Decision record** | [ADR-043](../../adr/ADR-043-stereo-camera-source.md) |
 | **Spec v8** (2026-11) | **Implemented** (runtime, hardware-free): capture modes with service-side downscaling (§5.5), focus / metering / exposure controls with one holder per camera and the per-frame capture state (§5.6), stills over a read-only shared-memory section (§5.7), plug-in slots (§9b), sim_display fake, `displayxr-cli camera modes / set / still`. **Not yet:** the `AHardwareBuffer` still transport; the Leia provider's implementation of the §9b slots. Known limits: §5.8 |
 | **Spec v9** (2026-12) | **Stage 1 implemented behind the kill switch, default off** (design accepted 2026-12-03; decisions: §5.10.11; stage order: §5.10.10). GPU-buffer frame delivery (§5.10): a stream asks for `AHARDWAREBUFFER` and gets one AHardwareBuffer per eye per frame, held until `xrReleaseStereoCameraFrameDXR`; per-camera discovery, fallback to shared memory at start, explicit lifetime and drop rules, privacy binding of exported buffers, proposed plug-in slots (§9c). The header carries the v9 structs; with the kill switch off (the default) no camera sets the `AHARDWAREBUFFER` transport bit, so nothing changes for any client |
+| **Spec v10** (2026-12) | **Implemented on Windows, default off** (`DXR_STEREO_CAMERA_D3D11=1`, a managed setting). D3D11 texture delivery (§5.11): a stream asks for `D3D11_TEXTURE` and gets its frames in three shared textures on the adapter it names, with a ready fence and a release fence |
 | **Plug-in contract** | appended `xrt_plugin_iface` camera slots, `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA` (§9); v8 slots `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL` (§9b) |
 | **Second source** | the service's own UVC side-by-side webcam source, opt-in per device (§9a, ADR-043 Amendment 4) |
 | **Browser / Android integration + plan** | [roadmap/stereo-camera-source.md](../../roadmap/stereo-camera-source.md) |
@@ -134,8 +135,9 @@ typedef struct XrStereoCameraPropertiesDXR {
     XrStereoCameraFlagsDXR     flags;
     XrStereoCameraStateDXR     state;
     XrExtent2Di                eyeExtent;         // native per-eye size (e.g. 640x480)
-    float                      maxFrameRate;      // Hz the source delivers: MEASURED by the service after its
-                                                  // first open, else the vendor's value; 0 = not known yet
+    float                      maxFrameRate;      // highest Hz the source delivers: the higher of the vendor's
+                                                  // value and the rate MEASURED by the service after its first
+                                                  // open; 0 = not known yet
     float                      baselineMm;        // |T| of the pair; 0 if uncalibrated (a §9a UVC camera: the
                                                   // CONFIGURED nominal value, else 0)
     float                      horizontalFovDeg;  // per eye, rectified; 0 if uncalibrated (§9a: as baselineMm)
@@ -463,10 +465,9 @@ stays byte-stable while pinned. A 1280×480 NV12 frame is 0.9 MB — 27 MB/s at 
 path is the simple, universal, low-integrity-friendly default (a section can carry a Low-IL
 label; a GPU share cannot be imported by every sandbox).
 
-**GPU transports (optional, per camera).** `D3D11_TEXTURE` follows the `XR_DXR_weave` output
-contract (NT shared handle or legacy DXGI handle for Low-IL callers, a shared fence, handles
-handed out on first acquire and on reallocation, NULL otherwise) over the same 3-slot pinning
-rule. `AHARDWAREBUFFER` is specified by v9 (§5.10): not a ring of runtime buffers but the
+**GPU transports (optional, per camera).** `D3D11_TEXTURE` (spec v10, Windows, §5.11): three
+shared textures on the client's adapter, one per ring slot, with a ready fence and a release
+fence. `AHARDWAREBUFFER` is specified by v9 (§5.10): not a ring of runtime buffers but the
 source's own per-eye buffers, held per frame. Worth it only for large colour sources (a tablet's
 rear pair); implementations may omit both, and the shared-memory path stays the default and the
 fallback.
@@ -1119,6 +1120,68 @@ stills in GPU mode.
 | 8 | Merging the header | **Merge this spec and header before the implementation** |
 | 9 | Refinement with GPU-only buffers | **Paused in stage 1** when the buffers are not CPU-mappable; the last fit stays in force, and `PAUSED_BIT` says so. With CPU-mappable buffers it runs from the GPU frames, off the camera thread |
 | 10 | Kill-switch default in the first release carrying the code | **Off** (opt-in through `debug.dxr.scam_gpu_buffers=1` / `DXR_STEREO_CAMERA_GPU_BUFFERS=1`); on after device validation |
+
+### 5.11 D3D11 texture delivery (spec v10, Windows)
+
+**Status: implemented in the Windows service, default off.** `DXR_STEREO_CAMERA_D3D11=1` turns it
+on. It is a managed setting (`displayxr-cli perf set DXR_STEREO_CAMERA_D3D11 1`, or the
+machine store), because the service starts with the logon environment and an environment
+variable alone does not reliably reach it. Off: a `D3D11_TEXTURE` stream starts on shared memory
+with `fallbackReason` DISABLED, never a start failure.
+
+```c
+// on XrStereoCameraStreamCreateInfoDXR::next, transport D3D11_TEXTURE
+typedef struct XrStereoCameraStreamD3D11InfoDXR {
+    XrStructureType type; const void* XR_MAY_ALIAS next;
+    uint64_t adapterLuid;            // 0 = the runtime's default adapter
+} XrStereoCameraStreamD3D11InfoDXR;
+
+// on XrStereoCameraStreamInfoDXR::next, after start
+typedef struct XrStereoCameraStreamD3D11TexturesDXR {
+    XrStructureType type; void* XR_MAY_ALIAS next;
+    XrStereoCameraHardwareBufferFallbackDXR fallbackReason;
+    uint32_t dxgiFormat;             // NV12 = 103, B8G8R8A8_UNORM = 87, R8_UNORM = 61
+    uint64_t adapterLuid;            // the adapter actually used
+    uint32_t textureCount;           // 3
+    uint64_t textures[3];            // NEW NT handles, caller closes
+    uint64_t readyFence;
+    uint64_t releaseFence;
+} XrStereoCameraStreamD3D11TexturesDXR;
+
+// on XrStereoCameraFrameDXR::next, per acquire
+typedef struct XrStereoCameraFrameD3D11TextureDXR {
+    XrStructureType type; void* XR_MAY_ALIAS next;
+    uint64_t readyValue;             // 0 on a stream that runs on shared memory
+} XrStereoCameraFrameD3D11TextureDXR;
+```
+
+**Use.** Create the stream with `D3D11_TEXTURE` and the LUID of the device that will open the
+textures (a shared texture opens only on the adapter it was made on). After start, read the
+handles from `xrGetStereoCameraStreamInfoDXR` and open them with `OpenSharedResource1` and
+`OpenSharedFence`. They are made for this start: after a stop and a new start, read them again.
+Each frame names its texture by `XrStereoCameraFrameDXR::slot`:
+
+| step | who | what |
+|---|---|---|
+| ready | client | GPU-wait `readyFence` for `readyValue` before reading the texture |
+| release | client | after queueing the last read, `Signal(releaseFence, readyValue)` |
+| reuse | runtime | writes a texture again only once the release fence reached the value of the frame last acquired from it; it never waits for that and skips the frame for this stream instead. A client that never signals stops getting frames after two acquires |
+
+Latest-wins and pinning are the shared-memory ring's: the texture of a stream's latest acquire
+is not written.
+
+**How the service fills the textures.** The shared-memory ring stays (the format conversion
+writes it) and every published slot is copied with `UpdateSubresource` into the texture of the
+same index, on a device the service keeps per adapter. When the camera's own frames are already
+on the GPU on that adapter (a rectified NV12 stream at the source's size), the frame is drawn
+into the texture on the camera's device instead, with no CPU copy. The ready fence's values
+always complete in order: when the device that signals changes, the new one first waits for the
+last value the other signalled. The camera's 5-second stats line counts `d3d11: gpu` (drawn),
+`cpu` (uploaded) and `fail` (the GPU draw was not available).
+
+**Fallbacks.** At start, never a failure: `DISABLED` (switched off, or not Windows), `SOURCE`
+(no device or textures on that adapter), `OUTPUT` (an app share, ADR-061). Every handle is then 0
+and the stream runs on shared memory.
 
 ## 6. Coexistence with eye tracking
 
@@ -2045,6 +2108,7 @@ camera state change and per stream start/stop with the peer executable; INFO sta
 
 | Version | Change |
 |---|---|
+| 10 | **D3D11 texture delivery on Windows** (§5.11), appended, nothing renumbered, no struct changes size: `XrStereoCameraStreamD3D11InfoDXR` (1004999475, on the stream create info: the adapter), `XrStereoCameraStreamD3D11TexturesDXR` (1004999476, on the stream info: three shared textures, a ready fence, a release fence), `XrStereoCameraFrameD3D11TextureDXR` (1004999477, on a frame: the ready value). The runtime never waits on the release fence; an unreleased texture's frame is skipped for that stream. Default off (`DXR_STEREO_CAMERA_D3D11`, managed setting); a request it cannot serve starts on shared memory with a `fallbackReason` |
 | 9 (design accepted 2026-12-03; stage 1 implemented behind the kill switch, default off) | **GPU-buffer frame delivery** (§5.10; decisions §5.10.11, stages §5.10.10), appended, nothing renumbered, no struct changes size: `XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR` now means one AHardwareBuffer per eye per frame (the source's own buffers, by reference), not a ring. `XrStereoCameraHardwareBufferCapabilitiesDXR` (1004999471, on the properties: `supportedOutputs`, `maxHeldFrames`; offered exactly when `supportedTransports` has the bit), `XrStereoCameraStreamHardwareBufferInfoDXR` (1004999472, on the stream info: `fallbackReason`, granted `maxHeldFrames`), `XrStereoCameraFrameHardwareBuffersDXR` (1004999473, required on a GPU-buffer acquire: buffers, `bufferSetId` / `bufferIndex`, `eyeRect`, `eyeRotation`, acquire fences, Y'CbCr model / range), `XrStereoCameraFrameReleaseInfoDXR` (1004999474) + `xrReleaseStereoCameraFrameDXR`, `XR_STEREO_CAMERA_SLOT_NONE_DXR`, `XrStereoCameraOutputFlagsDXR`, `XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR` = 5. Start falls back to shared memory instead of failing; a held frame is never written; per-stream holding cap + source budget so no client can block the camera; reclaim on stop / end / withhold / disconnect; client release fences waited by the runtime, never forwarded to the source; an exported buffer set serves one client and stops being written when that client's entitlement ends. Revised 2026-12-04 after the first device run: a frame behind an unsignalled release fence is no longer held by the app (a per-stream pending-release allowance of 2 against the camera's budget; `NOT_READY` past it); `XR_STEREO_CAMERA_VERTICAL_REFINEMENT_PAUSED_BIT_DXR` = 0x2; the refinement and shared-memory consumers are served from CPU-mappable GPU frames. Kill switch `DXR_STEREO_CAMERA_GPU_BUFFERS` / `debug.dxr.scam_gpu_buffers`. Proposed plug-in slots (§9c, `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES`) land in a separate header PR. No runtime offers the transport while the kill switch is off (the default) |
 | 8 | A camera app, not only a call (appended; no public struct changes size; nothing renumbered). **Modes** (§5.5): `xrEnumerateStereoCameraModesDXR` → `XrStereoCameraModeDXR` (`XR_TYPE_STEREO_CAMERA_MODE_DXR` = 1004999319; flags `DEFAULT` / `STREAM` / `STILL`), every camera lists at least its default; `XrStereoCameraStreamModeInfoDXR` (1004999460) chained on the stream create info (absent = the default mode, v7 unchanged) or on the calibration query (numbers for that size); every mode has the default's horizontal field of view about the same axis with a possibly different vertical extent (a 4:3 mode beside a 16:9 default), its calibration derived from the default's (scale by width, principal point kept about the centre); the source runs the smallest mode serving every started stream, the others get their centred rows downscaled by the service (never letterboxed or stretched), a start no single mode can serve with the started streams is `BUSY`, a switch is a reconfigure gap (≤ 500 ms) and never ends a stream unless the source refuses it (then `SOURCE_BUSY` for the streams it cannot serve). **Controls** (§5.6): `XrStereoCameraControlCapabilitiesDXR` (1004999461) chained on the properties; `xrSetStereoCameraControlsDXR` (`XrStereoCameraControlsDXR`, 1004999462: focus mode, focus distance in dioptres, metering point in the stream's left eye, EV) / `xrReleaseStereoCameraControlsDXR`; one holder per camera (`XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR` = −1004999468), started streams only, frames-withheld streams refused, and the hold is lost the moment the holder's frames are withheld (the client is told `SUSPENDED`, re-applies on `AVAILABLE`); `XrStereoCameraCaptureResultDXR` (1004999463) chained on a frame or a still. **Stills** (§5.7): `xrRequestStereoCameraStillDXR` (`XrStereoCameraStillRequestDXR`, 1004999464) → `XrEventDataStereoCameraStillReadyDXR` (1004999466) / `…StillFailedDXR` (1004999467) → `xrAcquireStereoCameraStillDXR` (`XrStereoCameraStillDXR`, 1004999465: a read-only section + layout, chained capture result + calibration) / `xrReleaseStereoCameraStillDXR`; one still per stream at a time; the stream may pause (≤ 1 s) and resumes by itself; a tracking-shared camera may refuse or downsize. Shared memory only; the `AHardwareBuffer` still transport is the next step (1004999469 held back). Hardened against the first real source (Leia Android): `XrStereoCameraStillDXR::sourceFlags` with `XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR` (a per-lens JPEG still), `XrStereoCameraControlCapabilitiesDXR::defaultFocusDistanceDiopters` (a pair's fixed default focus; −1 = not fixed / unknown) — both in what was tail padding, no size change; a mode's `maxFrameRate` 0 = not known yet, measured once it runs; per-eye capture times only when each lens is stamped on its own; a pair may advertise only `MANUAL` + `LOCKED`. Plug-in contract §9b: eight appended slots (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL`), no ABI bump **Refinement for RAW consumers** (§5.9): `XrStereoCameraVerticalRefinementDXR` (`XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR` = 1004999470) chained on the calibration query; the refinement now also runs with only RAW streams started. The `rightFromLeft` convention is stated with its equations (§4) — no number changed. **Plug-in calibration changes** (§9b): appended slot `stereo_camera_get_calibration_generation` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`): the service re-reads a camera's calibration when its plug-in's generation moves, rebuilds the rectifier and moves `calibrationGeneration`; no struct changes size. **Calibration source** (§4, §9b): `XrStereoCameraCalibrationDXR::source` (`XrStereoCameraCalibrationSourceDXR`: `UNKNOWN` / `FACTORY` / `MEASURED`) for `RAW` and `RECTIFIED` alike, in what was tail padding (no 64-bit size change); plug-in side `xrt_plugin_stereo_camera_calibration::source`, appended and `struct_size`-gated (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE`), re-read with the calibration on a generation change; a plug-in without it reads `UNKNOWN`. |
 | 7, as built | No API change. NV12/BGRA conversions are BT.601 full range (§5.3). |

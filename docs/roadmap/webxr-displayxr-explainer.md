@@ -1,291 +1,109 @@
-# Inline 3D for the Web — an auto-stereo (glasses-free) WebXR display module
+# Inline 3D: glasses-free 3D elements in ordinary web pages
 
-**A WICG-style explainer.** Status: **Draft / pre-incubation.** This is a strawman
-for discussion with the W3C Immersive Web Community Group, backed by a working
-vendor-agnostic reference stack (DXR weave RPC + a Chromium-faithful CEF host;
-see [`webxr-support.md`](webxr-support.md)). It is **not** a shipped standard.
+**Explainer. Status: draft for discussion** with the W3C Immersive Web Community Group. It builds on WebXR's `inline-stereo` feature ([webxr#1436](https://github.com/immersive-web/webxr/pull/1436)) and replaces our [earlier proposal](https://github.com/DisplayXR/displayxr-runtime/blob/35d1a3cc5242/docs/roadmap/webxr-displayxr-explainer.md) of a separate `inline-3d` session mode.
 
-Authors: DisplayXR. Feedback / issues: this repository.
+Authors: DisplayXR.
 
----
+## Summary
 
-## TL;DR
+Some laptops, monitors, tablets and phones show 3D without glasses. A web page should be able to show one element in 3D on them, while the rest of the page stays flat.
 
-Glasses-free 3D displays (lenticular / parallax-barrier "light-field" panels) are
-shipping in laptops and monitors. They show real depth to the naked eye by
-**interleaving (weaving) a stereo pair under the panel's optics** and steering the
-two views to the viewer's eyes via face tracking. Today only **native** apps can
-drive them. The web cannot — there is no way for a page to say "render *this
-element* in 3D" and have the browser weave it.
+WebXR now has the base for this. A page asks for an ordinary `inline` session with the `inline-stereo` feature, gets a left and a right view, and draws both into its own canvas. We support that design and plan to add it to our Chromium-based browser.
 
-This explainer proposes a small **non-immersive WebXR module** that lets a page
-make **one or more individual DOM elements** auto-stereo, while the rest of the page
-stays ordinary 2D. It deliberately **reuses the existing WebXR rendering loop**
-(views, viewer pose, per-eye projection) so any three.js / WebGL / WebGPU developer
-already knows the API. The single genuinely new browser capability is **handing the
-element's rendered stereo pair to the OS display runtime to weave**, and compositing
-the woven result back at the element's committed on-screen rect — **the browser
-never contains any weave or vendor code.**
+Displays of this kind need a few things the spec does not settle yet. We ask for five small clarifications or additions. The first matters most: **the display decides how many views there are, and the page draws all of them.**
 
 ```js
-// Feature-detect a glasses-free 3D display.
-if (await navigator.xr.isSessionSupported('inline-3d')) {
-  const session = await navigator.xr.requestSession('inline-3d');
+const session = await navigator.xr.requestSession('inline', {
+  requiredFeatures: ['inline-stereo'],
+  optionalFeatures: ['secondary-views'],   // "I can draw more than two views"
+});
+session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+const space = await session.requestReferenceSpace('viewer');
 
-  // Bind the session to a DOM element — the browser weaves into its rect.
-  const canvas = document.querySelector('#hero');
-  const layer = new XRDisplayLayer(session, canvas, { /* gl/gpu binding */ });
-  session.updateRenderState({ layers: [layer] });
-
-  // Standard WebXR render loop — two views (eyes), off-axis projection.
-  session.requestAnimationFrame(function render(t, frame) {
-    const pose = frame.getViewerPose(refSpace);
-    for (const view of pose.views) {          // left + right
-      const vp = layer.getViewport(view);
-      gl.viewport(vp.x, vp.y, vp.width, vp.height);
-      drawScene(view.projectionMatrix, view.transform.inverse.matrix);
-    }
-    session.requestAnimationFrame(render);
-  });
-}
+session.requestAnimationFrame(function draw(time, frame) {
+  session.requestAnimationFrame(draw);
+  const layer = session.renderState.baseLayer;
+  const pose = frame.getViewerPose(space);
+  if (!pose) return;
+  for (const view of pose.views) {          // two today, more where the display has more
+    const v = layer.getViewport(view);
+    gl.viewport(v.x, v.y, v.width, v.height);
+    drawScene(view.projectionMatrix, view.transform.inverse.matrix);
+  }
+});
 ```
 
----
+By the spec's current rules this request needs a click: `inline-stereo` alone is exempt from the click rule, but together with `secondary-views` the whole request is refused, even when `secondary-views` is only optional. See request 1.
 
-## The problem
+## The displays
 
-1. **The hardware is real and growing.** Lenticular / parallax-barrier auto-stereo
-   panels (e.g. Leia, and others) ship in consumer laptops and monitors. They are
-   glasses-free: the viewer just looks at the screen and sees depth.
+A glasses-free display sends different pictures in different directions. Two kinds matter here:
 
-2. **Only native apps can use them.** Driving such a panel means producing a stereo
-   pair, weaving it (a vendor-specific, per-display-calibrated shader), and steering
-   it with eye tracking. That lives behind a native runtime (OpenXR / vendor SDK).
-   The web platform has **no API** to reach it.
+- **Two views, with eye tracking.** The display finds the viewer's eyes and steers one picture to each.
+- **Many views.** The display shows four, eight or more pictures side by side in space. Each eye sees the one it is in, and several people can watch.
 
-3. **The naive workarounds are wrong.** A page *could* try to fake it with a
-   side-by-side image, but it cannot weave (no access to the panel's optics or eye
-   tracker), cannot get glasses-free depth, and cannot follow the viewer's head for
-   correct parallax. Browser-side "just composite an overlay window" approaches give
-   wrong z-order, scroll-chase lag, and no access to the page's own WebGL content.
+Both need a last step that mixes the pictures for the optics of that one panel. This step ("weaving") belongs to the display maker's software. **It stays out of the browser and out of the standard.** The browser hands over the drawn views and gets a picture back.
 
-4. **Mixed 2D/3D is the point.** The web is overwhelmingly 2D. The valuable case is
-   a *mostly-2D page with a few 3D elements* — a product viewer, a map, a model, a
-   game canvas — not a whole-screen immersive takeover. The unit of 3D should be a
-   **DOM element**, and which elements are 3D should come from the **DOM**, not from
-   app-side display bookkeeping.
+## What we ask for
 
-## Goals
+### 1. The number of views belongs to the display
 
-- Let a page render **one or more individual elements** in glasses-free 3D while the
-  rest of the page stays normal 2D, with **correct DOM z-order, scroll, and zoom**.
-- **Reuse the existing WebXR rendering model** (`XRSession` render loop, `XRView`
-  per eye, off-axis `projectionMatrix`, `XRViewerPose`) so the learning curve is ~0
-  for anyone who has used WebXR or three.js's `WebXRManager`.
-- Drive correct **glasses-free depth + look-around** from the device's real eye/face
-  tracker, exposed only as **eye positions / per-eye projection** — never raw camera
-  frames.
-- Keep the browser **100% vendor-agnostic**: the browser hands the OS display runtime
-  a rendered stereo pair and gets back a woven texture. **No weave shader, no vendor
-  SDK, no per-display calibration ever enters the browser** (this is the architectural
-  red line — see "Non-goals" and "Why a browser change is required").
-- Be a **clean, flagged, rebasable** capability suitable as a standards reference
-  implementation and cherry-pickable by Chromium-derived browsers.
+The spec comes close to this already. `inline-stereo` gives two primary views. The list of views may also hold secondary views, and a page says with `secondary-views` that it draws those itself. For immersive sessions the spec names a CAVE, where every wall is a primary view.
 
-## Non-goals
+These points are open for inline sessions:
 
-- **No weaving in the browser.** Weaving is vendor code (each display's calibrated
-  shader). Putting it in the browser would force every display vendor to ship and
-  maintain a weaver inside every browser — a non-starter for vendor isolation. The
-  browser only does **handle-in → woven-handle-out** through a generic OS API.
-- **No immersive / headset takeover.** This is a *non-immersive*, on-desktop,
-  per-element capability. It is complementary to `immersive-vr` / `immersive-ar`,
-  not a replacement.
-- **No raw eye-tracking data to the page.** The page receives only what it needs to
-  render: eye positions / per-eye projection matrices. No gaze stream, no camera.
-- **No new graphics API.** Rendering is plain WebGL / WebGPU into the layer, exactly
-  as immersive WebXR does today.
+- **May an inline session have secondary views?** In the [review of #1436](https://github.com/immersive-web/webxr/pull/1436) one reviewer named `secondary-views` as the way for displays with many views, and another assumed it should not be allowed in inline sessions. We found no answer. We suggest yes. (An earlier plan for a general "multiview" feature, noted in [webxr#1348](https://github.com/immersive-web/webxr/issues/1348), became `inline-stereo` in that review.)
+- **The viewport rules contradict each other.** The list must hold a viewport for every view, "including secondary views", and then exactly two for a canvas with a left and a right view. Suggested: one for each view in the list.
+- **The click rule.** Suggested: exempt `secondary-views` too when it comes with `inline-stereo`. It tells the page nothing about the viewer.
+- A page that only draws left and right must keep working on such a panel. The browser or the display can make the other views from those two, or show plain stereo.
 
-## Why this needs a browser change (and only a small one)
+### 2. A screen is a window
 
-The whole capability hinges on **zero-copy GPU handle exchange between the page's
-content and the OS display runtime**:
+The approval of #1436 also asked for more detail on the projection and view matrices, because browsers could easily differ here. This is our proposal.
 
-- The element's rendered stereo pair must be shared to the runtime as a **GPU handle**
-  (Windows: a DXGI/NT shared texture + keyed-mutex; macOS: an `IOSurface`), never a
-  CPU readback — earlier CPU-copy attempts were too slow to be usable.
-- The runtime weaves it (in the **vendor** display processor) and hands back a woven
-  GPU handle, which the browser composites at the element's **committed** on-screen
-  rect.
+In a headset each eye has its own picture. On a screen, both eyes look through the same rectangle. The projections must be off-axis and share the rectangle of the canvas, and content at one chosen distance then lies exactly on the glass. The spec says the projections use the canvas geometry, but not which distance lies on the glass. Suggested: say so, so that a page looks the same in every browser.
 
-Stock Chromium does **not** expose a content layer's `SharedImage` as an
-out-of-process shared handle, and does not let an external runtime drive compositing
-of a sub-rect. That is the one piece of browser cooperation required. Everything else
-— the weave, the eye tracking, the panel calibration — already exists behind the OS
-runtime and stays there. The proposed Chromium patch is therefore small and
-vendor-free: **handle export/import + one RPC call + the JS surface.**
+When tracking stops, the views should stay and go to a resting position, so that pages do not have to handle a changing number of views. Our own `inline-3d` drops to one view today; we would change that.
 
-## Proposed API
+### 3. Depth control
 
-The design is a thin extension of existing WebXR. The novel surface is intentionally
-tiny.
+The approval of #1436 left this open: a scene that should fit its canvas whatever its scale would be one of the first cases in WebXR where one unit is not one metre. "Do we need to do anything different to account for that?" Our answer, from working with such displays, is yes.
 
-### 1. A new non-immersive session mode: `'inline-3d'`
+A page about a watch and a page about a mountain need different eye distances, and what is comfortable on a screen differs from a headset. Suggested: one small setting with two values, the distance in the scene that lies on the glass, and the strength of the depth. Any stereo screen needs this, with or without glasses.
 
-```webidl
-// Feature detection + session request reuse existing WebXR entry points.
-partial interface XRSystem {
-  // 'inline-3d' joins 'inline' | 'immersive-vr' | 'immersive-ar'.
-};
-```
+### 4. Tell the page whether it is shown in 3D
 
-`navigator.xr.isSessionSupported('inline-3d')` resolves true only on a connected
-glasses-free 3D display. `requestSession('inline-3d')` is **non-immersive**: it does
-not take over the screen, requires no `XRSessionInit` consent prompt beyond what
-`inline` needs, and many sessions/elements may be active at once.
+A display can leave 3D at any time: nobody is in front of it, the user turned 3D off, or the window moved to another screen. The page may want to show a hint or save work. Suggested: a state with an event, without details of the hardware.
 
-### 2. Bind the session to a DOM element: `XRDisplayLayer`
+### 5. Flat content on top, and no raw pictures
 
-```webidl
-[Exposed=Window]
-interface XRDisplayLayer : XRCompositionLayer {
-  constructor(XRSession session, Element target, XRDisplayLayerInit init);
-  readonly attribute Element target;     // the DOM element shown in 3D
-  XRViewport? getViewport(XRView view);  // per-eye viewport into the layer
-};
+Labels and menus above a 3D canvas should stay flat and sharp, in their normal place in the page. And when a browser cannot show the canvas in 3D, it should show one view, never the views side by side. Both are rules for browsers and need no new API.
 
-dictionary XRDisplayLayerInit {
-  // Exactly one binding, mirroring XRWebGLLayer / XRGPUProjectionLayer.
-  XRWebGLRenderingContext? gl;
-  GPUCanvasContext? gpu;
-  double pixelScale = 1.0;               // backing-store px per CSS px (DPI/zoom)
-};
-```
+## What we do not ask for
 
-The layer's `target` Element is what the browser **weaves into and composites at**.
-The browser tracks that element's committed device-pixel rect every frame (through
-scroll, zoom, window drag, reflow) and weaves at the corresponding panel phase — so
-the lattice stays aligned and the 3D never collapses. The page does not manage rects;
-it just renders.
+- No new session mode.
+- No weaving, calibration or vendor code in the browser.
+- No camera pictures and no gaze data. A page learns at most the positions of its views, after consent, as in WebXR today.
+- No takeover of the screen. Immersive sessions stay as they are.
 
-### 3. Rendering: unchanged WebXR loop, two views, off-axis projection
+## Where this stands
 
-Per frame the page gets an `XRViewerPose` with **two `XRView`s** (left/right eye).
-Each `XRView.projectionMatrix` is an **asymmetric-frustum (Kooima) off-axis**
-projection derived from the **tracked eye position** relative to the element's
-on-screen rectangle — this is what produces glasses-free depth *and* look-around as
-the viewer moves. The page renders each view into the layer exactly as it renders
-each eye in immersive WebXR today. three.js's existing `WebXRManager` render path
-works unmodified.
+| | State |
+|---|---|
+| Our browser, `inline-3d` (our own name) | working, one or two views, head-tracked |
+| Our browser, `inline-stereo` | planned, first version behind a flag: fixed stereo, two views |
+| More than two views on a web page | not built; a four-view demo on a simulated display is planned |
+| State of the canvas (4) | can be read in our Windows browser; no event yet |
+| One view instead of raw pictures (5) | most cases work; known gaps |
 
-### 4. Multiple elements (mixed 2D/3D from the DOM)
+`inline-3d` stays in our browser until the standard covers the same uses, so that no page breaks.
 
-Any number of `XRDisplayLayer`s — one per 3D element — may be active concurrently,
-each bound to its own DOM element and rendered in the same or separate render loops.
-The set of 3D regions is therefore **driven by the DOM**: add an element + a layer →
-it's 3D; remove it → it's 2D. The browser weaves each element's pair into its rect
-and composites them with correct DOM z-order against the surrounding 2D page. No
-app-side region/zone machinery is required — the DOM *is* the zone description.
+## Privacy
 
-### Convenience layer (non-normative)
-
-A one-call helper (a tiny JS library, not a platform API) can wrap the above for the
-common "make this canvas 3D" case, which is how content *volume* happens:
-
-```js
-import { makeAutoStereo } from 'auto-stereo';
-makeAutoStereo(canvas, drawSceneForView);   // detects, sessions, renders, done
-```
-
-## Key scenarios
-
-- **E-commerce product viewer.** A 2D product page; the hero `<canvas>` shows the
-  product with real glasses-free depth and look-around. Everything else stays 2D.
-- **Maps / data viz.** A 2D dashboard with a 3D terrain or point-cloud panel.
-- **Game / model embed.** A WebGL game canvas pops into 3D inside an otherwise 2D
-  site; the HUD around it stays crisp 2D.
-- **A gallery of 3D thumbnails.** Many small `XRDisplayLayer`s in a scrolling grid —
-  the multi-element case — each a depth thumbnail, composited in DOM order.
-
-## How it maps to the implementation (vendor-agnostic)
-
-Under the hood this rides the **DXR weave RPC** (`XR_DXR_weave`): `bindWindow(handle)`
-once, then per element per frame `weave(stereoPairHandle, elementRect) → {wovenHandle,
-trackedEyes}`. The browser:
-
-1. exports each `XRDisplayLayer`'s rendered stereo pair as a shared GPU handle,
-2. calls the weave RPC with the element's committed rect,
-3. composites the returned woven handle at that rect (replacing the flat element),
-4. feeds the returned eye positions back as the next frame's per-view projection.
-
-The **display processor (vendor plug-in) does all weaving and reads the vendor's own
-eye tracker** — the browser passes it nothing vendor-specific and contains no weave
-code (ADR-007 / ADR-019). Window moves reach the runtime through the bound handle so
-it re-snaps the interlace phase (`xrWeaveSnapWindowRectDXR`). This contract is already
-implemented and hardware-validated end-to-end via a CEF offscreen-render host that is
-byte-for-byte a Chromium compositor; Step B is the minimal Chromium patch that swaps
-the CEF host for `content_shell` / `chrome` calling the *same* RPC.
-
-## Alternatives considered
-
-- **Weave inside the browser** (a Viz compositor pass). Rejected: requires every
-  vendor's calibrated weaver in every browser; breaks vendor isolation; an
-  unmaintainable security/calibration surface.
-- **OS overlay window** (transparent always-on-top window over a reserved rect).
-  Rejected: wrong z-order (no DOM element can occlude it), scroll-chase latency, and
-  it renders a *companion* surface rather than the page's own WebGL.
-- **A bespoke non-WebXR API** (`element.requestAutoStereo()` with its own render
-  model). Rejected as the *normative* surface: it would reinvent views, poses, and
-  off-axis projection that WebXR already standardizes. (It survives as the
-  *non-normative convenience wrapper* above.)
-- **CPU side-by-side** handed to the OS. Rejected: too slow (readback), and still
-  cannot weave or eye-track.
-
-## Privacy & security
-
-- **No raw sensor data.** The page sees only eye **positions** / per-eye projection,
-  the minimum to render correct parallax — never camera frames or a gaze stream. The
-  same exposure as the per-eye transforms immersive WebXR already provides.
-- **Consent / activation.** `'inline-3d'` is non-immersive and exposes no more than
-  `inline` WebXR; UA policy decides whether a transient activation or permission is
-  required to begin head-tracked rendering. Eye-position exposure should follow the
-  same gating WebXR uses for `viewer` pose.
-- **Fingerprinting.** Display presence and capabilities (e.g. resolution, that it is
-  a 3D panel) are a fingerprinting surface; expose coarse capability flags and gate
-  detailed metrics behind permission, consistent with existing display-capability
-  guidance.
-- **No cross-origin leakage.** A layer only composites its own element's rendered
-  content; the woven handle is the page's own pixels.
-
-## What standardization actually requires (and what this explainer is *not*)
-
-A reference implementation is the **least**-weighted lever for browser adoption. What
-moves browser owners, in order: (1) a **standards-track spec** (WICG → intent →
-origin trial → flag), (2) a credible **hardware install base**, (3) **developer
-demand + content**, and only then (4) a clean mergeable patch. This explainer + the
-working RPC/host stack address (4) and seed (3); the weight belongs on (1) and (2).
-The realistic early adopters are **Chromium-derived browsers** (Edge, Brave, Arc,
-Opera, Vivaldi), which can cherry-pick a clean, flagged patch far sooner than a new
-capability would originate upstream.
+Fixed stereo needs no tracking and tells the page nothing about the viewer. That a 3D display is present can help to identify a device, so browsers should reveal no more than that. Tracked views follow WebXR's existing consent rules.
 
 ## Open questions
 
-- **Session mode vs. layer-only.** Should `'inline-3d'` be a full session mode, or
-  should `XRDisplayLayer` attach to an existing `inline` session? (This explainer
-  picks a dedicated mode for clean feature detection + lifetime.)
-- **DPI / fractional zoom.** Exact device-pixel alignment of the woven rect under
-  CSS-px ↔ backing-store ↔ device-px scaling (`pixelScale`) needs precise definition;
-  one device-pixel of drift collapses the lattice.
-- **Multi-viewer / no-viewer.** Behavior when the tracker has no lock (fall back to a
-  default IPD / centered eyes) and when multiple faces are present.
-- **Power / scheduling.** Per-element render loops vs. a single shared loop; how the
-  UA throttles offscreen / occluded 3D elements.
-- **Relationship to existing layer types.** Whether `XRDisplayLayer` should be a
-  specialization of `XRProjectionLayer` rather than a new sibling.
-
----
-
-*This document is a discussion strawman, not a committed API. The IDL is illustrative.
-The architectural invariant that is **not** negotiable: the browser stays
-vendor-agnostic and never contains weave or calibration code — it exchanges GPU
-handles with the OS display runtime, which owns all vendor specifics.*
+- Should all views be equal there, or should one pair stay special for simple pages?
+- `XREye` knows `left`, `right` and `none`. What should the views of a many-view panel report?
+- Many views cost drawing time. Should the page be able to ask for fewer?

@@ -5,7 +5,7 @@ Step B replaces the CEF offscreen-render **stand-in** (Step A,
 real, minimal, **vendor-free** patch *inside Chromium*, so an ordinary web page
 can make a canvas element glasses-free 3D by driving the **same shipped weave RPC**
 (`XR_DXR_weave`). Background + sequencing: [`webxr-support.md`](webxr-support.md)
-§2.4 Step B / §2.6. Proposed JS surface: [`webxr-displayxr-explainer.md`](webxr-displayxr-explainer.md).
+§2.4 Step B / §2.6. Proposed JS surface at the time: [the first explainer](https://github.com/DisplayXR/displayxr-runtime/blob/35d1a3cc5242/docs/roadmap/webxr-displayxr-explainer.md); the [current one](webxr-displayxr-explainer.md) builds on WebXR's `inline-stereo` instead.
 
 This is a **multi-week, Chromium-expertise + build-infra** effort. This doc scopes
 it into gated phases so a new session starts on the right first milestone (stand up

@@ -33,6 +33,35 @@ extern "C" {
 #endif
 
 /*!
+ * Refresh rate in Hz of the monitor @p hmonitor (an HMONITOR) is currently
+ * in, or 0.0f when it cannot be read (NULL, a mode of "hardware default").
+ * No fallback: a caller that must have a number uses
+ * @ref comp_display_refresh_hz_win.
+ */
+static inline float
+comp_display_refresh_hz_monitor_win(void *hmonitor)
+{
+	DEVMODEW dm;
+	MONITORINFOEXW mi;
+
+	if (hmonitor == NULL) {
+		return 0.0f;
+	}
+	memset(&mi, 0, sizeof(mi));
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoW((HMONITOR)hmonitor, (MONITORINFO *)&mi)) {
+		return 0.0f;
+	}
+	memset(&dm, 0, sizeof(dm));
+	dm.dmSize = sizeof(dm);
+	// dmDisplayFrequency of 0 or 1 means "hardware default" — not a usable rate.
+	if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+		return (float)dm.dmDisplayFrequency;
+	}
+	return 0.0f;
+}
+
+/*!
  * Refresh rate in Hz of the monitor containing @p hwnd (NULL ⟹ the primary
  * monitor). Returns 0.0f when the mode cannot be read, so callers keep
  * whatever default they already hold rather than dividing by zero.
@@ -41,7 +70,6 @@ static inline float
 comp_display_refresh_hz_win(void *hwnd)
 {
 	DEVMODEW dm;
-	MONITORINFOEXW mi;
 	HMONITOR mon = NULL;
 
 	if (hwnd != NULL) {
@@ -51,19 +79,10 @@ comp_display_refresh_hz_win(void *hwnd)
 		mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
 	}
 
-	if (mon != NULL) {
-		memset(&mi, 0, sizeof(mi));
-		mi.cbSize = sizeof(mi);
-		if (GetMonitorInfoW(mon, (MONITORINFO *)&mi)) {
-			memset(&dm, 0, sizeof(dm));
-			dm.dmSize = sizeof(dm);
-			// dmDisplayFrequency of 0 or 1 means "hardware default" —
-			// not a usable rate, fall through to the primary probe.
-			if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
-			    dm.dmDisplayFrequency > 1) {
-				return (float)dm.dmDisplayFrequency;
-			}
-		}
+	// A monitor whose rate cannot be read falls through to the primary probe.
+	const float hz = comp_display_refresh_hz_monitor_win(mon);
+	if (hz > 0.0f) {
+		return hz;
 	}
 
 	memset(&dm, 0, sizeof(dm));

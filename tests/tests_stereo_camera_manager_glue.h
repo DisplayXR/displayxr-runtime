@@ -348,6 +348,17 @@ scm_v8_set_yaw(double deg);
 void
 scm_v8_set_calib_options(bool service_rectified, bool gen_slot);
 
+//! The fake delivers NV12 frames from now on: one fixed noise picture per mode size (the eyes
+//! unrelated), so two runs with the same maps deliver the same pixels. Read at enumeration
+//! too, so set it BEFORE scm_create_v8_plugin(); not reset by create (set it back to false).
+void
+scm_v8_set_nv12_noise(bool on);
+
+//! Frames the Vulkan pass rectified, frames the CPU kernels did, times it was given up, cameras holding a Vulkan device
+//! now.
+bool
+scm_vk_remap_counts(uint64_t *out_frames, uint64_t *out_cpu_frames, uint64_t *out_failures, uint32_t *out_devices);
+
 //! The fake's baseline from now on (mm, |T|), and whether its calibration generation moves.
 void
 scm_v8_set_calibration(double baseline_mm, bool bump_generation);

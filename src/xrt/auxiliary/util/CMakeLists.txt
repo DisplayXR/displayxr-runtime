@@ -143,6 +143,8 @@ add_library(
 	u_metrics.h
 	u_misc.c
 	u_misc.h
+	u_mirror_observations.c
+	u_mirror_observations.h
 	u_screen_home.c
 	u_screen_home.h
 	u_mcp_capability.c
@@ -211,10 +213,17 @@ add_library(
 	u_verify.h
 	u_visibility_mask.c
 	u_visibility_mask.h
+	u_weave_screen_mask.c
+	u_weave_screen_mask.h
+	u_weave_window_gate.h
+	u_wl_window_list.c
+	u_wl_window_list.h
 	u_window_visibility.c
 	u_window_visibility.h
 	u_window_visibility_report.c
 	u_window_visibility_report.h
+	u_weave_desktop.c
+	u_weave_desktop.h
 	u_win32_com_guard.cpp
 	u_win32_com_guard.hpp
 	u_worker.c
@@ -247,6 +256,7 @@ if(WIN32)
 	target_link_libraries(aux_util PRIVATE shell32 advapi32 bcrypt wintrust crypt32 ole32 uuid)
 	# dwmapi: cloaked state + extended frame bounds for the lens visibility policy (#2671)
 	target_sources(aux_util PRIVATE u_window_visibility_win32.c)
+	target_sources(aux_util PRIVATE u_weave_desktop_win32.c u_weave_desktop_win32.h)
 	target_link_libraries(aux_util PRIVATE dwmapi)
 endif()
 
@@ -298,6 +308,10 @@ if(XRT_HAVE_LINUX AND NOT ANDROID)
 		target_include_directories(aux_util SYSTEM PRIVATE ${DBUS_INCLUDE_DIRS})
 		target_link_libraries(aux_util PRIVATE ${DBUS_LIBRARIES})
 	endif()
+	# The desktop shell's window list for several windows of one app (ADR-067
+	# R8): the process's one session-bus source (a stub without D-Bus). Its
+	# parser + lookup (u_wl_window_list.c) are pure and built everywhere.
+	target_sources(aux_util PRIVATE u_wl_window_list_source.c)
 endif()
 
 # Is basically used everywhere, unavoidable.

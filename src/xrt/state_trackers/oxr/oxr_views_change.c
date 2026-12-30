@@ -8,6 +8,7 @@
 
 #include "oxr_views_change.h"
 
+#include "xrt/xrt_compositor.h"
 #include "util/u_tiling.h"
 
 #include <string.h>
@@ -242,6 +243,34 @@ oxr_views_change_size_from_window(const struct xrt_rendering_mode *mode,
 	*out_w = w;
 	*out_h = h;
 	return true;
+}
+
+bool
+oxr_views_change_cap_to_swapchain(const struct xrt_rendering_mode *mode,
+                                  uint32_t mode_index,
+                                  const struct xrt_effective_mode_table *table,
+                                  const struct xrt_system_compositor_info *info,
+                                  uint32_t *inout_w,
+                                  uint32_t *inout_h)
+{
+	if (mode == NULL || info == NULL || inout_w == NULL || inout_h == NULL) {
+		return false;
+	}
+
+	// A legacy app is pinned to the compromise size and never hears a change.
+	if (info->legacy_app_tile_scaling) {
+		return false;
+	}
+
+	uint32_t cols = mode->tile_columns;
+	uint32_t rows = mode->tile_rows;
+	if (table != NULL && table->valid && mode_index < ARRAY_SIZE(table->slot)) {
+		cols = table->slot[mode_index].tile_columns;
+		rows = table->slot[mode_index].tile_rows;
+	}
+
+	return u_tiling_cap_view_to_swapchain(cols, rows, info->atlas_width_pixels, info->atlas_height_pixels, inout_w,
+	                                      inout_h);
 }
 
 bool

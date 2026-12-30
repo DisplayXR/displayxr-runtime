@@ -160,7 +160,7 @@ comp_multi_weave_lift_set_rects(struct xrt_compositor *xc,
 		return false;
 	}
 	struct multi_compositor *mc = multi_compositor(xc);
-	struct comp_multi_weave_lift *l = &mc->weave.lift;
+	struct comp_multi_weave_lift *l = &MULTI_WEAVE(mc)->lift;
 #ifdef XRT_OS_MACOS
 	// The backend is picked at the first submit; one that cannot lift refuses.
 	if (count > 0 && mc->weave.backend != NULL && !mc->weave.backend->lifts_rects) {

@@ -2469,8 +2469,8 @@ oxr_session_poll(struct oxr_logger *log, struct oxr_session *sess)
 	oxr_session_mode_observed_poll(log, sess);
 #endif
 
-	// In-process device loss (XRT_ERROR_COMPOSITOR_DEVICE_LOST, armed from
-	// xrWaitFrame): the transition the out-of-process path gets from
+	// Device loss (XRT_ERROR_COMPOSITOR_DEVICE_LOST, armed by
+	// oxr_session_device_lost from whichever call hit it): the transition the out-of-process path gets from
 	// XRT_SESSION_EVENT_LOSS_PENDING. Once, and never over EXITING.
 	if (sess->runtime_loss_pending) {
 		sess->runtime_loss_pending = false;
@@ -2630,7 +2630,13 @@ skip_macos_pump:
 			    log, sess, XR_SESSION_STATE_LOSS_PENDING,
 			    time_state_monotonic_to_ts_ns(sess->sys->inst->timekeeping, xse.loss_pending.loss_time_ns));
 			break;
-		case XRT_SESSION_EVENT_LOST: sess->has_lost = true; break;
+		case XRT_SESSION_EVENT_LOST:
+			// Logged here: the calls that fail because of it are quiet.
+			if (!sess->has_lost) {
+				oxr_warn(log, "The service reported the session lost");
+			}
+			sess->has_lost = true;
+			break;
 		case XRT_SESSION_EVENT_DISPLAY_REFRESH_RATE_CHANGE:
 #ifdef OXR_HAVE_FB_display_refresh_rate
 			oxr_event_push_XrEventDataDisplayRefreshRateChangedFB( //
@@ -4762,6 +4768,7 @@ static XrResult
 locate_views_one(struct oxr_logger *log,
                  struct oxr_session *sess,
                  const XrViewLocateInfo *viewLocateInfo,
+                 uint32_t weave_window_id,
                  XrViewState *viewState,
                  uint32_t viewCapacityInput,
                  uint32_t *viewCountOutput,
@@ -4826,6 +4833,12 @@ locate_views_one(struct oxr_logger *log,
 	if (sess->eff_table.valid && active_mode_idx < 2 && sess->eff_table.slot[active_mode_idx].view_count > 0) {
 		active_view_count = sess->eff_table.slot[active_mode_idx].view_count;
 	}
+#ifdef OXR_HAVE_DXR_weave
+	// XR_DXR_weave v27: a window's views are the 3D mode's, whatever is active.
+	if (weave_window_id != 0) {
+		active_view_count = oxr_weave_window_view_count(sess, active_view_count);
+	}
+#endif
 
 #ifdef OXR_HAVE_DXR_display_info
 	// Auto-2D is presentation-only: the vk_native hold never touches the
@@ -5840,8 +5853,10 @@ locate_views_one(struct oxr_logger *log,
 	// framed HERE, from the segment's own eyes and canvas the service sent
 	// (seg); the server's rig call computes one view set for the whole window
 	// and would overwrite it, so a segment locate never takes it.
-	const bool rig_route_native = (rig_active || view_raw != NULL || zone_chained) && !sess->is_bridge_relay &&
-	                              sess->xcn != NULL && seg == NULL;
+	// ADR-067: only this call can name a weave window, so a locate for one takes
+	// it with or without a rig.
+	const bool rig_route_native = (rig_active || view_raw != NULL || zone_chained || weave_window_id != 0) &&
+	                              !sess->is_bridge_relay && sess->xcn != NULL && seg == NULL;
 	const bool rig_route_bridge = view_raw != NULL && sess->is_bridge_relay;
 	if ((rig_route_native || rig_route_bridge) && ipc_service_mode) {
 		struct ipc_view_rig_info rig_info = {0};
@@ -5919,12 +5934,22 @@ locate_views_one(struct oxr_logger *log,
 
 		uint32_t wire_views = (view_count < XRT_MAX_VIEWS) ? view_count : XRT_MAX_VIEWS;
 		struct ipc_info_locate_views_rig reply = {0};
-		xrt_result_t xret =
-		    rig_route_bridge
-		        ? comp_ipc_client_system_compositor_locate_views_rig(
-		              sess->sys->xsysc, &rig_info, xdisplay_time, wire_views, &reply)
-		        : comp_ipc_client_compositor_locate_views_rig(
-		              &sess->xcn->base, &rig_info, xdisplay_time, wire_views, &reply);
+		xrt_result_t xret = rig_route_bridge
+		                        ? comp_ipc_client_system_compositor_locate_views_rig(
+		                              sess->sys->xsysc, &rig_info, xdisplay_time, wire_views, &reply)
+#ifdef OXR_HAVE_DXR_weave
+		                        : oxr_weave_window_locate_rig(sess, weave_window_id, &rig_info, xdisplay_time,
+		                                                      wire_views, &reply);
+#else
+		                        : comp_ipc_client_compositor_locate_views_rig(
+		                              &sess->xcn->base, &rig_info, xdisplay_time, wire_views, &reply);
+#endif
+		if (weave_window_id != 0) {
+			// No fallback: the device locate below knows nothing of windows,
+			// and views framed for something else are worse than an error.
+			OXR_CHECK_XRET_MSG(log, sess, xret, "The service refused to locate for this weave window: %i",
+			                   (int)xret);
+		}
 		if (xret == XRT_SUCCESS) {
 			ipc_rig_done = true;
 			T_xdev_head = reply.head_relation;
@@ -6912,6 +6937,7 @@ XrResult
 oxr_session_locate_views(struct oxr_logger *log,
                          struct oxr_session *sess,
                          const XrViewLocateInfo *viewLocateInfo,
+                         uint32_t weave_window_id,
                          XrViewState *viewState,
                          uint32_t viewCapacityInput,
                          uint32_t *viewCountOutput,
@@ -6930,11 +6956,13 @@ oxr_session_locate_views(struct oxr_logger *log,
 	sess->locate_fixed_viewer = fixed_viewer;
 	locate_sync_fixed_viewer_ipc(sess, fixed_viewer);
 
-	if (xdev == NULL || xdev->hmd == NULL || !locate_get_segment_metrics(sess, &m)) {
+	// A weave window (ADR-067) is framed by the service, screen included: the
+	// session's segment table is another window's.
+	if (weave_window_id != 0 || xdev == NULL || xdev->hmd == NULL || !locate_get_segment_metrics(sess, &m)) {
 		// The window is on one screen (or nothing segments it): the
 		// single-screen path, byte for byte.
-		XrResult ret = locate_views_one(log, sess, viewLocateInfo, viewState, viewCapacityInput,
-		                                viewCountOutput, views, NULL);
+		XrResult ret = locate_views_one(log, sess, viewLocateInfo, weave_window_id, viewState,
+		                                viewCapacityInput, viewCountOutput, views, NULL);
 		if (viewCapacityInput > 0 && ret == XR_SUCCESS) {
 			// One view set: no bindings. The frame's routing record is
 			// NOT touched — only a splitting locate writes it.
@@ -7032,8 +7060,8 @@ oxr_session_locate_views(struct oxr_logger *log,
 	if (!can_split) {
 		XrResult ret;
 		if (m.seg[mj].is_primary) {
-			ret = locate_views_one(log, sess, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput,
-			                       views, NULL);
+			ret = locate_views_one(log, sess, viewLocateInfo, 0, viewState, viewCapacityInput,
+			                       viewCountOutput, views, NULL);
 		} else {
 			struct oxr_locate_segment o;
 			memset(&o, 0, sizeof(o));
@@ -7049,8 +7077,8 @@ oxr_session_locate_views(struct oxr_logger *log,
 			}
 			struct oxr_locate_segment_out so = {.measurable = true};
 			o.out = &so;
-			ret = locate_views_one(log, sess, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput,
-			                       views, o.wm.valid ? &o : NULL);
+			ret = locate_views_one(log, sess, viewLocateInfo, 0, viewState, viewCapacityInput,
+			                       viewCountOutput, views, o.wm.valid ? &o : NULL);
 			if (ret == XR_SUCCESS && viewCapacityInput > 0 && o.wm.valid && so.measurable) {
 				// #1502 over the ACTIVE views of this one set.
 				uint32_t n = sess->view_config_view_count != 0 ? sess->view_config_view_count : 2;
@@ -7122,7 +7150,7 @@ oxr_session_locate_views(struct oxr_logger *log,
 	if (total == 0) {
 		// More segments than view sets, or a screen of unknown size: one
 		// view set for the whole window (the M2 crop path).
-		XrResult ret = locate_views_one(log, sess, viewLocateInfo, viewState, viewCapacityInput,
+		XrResult ret = locate_views_one(log, sess, viewLocateInfo, 0, viewState, viewCapacityInput,
 		                                viewCountOutput, views, NULL);
 		if (viewCapacityInput > 0 && ret == XR_SUCCESS) {
 			// One view set: no bindings. The frame's routing record is
@@ -7171,7 +7199,7 @@ oxr_session_locate_views(struct oxr_logger *log,
 			XrViewState bare = {.type = XR_TYPE_VIEW_STATE, .next = NULL};
 			XrViewState *vs = (k == mj) ? viewState : &bare;
 			uint32_t n = 0;
-			XrResult ret = locate_views_one(log, sess, viewLocateInfo, vs, XRT_MAX_VIEWS, &n, tmp, &o);
+			XrResult ret = locate_views_one(log, sess, viewLocateInfo, 0, vs, XRT_MAX_VIEWS, &n, tmp, &o);
 			if (ret != XR_SUCCESS) {
 				return ret;
 			}
@@ -7394,7 +7422,7 @@ oxr_session_frame_view_cameras(struct oxr_logger *log,
 	// locate: per-segment view sets when the app took them, one set when it
 	// did not (oxr_objects.h app_locate_can_split).
 	sess->locate_internal = true;
-	XrResult ret = oxr_session_locate_views(log, sess, &info, &view_state, XRT_MAX_VIEWS, &count, views);
+	XrResult ret = oxr_session_locate_views(log, sess, &info, 0, &view_state, XRT_MAX_VIEWS, &count, views);
 	sess->locate_internal = false;
 
 	// Undo the #1502 publish this locate performed — BEFORE the conversion
@@ -7506,20 +7534,8 @@ do_wait_frame_and_checks(struct oxr_logger *log,
 		// until it has drained the event and ended the session.
 		return XR_ERROR_RUNTIME_FAILURE;
 	}
-	// The in-process compositor's presenting device was removed or reset.
-	// Unlike the window-closed case this IS a lost session: flag it (every
-	// later frame/session call then returns XR_ERROR_SESSION_LOST through
-	// OXR_VERIFY_SESSION_NOT_LOST) and let the next xrPollEvent queue the
-	// LOSS_PENDING transition, so the app destroys and recreates the session.
-	// Not OXR_CHECK_XRET: that would report XR_ERROR_INSTANCE_LOST.
-	if (xret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {
-		if (!sess->has_lost) {
-			sess->runtime_loss_pending = true;
-			sess->has_lost = true;
-			oxr_warn(log, "The compositor's graphics device was lost — the session is lost");
-		}
-		return XR_ERROR_SESSION_LOST;
-	}
+	// A removed or reset presenting device, unlike the closed window, IS a lost
+	// session: OXR_CHECK_XRET maps it (oxr_session_device_lost).
 	OXR_CHECK_XRET(log, sess, xret, xrt_comp_wait_frame);
 
 	if (frame_id < 0) {
@@ -7781,6 +7797,11 @@ oxr_session_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 
 	// ADR-061 arm 2: the compositor's share tap must not reach the link past here.
 	oxr_service_link_session_fini(sess);
+
+#ifdef OXR_HAVE_DXR_weave
+	// ADR-067: the weave windows (children) are already destroyed.
+	oxr_weave_window_session_fini(sess);
+#endif
 
 #ifdef OXR_HAVE_DXR_lift
 	// ADR-049: the lift streams (children) are already destroyed; close the

@@ -76,13 +76,27 @@ XrResult
 oxr_swapchain_common_wait(struct oxr_logger *log, struct oxr_swapchain *sc, XrDuration timeout);
 
 /*!
- * The shared code of the release call used by all graphics APIs.
+ * Undo @ref oxr_swapchain_common_acquire for an acquire that failed after it:
+ * the app never got the index, so it can never release the image. Content the
+ * image held is not brought back as released.
  *
- * @param log   Logger set with the current OpenXR function call context.
  * @param sc    Swapchain.
+ * @param index The index oxr_swapchain_common_acquire returned.
+ */
+void
+oxr_swapchain_common_rollback_acquire(struct oxr_swapchain *sc, uint32_t index);
+
+/*!
+ * The shared code of the release call used by all graphics APIs. The bookkeeping
+ * always completes: on a failure the image can be acquired again, but does not
+ * become the released one, so it is never composited.
+ *
+ * @param log          Logger set with the current OpenXR function call context.
+ * @param sc           Swapchain.
+ * @param barrier_xret Result of the image's transition to the compositor.
  */
 XrResult
-oxr_swapchain_common_release(struct oxr_logger *log, struct oxr_swapchain *sc);
+oxr_swapchain_common_release(struct oxr_logger *log, struct oxr_swapchain *sc, xrt_result_t barrier_xret);
 
 /*!
  * Shared create function for swapchains, called by graphics API specific

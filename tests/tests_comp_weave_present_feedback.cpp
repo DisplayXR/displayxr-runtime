@@ -9,6 +9,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_next_display.h"
 #include "weave_pf_replay.hpp"
 
 #include <cmath>
@@ -415,6 +416,243 @@ TEST_CASE("weave present feedback grid: the period from present spacings")
 	// Mostly spacings that agree on nothing: refused.
 	const uint64_t junk[8] = {10 * MS, 13 * MS, 17 * MS, 23 * MS, 29 * MS, 37 * MS, 41 * MS, 7 * MS};
 	CHECK(comp_weave_pf_estimate_period(junk, 8) == 0);
+}
+
+namespace {
+
+//! Spacings of whole refreshes of @p p, with @p jitter_ns of scatter (deterministic).
+std::vector<uint64_t>
+spacings(uint64_t p, const std::vector<int> &refreshes, uint64_t jitter_ns, uint64_t seed)
+{
+	std::vector<uint64_t> d;
+	for (int k : refreshes) {
+		seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+		const int64_t j =
+		    jitter_ns != 0 ? (int64_t)((seed >> 33) % (2 * jitter_ns + 1)) - (int64_t)jitter_ns : 0;
+		d.push_back((uint64_t)((int64_t)(k * p) + j));
+	}
+	return d;
+}
+
+} // namespace
+
+TEST_CASE("weave present feedback grid: a presenter below the panel rate, from the spacings alone")
+{
+	// About 25 frames/s on a 59.94 Hz panel: spacings of 2 and 3 refreshes,
+	// mostly 2, the odd 1 and 4.
+	const uint64_t p = 16683333ULL;
+	const std::vector<uint64_t> d = spacings(p, {2, 3, 2, 2, 3, 2, 1, 3, 2, 3, 2, 2, 3, 4, 2, 3}, 0, 1);
+	const uint32_t n = (uint32_t)d.size();
+	// The estimate alone reads the commonest multiple: 2 refreshes.
+	CHECK(comp_weave_pf_estimate_period(d.data(), n) == 2 * p);
+	// The 3s fit no multiple of that, and all fit p: the finer grid.
+	comp_weave_pf_period_est est;
+	const uint64_t f = comp_weave_pf_estimate_period_ex(d.data(), n, 0, 0, 0, &est);
+	CHECK(f == p);
+	CHECK(est.k == 2);
+	CHECK_FALSE(est.by_panel);
+	CHECK(est.measured_ns == 2 * p);
+	// With the panel's nominal period the same (the finer grid already found it).
+	CHECK(comp_weave_pf_estimate_period_ex(d.data(), n, 0, P60, 0, &est) == p);
+
+	// Only two refreshes, every time (30 frames/s): nothing in the spacings
+	// tells it from a 30 Hz panel. Without a panel period it reads as 30 Hz,
+	// which still predicts these presents; with one it is divided down.
+	const std::vector<uint64_t> h = spacings(p, std::vector<int>(16, 2), 0, 1);
+	CHECK(comp_weave_pf_estimate_period_ex(h.data(), 16, 0, 0, 0, &est) == 2 * p);
+	CHECK(est.k == 0);
+	CHECK(comp_weave_pf_estimate_period_ex(h.data(), 16, 0, P60, 0, &est) == p);
+	CHECK(est.k == 2);
+	CHECK(est.by_panel);
+	CHECK(est.measured_ns == 2 * p); // the measured value is divided, not the nominal one used
+	// Three refreshes (20 frames/s): 50 ms, above any refresh the grid takes.
+	const std::vector<uint64_t> t = spacings(p, std::vector<int>(16, 3), 0, 1);
+	CHECK(comp_weave_pf_estimate_period_ex(t.data(), 16, 0, P60, 0, &est) == p);
+	CHECK(est.k == 3);
+}
+
+TEST_CASE("weave present feedback grid: the panel's period divides only a multiple of itself")
+{
+	comp_weave_pf_period_est est;
+	const uint64_t P30 = 2 * P60 + 1, P120 = P60 / 2;
+	// A true 30 Hz panel, said to be 30 Hz: 1-3 refreshes, 1.5 ms jitter. Unchanged.
+	const std::vector<int> mix = {1, 1, 2, 1, 1, 3, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1};
+	const std::vector<uint64_t> d30 = spacings(P30, mix, 1500 * 1000, 7);
+	const uint64_t e30 = comp_weave_pf_estimate_period(d30.data(), 16);
+	CHECK(comp_weave_pf_estimate_period_ex(d30.data(), 16, 0, P30, 0, &est) == e30);
+	CHECK(est.k == 0);
+	CHECK(e30 > P30 - MS);
+	CHECK(e30 < P30 + MS);
+	// The same without a panel period: no finer grid is invented.
+	CHECK(comp_weave_pf_estimate_period_ex(d30.data(), 16, 0, 0, 0, &est) == e30);
+	CHECK(est.k == 0);
+	// A panel at 120 Hz while the owner still says 60 Hz: the measurement wins.
+	const std::vector<uint64_t> d120 = spacings(P120, mix, 0, 7);
+	CHECK(comp_weave_pf_estimate_period_ex(d120.data(), 16, 0, P60, 0, &est) == P120);
+	CHECK(est.k == 0);
+	// 60 frames/s on the 60 Hz panel it is said to be: unchanged.
+	const std::vector<uint64_t> d60 = spacings(P60, mix, 200 * 1000, 7);
+	const uint64_t e60 = comp_weave_pf_estimate_period(d60.data(), 16);
+	CHECK(comp_weave_pf_estimate_period_ex(d60.data(), 16, 0, P60, 0, &est) == e60);
+	CHECK(est.k == 0);
+	// 90 Hz under a 60 Hz hint: no multiple, unchanged.
+	const std::vector<uint64_t> d90 = spacings(P90, std::vector<int>(16, 2), 0, 7);
+	CHECK(comp_weave_pf_estimate_period_ex(d90.data(), 16, 0, P60, 0, &est) == 2 * P90);
+	CHECK(est.k == 0);
+	// 120 Hz at 4 and 5 refreshes under a stale 60 Hz hint: 33.3 ms is 2 x the
+	// hint, but the 41.7s are no multiple of it, so the hint is not trusted.
+	const std::vector<uint64_t> d45 = spacings(P120, {4, 4, 5, 4, 4, 4, 5, 4, 4, 4, 4, 5, 4, 4, 4, 4}, 0, 7);
+	CHECK(comp_weave_pf_estimate_period_ex(d45.data(), 16, 0, P60, 0, &est) == 4 * P120);
+	CHECK(est.k == 0);
+	// The limit: a real 30 Hz panel under a stale 60 Hz hint, every spacing a
+	// multiple of both, is read as a caller at 30 frames/s on 60 Hz.
+	const std::vector<uint64_t> s30 = spacings(P30, std::vector<int>(16, 1), 0, 7);
+	CHECK(comp_weave_pf_estimate_period_ex(s30.data(), 16, 0, P60, 0, &est) == P30 / 2);
+	CHECK(est.k == 2);
+}
+
+TEST_CASE("weave present feedback grid: no finer grid out of jitter on a 30 Hz panel")
+{
+	// Every spacing a whole number (1..4) of 33.3 ms with up to +-4 ms of
+	// scatter, 2000 windows: never a period finer than the panel's. (The rule
+	// does fire, correctly, where the estimate alone read 66.7 ms off a lower
+	// quartile of two refreshes: the 1s and 3s are odd multiples of half that.)
+	const uint64_t P30 = 2 * P60;
+	uint64_t seed = 99;
+	uint32_t finer = 0, fixed = 0;
+	for (int w = 0; w < 2000; w++) {
+		std::vector<int> k(16);
+		for (int &x : k) {
+			seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+			x = 1 + (int)((seed >> 40) % 4);
+		}
+		const std::vector<uint64_t> d = spacings(P30, k, 4 * MS, seed);
+		comp_weave_pf_period_est est;
+		const uint64_t p = comp_weave_pf_estimate_period_ex(d.data(), 16, 0, 0, 0, &est);
+		finer += est.k != 0 && p < P30 * 7 / 8 ? 1u : 0u; // the rule went below the panel
+		fixed += est.k != 0 && p > P30 - 2 * MS && p < P30 + 2 * MS ? 1u : 0u;
+	}
+	CHECK(finer == 0);
+	INFO("windows the rule corrected to 33.3 ms: " << fixed);
+	// One or two spacings at odd multiples of half the period (a pause of 3.5
+	// refreshes) are not a finer grid either.
+	std::vector<uint64_t> d = spacings(P30, std::vector<int>(16, 1), 0, 1);
+	d[3] = 7 * P60;
+	d[9] = 7 * P60;
+	comp_weave_pf_period_est est;
+	CHECK(comp_weave_pf_estimate_period_ex(d.data(), 16, 0, 0, 0, &est) == P30);
+	CHECK(est.k == 0);
+	// A window across a 90 -> 60 Hz mode change: 11.1 ms, then 16.7 ms, the
+	// multiset of 2 and 3 refreshes of 5.6 ms, but in one block each.
+	std::vector<uint64_t> m(16, P60);
+	for (int i = 10; i < 16; i++) {
+		m[i] = P90;
+	}
+	const uint64_t pm = comp_weave_pf_estimate_period_ex(m.data(), 16, 0, 0, 0, &est);
+	CHECK(est.k == 0);
+	CHECK(pm == comp_weave_pf_estimate_period(m.data(), 16));
+}
+
+namespace {
+
+//! A caller presenting every @ref interval (+- @ref spread) onto a panel, every
+//! weave stated by all three predictors and scored, reports back at once.
+struct SubRate
+{
+	comp_weave_pf pf = {};
+	uint64_t period;   //!< the panel's true period
+	uint64_t hint;     //!< what the owner says it is, 0 = unknown
+	uint64_t interval; //!< the caller's frame interval
+	uint64_t spread;   //!< +- uniform on each interval
+	uint64_t deadline = 9 * MS;
+	uint64_t v0 = T0 + 3 * MS;
+	uint64_t fence = 0;
+	uint64_t start = T0 + 20 * MS;
+	uint64_t rng = 4242;
+
+	SubRate(uint64_t p, uint64_t h, uint64_t i, uint64_t s) : period(p), hint(h), interval(i), spread(s) {}
+
+	uint64_t
+	vsync_at_or_after(uint64_t t) const
+	{
+		return t <= v0 ? v0 : v0 + ((t - v0 + period - 1) / period) * period;
+	}
+
+	void
+	run(uint32_t n)
+	{
+		for (uint32_t i = 0; i < n; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			start += interval - spread + (spread != 0 ? (rng >> 33) % (2 * spread + 1) : 0);
+			comp_weave_pf_set_panel_period(&pf, hint);
+			const comp_weave_pf_statement all = comp_weave_pf_state_all(&pf, start, start, false, 200 * MS);
+			fence++;
+			comp_weave_pf_record_weave(&pf, fence, start, all.scanout_ns[COMP_WEAVE_PF_GRID], &all, false);
+			const uint64_t actual = vsync_at_or_after(start + deadline);
+			comp_weave_pf_report(&pf, fence, (int64_t)actual, actual + 2 * MS);
+		}
+	}
+};
+
+} // namespace
+
+TEST_CASE("weave present feedback grid: 25 frames/s on 60 Hz is predicted on the panel's grid")
+{
+	const uint64_t p = 16683333ULL; // 59.94 Hz, the owner says 60
+	for (const uint64_t hint : {P60, (uint64_t)0}) {
+		INFO((hint != 0 ? "panel period known" : "no panel period"));
+		SubRate s(p, hint, 40 * MS, 6 * MS);
+		s.run(100);
+		(void)comp_weave_pf_take_grid_stats(&s.pf);
+		(void)comp_weave_pf_take_scores(&s.pf);
+		char note[256];
+		CHECK(comp_weave_pf_take_period_note(&s.pf, note, sizeof(note)));
+		CHECK_FALSE(comp_weave_pf_take_period_note(&s.pf, note, sizeof(note))); // once
+		INFO(note);
+		s.run(400);
+		// The measured clock, divided: neither the multiple nor the nominal 60 Hz.
+		CHECK(s.pf.grid.period_ns > p - 20 * 1000);
+		CHECK(s.pf.grid.period_ns < p + 20 * 1000);
+		CHECK(s.pf.queue.period_ns == s.pf.grid.period_ns);
+		CHECK(s.pf.grid.period_changes <= 1); // divided once, and it stays divided
+		const comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(&s.pf);
+		const comp_weave_pf_scores sc = comp_weave_pf_take_scores(&s.pf);
+		INFO("grid exact " << g.exact << " late " << g.late << " early " << g.early << ", |err| p95 "
+		                   << g.abs_err_p95_ms << " ms, period " << g.period_ns);
+		CHECK(g.exact + g.late + g.early == 400);
+		CHECK(g.exact >= 392); // 98 %
+		CHECK(g.abs_err_p95_ms < 1.0);
+		// Scored against the true period: a stated time a refresh off is a miss.
+		CHECK(sc.frames >= 390);
+		CHECK(sc.by[COMP_WEAVE_PF_GRID].exact >= sc.frames * 98 / 100);
+		CHECK(sc.by[COMP_WEAVE_PF_QUEUE].exact >= sc.frames * 98 / 100);
+	}
+}
+
+TEST_CASE("weave present feedback grid: the panel's period changes nothing when it is the measured one")
+{
+	// (b) a true 30 Hz panel said to be 30 Hz, a caller at about 22 frames/s.
+	SubRate b(2 * P60, 2 * P60, 45 * MS, 6 * MS);
+	b.run(300);
+	CHECK(b.pf.grid.period_ns == comp_weave_pf_estimate_period(b.pf.deltas_ns, b.pf.delta_count));
+	CHECK(b.pf.div_k == 0);
+	// (c) said to be 60 Hz, really 120 Hz, a caller on every vsync with skips.
+	SubRate c(P60 / 2, P60, P60 / 2, 2 * MS);
+	c.run(300);
+	CHECK(c.pf.grid.period_ns == P60 / 2);
+	CHECK(c.pf.div_k == 0);
+	// (d) 60 Hz said to be 60 Hz, a caller at 60 frames/s.
+	SubRate d(P60, P60, P60, MS);
+	d.run(300);
+	CHECK(d.pf.grid.period_ns == P60);
+	CHECK(d.pf.div_k == 0);
+	char note[256];
+	CHECK_FALSE(comp_weave_pf_take_period_note(&b.pf, note, sizeof(note)));
+	CHECK_FALSE(comp_weave_pf_take_period_note(&c.pf, note, sizeof(note)));
+	CHECK_FALSE(comp_weave_pf_take_period_note(&d.pf, note, sizeof(note)));
+	(void)comp_weave_pf_take_grid_stats(&d.pf);
+	d.run(200);
+	CHECK(comp_weave_pf_take_grid_stats(&d.pf).exact >= 196);
 }
 
 TEST_CASE("weave present feedback grid: the deadline offset is the middle of the shared range")
@@ -1237,6 +1475,7 @@ TEST_CASE("weave present feedback queue: held back while the grid is doing bette
 	CHECK(st.queue_raw_ns == q.landed + P60);
 	CHECK(st.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY] == s + comp_weave_pf_predict(&q.pf, s));
 	CHECK(st.scanout_ns[COMP_WEAVE_PF_GRID] == s + comp_weave_pf_predict_grid(&q.pf, s, s));
+	CHECK(st.grid_used); // the grid's own time, whether or not it equals the median's
 
 	// Held back: it states what the grid states, and the weave is counted.
 	q.weave(P60);
@@ -1266,6 +1505,23 @@ TEST_CASE("weave present feedback queue: held back while the grid is doing bette
 	for (uint64_t t : st.scanout_ns) {
 		CHECK(t == 0);
 	}
+}
+
+TEST_CASE("weave present feedback: grid_used says whether the grid stated its own time")
+{
+	static comp_weave_pf pf;
+	comp_weave_pf_reset(&pf);
+	const uint64_t s = 1000 * MS;
+	comp_weave_pf_statement st = comp_weave_pf_state_all(&pf, s, s, false, 200 * MS);
+	CHECK_FALSE(st.grid_used); // no reports, no grid
+
+	Queue q;
+	q.steady(40, P60);
+	const uint64_t s2 = q.start + P60;
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 200 * MS);
+	CHECK(st.grid_used);
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 1); // every horizon out of bounds
+	CHECK_FALSE(st.grid_used);
 }
 
 TEST_CASE("weave present feedback: every predictor is scored on the same frames")
@@ -1393,4 +1649,114 @@ TEST_CASE("weave present feedback trace: batches, flags and bounds")
 	rows.clear();
 	CHECK_FALSE(weave_pf_replay::parse_line(std::string(line).substr(0, 200), rows));
 	CHECK_FALSE(weave_pf_replay::parse_line("something else", rows));
+}
+
+/*
+ *
+ * XR_DXR_weave v23: the next submit's display time (comp_weave_next_display.h).
+ *
+ */
+
+TEST_CASE("weave next display time: refreshes per frame rounds to whole periods, at least 1")
+{
+	// Unknown interval or period: one refresh.
+	CHECK(comp_weave_ndt_refreshes_per_frame(0, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, 0) == 1);
+	// At the panel rate, with jitter either side.
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 - 3 * MS, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + 5 * MS, P60) == 1);
+	// Faster than the panel is still one refresh.
+	CHECK(comp_weave_ndt_refreshes_per_frame(4 * MS, P60) == 1);
+	// Half rate (30 fps on 60 Hz), a third, and the rounding edge.
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P60, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P60 + 4 * MS, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(3 * P60, P60) == 3);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + P60 / 2 + 1, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + P60 / 2 - 1, P60) == 1);
+	// 60 fps content on a 120 Hz panel: two periods.
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, P60 / 2) == 2);
+	// 45 fps content on a 90 Hz panel: two periods.
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P90 + MS, P90) == 2);
+}
+
+TEST_CASE("weave next display time: next = display + period x k")
+{
+	const uint64_t d = T0 + 40 * MS;
+	CHECK(comp_weave_ndt_next_display(0, P60, P60) == 0);               // no display time, nothing
+	CHECK(comp_weave_ndt_next_display(d, P60, 0) == d + P60);           // no interval yet: one period
+	CHECK(comp_weave_ndt_next_display(d, P60, P60 + MS) == d + P60);    // panel rate
+	CHECK(comp_weave_ndt_next_display(d, P60, 2 * P60) == d + 2 * P60); // half rate
+	CHECK(comp_weave_ndt_next_display(d, 0, 20 * MS) == d + 20 * MS);   // no period: the interval
+	CHECK(comp_weave_ndt_next_display(d, 0, 0) == d);                   // neither
+}
+
+TEST_CASE("weave next display time: the median frame interval")
+{
+	comp_weave_ndt n;
+	comp_weave_ndt_reset(&n);
+	CHECK(comp_weave_ndt_median_interval(&n) == 0);
+
+	// The first frame gives no interval.
+	uint64_t t = T0;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(comp_weave_ndt_median_interval(&n) == 0);
+
+	// A steady 60 fps caller, one 3-period hitch: the median ignores it.
+	for (int i = 0; i < 10; i++) {
+		t += (i == 4) ? 3 * P60 : P60;
+		comp_weave_ndt_note_frame(&n, t);
+	}
+	CHECK(comp_weave_ndt_median_interval(&n) == P60);
+	CHECK(comp_weave_ndt_refreshes_per_frame(comp_weave_ndt_median_interval(&n), P60) == 1);
+
+	// A pause is not a rate: dropped, and the next interval counts from it.
+	t += 2000 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(n.count == 10);
+	CHECK(comp_weave_ndt_median_interval(&n) == P60);
+
+	// The caller drops to half rate: once the window is mostly on the new
+	// rate, k follows.
+	for (int i = 0; i < COMP_WEAVE_NDT_WINDOW; i++) {
+		t += 2 * P60;
+		comp_weave_ndt_note_frame(&n, t);
+	}
+	CHECK(n.count == COMP_WEAVE_NDT_WINDOW);
+	CHECK(comp_weave_ndt_median_interval(&n) == 2 * P60);
+	CHECK(comp_weave_ndt_refreshes_per_frame(comp_weave_ndt_median_interval(&n), P60) == 2);
+
+	// Times that do not move forward are ignored; 0 is not a time.
+	const uint32_t before = n.count;
+	comp_weave_ndt_note_frame(&n, t);
+	comp_weave_ndt_note_frame(&n, 0);
+	CHECK(n.count == before);
+}
+
+TEST_CASE("weave next display time: an even window takes the mean of the middle two")
+{
+	comp_weave_ndt n;
+	comp_weave_ndt_reset(&n);
+	uint64_t t = T0;
+	comp_weave_ndt_note_frame(&n, t);
+	t += 10 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	t += 20 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(comp_weave_ndt_median_interval(&n) == 15 * MS);
+}
+
+TEST_CASE("weave present feedback: the published period follows the source")
+{
+	comp_weave_pf pf = {};
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == 0);
+	pf.grid.period_ns = P60;
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_MEDIAN) == P60);
+	// The queue's own period wins for the queue, else the grid's.
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_QUEUE) == P60);
+	pf.queue.period_ns = P90;
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_QUEUE) == P90);
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
+	CHECK(comp_weave_pf_published_period(nullptr, COMP_WEAVE_PF_SOURCE_GRID) == 0);
 }

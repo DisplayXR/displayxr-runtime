@@ -36,6 +36,7 @@
 #include "xrt/xrt_display_processor_d3d11.h"
 #include "xrt/xrt_screen.h"
 #include "util/comp_segments.h"
+#include "util/comp_lazy_transparency.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -244,6 +245,21 @@ struct comp_d3d11_segments_frame
 	//! False (zero-init) for a compositor that presents its own back buffer.
 	bool client_presents;
 	/*!
+	 * #3118: the lazy-transparency verdict on this frame's content, for every
+	 * segment DP but the primary's (the caller tells its own DP). Whether the
+	 * content is opaque is a property of the atlas, not of the DP weaving a
+	 * part of it, so each segment DP follows the session's verdict: the
+	 * manager latches what it told each DP and calls set_transparency_active
+	 * only on a change, and brings a DP it has just created or installed
+	 * (lifecycle create, window hand-off, re-home of the window) to the
+	 * verdict before that DP's first weave. A DP without the slot is left
+	 * active (one WARN). Ignored under @ref client_presents.
+	 * COMP_LAZY_TRANSPARENCY_UNMANAGED (zero-init) = the caller runs no lazy
+	 * transparency: segment DPs stay active, as before; a DP the manager had
+	 * told IDLE is told ACTIVE again.
+	 */
+	enum comp_lazy_transparency_verdict transparency_active;
+	/*!
 	 * #2245 (ADR-047 Amendment 9): the OS monitors and their current refresh
 	 * rates (parallel arrays, 0 Hz = unknown). When set, every segment DP but
 	 * the primary's is handed its own screen's frame period through
@@ -254,6 +270,18 @@ struct comp_d3d11_segments_frame
 	const struct comp_segments_screen *rate_screens;
 	const float *rate_hz;
 	uint32_t rate_count;
+	/*!
+	 * #3118: this weave's timing on the window's chain — the values the
+	 * caller handed (or would hand) the session DP, with the horizon read
+	 * ONCE for the weave (the predictor is stateful). Every non-primary
+	 * segment DP gets set_frame_timing + set_predicted_scanout from it
+	 * (comp_segments_weave_timing_for): the forward horizon only on the
+	 * screen the chain's vblank grid belongs to
+	 * (comp_segments_grid_segment), 0 elsewhere, with that screen's own
+	 * period from @ref rate_screens when known. The primary's DP is the
+	 * caller's to feed. Zero-init = as before (#2245 period only).
+	 */
+	struct comp_segments_weave_timing weave_timing;
 	//! ADR-060: optional out — set true when any part of the canvas was written
 	//! flat 2D (a segment that could not weave, or canvas off every screen).
 	bool *out_any_flat;
@@ -290,6 +318,18 @@ struct comp_d3d11_segments_frame
  */
 bool
 comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d3d11_segments_frame *f);
+
+/*!
+ * #3118: the timing the session's PRIMARY DP should get on a split weave,
+ * from the last @ref comp_d3d11_segments_update: @p in unchanged when the
+ * window's vblank grid is the primary screen's (comp_segments_grid_segment),
+ * else the residual and the forward horizon zeroed (they were measured on
+ * another screen's vblanks) and @p in's period kept, for want of the primary
+ * screen's own. Call only for a weave that takes the split path; the caller
+ * hands the result to the primary DP, once, before comp_d3d11_segments_record.
+ */
+struct comp_segments_weave_timing
+comp_d3d11_segments_primary_timing(const struct comp_d3d11_segments *segs, const struct comp_segments_weave_timing *in);
 
 /*!
  * The session-wide hardware 2D/3D mode. Each segment DP's lens wish follows
@@ -337,6 +377,42 @@ comp_d3d11_segments_primary_covered(const struct comp_d3d11_segments *segs);
  */
 bool
 comp_d3d11_segments_get_eyes(struct comp_d3d11_segments *segs, uint64_t screen_id, struct xrt_eye_positions *out);
+
+//! #3130: where the background preview behind the window comes from.
+struct comp_d3d11_segments_preview
+{
+	enum comp_segments_preview_src src;
+	//! The screen whose DP is asked (0 = no segment table).
+	uint64_t screen_id;
+	/*!
+	 * The DP has no window handle and was given only @ref segment as its canvas,
+	 * so its coverage needs comp_segments_preview_to_window. False for the DP
+	 * holding the handle: it measures the window itself.
+	 */
+	bool segment_canvas;
+	struct comp_seg_rect segment;
+	uint32_t window_w, window_h;
+};
+
+/*!
+ * #3130: which DP to ask for the rear depth budget's background preview, by the
+ * last @ref comp_d3d11_segments_update (comp_segments_preview_pick). Weave
+ * thread. NULL, disabled, or an empty table: the session's own DP.
+ */
+void
+comp_d3d11_segments_preview_pick(const struct comp_d3d11_segments *segs, struct comp_d3d11_segments_preview *out);
+
+/*!
+ * #3130: the background preview of the segment DP @p pick named
+ * (COMP_SEGMENTS_PREVIEW_SEGMENT_DP), exactly as the DP reports it. @p gen is
+ * told which DP was asked. False = no source (no DP, no slot, no capture). The
+ * pixels are the DP's own: weave thread, valid until the next update or record.
+ */
+bool
+comp_d3d11_segments_get_background_preview(struct comp_d3d11_segments *segs,
+                                           const struct comp_d3d11_segments_preview *pick,
+                                           struct comp_segments_preview_gen *gen,
+                                           struct xrt_dp_background_preview *out_preview);
 
 /*!
  * Which display processor a drag snap of the window should use (#1884, the

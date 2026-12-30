@@ -51,10 +51,17 @@ public sealed record VendorSetup(string Id, string Vendor, string Version, long 
 /// </summary>
 public sealed record VendorFinish(CatalogItem Item, CatalogPrereq Prereq, VendorSetup Setup)
 {
+    /// <summary>
+    /// Offered because Ultraleap's own installer turned its OpenXR layer back on after the item had
+    /// turned it off (<see cref="UltraleapLayer"/>), not right after the vendor's installer ran.
+    /// </summary>
+    public bool LayerBackOn { get; init; }
+
     public string ButtonText => $"Finish setting up {Item.Name}";
 
-    public string Phase =>
-        $"{Prereq.Name} is installed. One more step: {Item.Name} is set up again so the two work together, and Windows asks for your permission for DisplayXR.";
+    public string Phase => LayerBackOn
+        ? $"{Item.Name} is set up again to turn Ultraleap's OpenXR layer off, and Windows asks for your permission for DisplayXR."
+        : $"{Prereq.Name} is installed. One more step: {Item.Name} is set up again so the two work together, and Windows asks for your permission for DisplayXR.";
 }
 
 /// <summary>How a vendor's installer ended, in words.</summary>
@@ -112,7 +119,9 @@ public static class VendorSetupText
     /// </summary>
     public static CatalogOutcome Finished(VendorFinish f, int? code)
     {
-        if (code == CatalogExit.Ok) return new(true, Level.Ok, $"{f.Prereq.Name} is installed", f.Setup.After, code);
+        if (code == CatalogExit.Ok)
+            return f.LayerBackOn ? new(true, Level.Ok, $"{f.Item.Name} is set up", "Ultraleap's OpenXR layer is off again. Restart OpenXR apps that are open.", code)
+                : new(true, Level.Ok, $"{f.Prereq.Name} is installed", f.Setup.After, code);
         string why = code switch
         {
             null => "",
@@ -120,6 +129,9 @@ public static class VendorSetupText
             CatalogExit.InstallerFailed => "Its installer did not finish: close apps that use DisplayXR first. ",
             _ => "It could not be done just now. ",
         };
+        if (f.LayerBackOn)
+            return new(false, Level.Warn, $"{f.Item.Name} still needs setting up",
+                $"{UltraleapLayer.Line} {why}Press \"{f.ButtonText}\" and choose Yes when Windows asks.", code) { Finish = f };
         return new(false, Level.Warn, $"{f.Prereq.Name} is installed. One step is left",
             $"{f.Item.Name} has to be set up again, or left and right hands may come out swapped. {why}Press \"{f.ButtonText}\" and choose Yes when Windows asks. Removing {f.Item.Name} and installing it again does the same. {f.Setup.After}".TrimEnd(), code)
             { Finish = f };

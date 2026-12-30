@@ -743,6 +743,89 @@ TEST_CASE("comp_segments: majority rule", "[comp_segments]")
 	CHECK(comp_segments_majority(nullptr) == UINT32_MAX);
 }
 
+TEST_CASE("comp_segments: the window's vblank grid belongs to the screen holding more than half (#3118)",
+          "[comp_segments]")
+{
+	comp_segment_table t = window_at(3840 - 300); // 300 laptop / 700 Acer
+	REQUIRE(t.count == 2);
+	uint32_t k = comp_segments_grid_segment(&t, 1000, 500);
+	REQUIRE(k != UINT32_MAX);
+	CHECK(t.seg[k].screen_id == ACER);
+	t = window_at(3840 - 700);
+	k = comp_segments_grid_segment(&t, 1000, 500);
+	REQUIRE(k != UINT32_MAX);
+	CHECK(t.seg[k].screen_id == LAPTOP);
+
+	// An exact half is not a grid: the majority's tie rule says nothing
+	// about which output DXGI follows.
+	t = window_at(3840 - 500);
+	CHECK(comp_segments_grid_segment(&t, 1000, 500) == UINT32_MAX);
+
+	// 700 px of a 1000 px window on the Acer, but the window is 2000 px wide
+	// (the rest on a monitor no plug-in claimed): no claimed screen holds
+	// more than half, so no screen is named.
+	t = window_at(3840 - 300);
+	CHECK(comp_segments_grid_segment(&t, 2000, 500) == UINT32_MAX);
+
+	comp_segment_table empty{};
+	CHECK(comp_segments_grid_segment(&empty, 1000, 500) == UINT32_MAX);
+	CHECK(comp_segments_grid_segment(nullptr, 1000, 500) == UINT32_MAX);
+	t = window_at(3840 - 300);
+	CHECK(comp_segments_grid_segment(&t, 0, 0) == UINT32_MAX);
+}
+
+TEST_CASE("comp_segments: per-segment weave timing (#3118)", "[comp_segments]")
+{
+	comp_segments_weave_timing in{};
+	in.valid = true;
+	in.measured_weave_ns = 9000000;
+	in.display_period_ns = 16666667;
+	in.predicted_scanout_ns = 12000000;
+
+	// The grid's screen: the chain's values, unchanged.
+	comp_segments_weave_timing out = comp_segments_weave_timing_for(&in, true, 6060606);
+	CHECK(out.valid);
+	CHECK(out.measured_weave_ns == in.measured_weave_ns);
+	CHECK(out.display_period_ns == in.display_period_ns);
+	CHECK(out.predicted_scanout_ns == in.predicted_scanout_ns);
+
+	// Another screen: never the chain's residual or horizon; its own period.
+	out = comp_segments_weave_timing_for(&in, false, 6060606);
+	CHECK(out.valid);
+	CHECK(out.measured_weave_ns == 0);
+	CHECK(out.predicted_scanout_ns == 0);
+	CHECK(out.display_period_ns == 6060606);
+	out = comp_segments_weave_timing_for(&in, false, 0);
+	CHECK(out.display_period_ns == 0);
+
+	// The grid's screen with no chain period: its own.
+	in.display_period_ns = 0;
+	out = comp_segments_weave_timing_for(&in, true, 6060606);
+	CHECK(out.display_period_ns == 6060606);
+	CHECK(out.predicted_scanout_ns == 12000000);
+
+	// No timing handed: nothing.
+	in.valid = false;
+	out = comp_segments_weave_timing_for(&in, true, 6060606);
+	CHECK_FALSE(out.valid);
+	CHECK(out.predicted_scanout_ns == 0);
+	out = comp_segments_weave_timing_for(nullptr, true, 6060606);
+	CHECK_FALSE(out.valid);
+
+	// The log line names each screen's answer.
+	comp_segment_table t = window_at(3840 - 300);
+	const bool woven[2] = {true, true};
+	char buf[512];
+	comp_segments_timing_format(&t, comp_segments_grid_segment(&t, 1000, 500), woven, nullptr, buf, sizeof(buf));
+	CHECK(strstr(buf, "the session DP") != nullptr);
+	CHECK(strstr(buf, "forward horizon") != nullptr);
+	comp_segments_timing_format(&t, UINT32_MAX, woven, nullptr, buf, sizeof(buf));
+	CHECK(strstr(buf, "grid's screen is unknown") != nullptr);
+	char tiny[8];
+	comp_segments_timing_format(&t, 1, woven, nullptr, tiny, sizeof(tiny)); // truncates, never overruns
+	CHECK(strlen(tiny) < sizeof(tiny));
+}
+
 TEST_CASE("comp_segments: HWND owner hysteresis", "[comp_segments]")
 {
 	comp_segments_owner o;
@@ -1426,6 +1509,77 @@ TEST_CASE("comp_segments: the lens dead band — 2D after the hand-off dwell, 3D
 	}
 }
 
+TEST_CASE("comp_segments: a new dead band takes the geometric truth at once (#3118)")
+{
+	// A new segment manager (session create, a screen-list rebuild, the hub's
+	// re-home to another adapter) must not report a screen as covered that the
+	// window does not touch: the dwell guards a leave, not a first look.
+	comp_segments_screen scr[2] = {
+	    screen(EDP, 0, 0, 3456, 2160, 3456, 2160, false),
+	    screen(DS1, 3456, 0, 3840, 2160, 3840, 2160, true),
+	};
+	const uint64_t ms = 1000ull * 1000ull;
+	comp_segments_cover_dwell d;
+	comp_segments_cover_dwell_init(&d, 0);
+
+	comp_segment_table on_primary{}, on_edp{}, straddle{}, empty{};
+	comp_seg_rect w1{4000, 100, 1280, 720};
+	comp_seg_rect w2{100, 100, 1280, 720};
+	comp_seg_rect w3{3000, 200, 1280, 720};
+	REQUIRE(comp_segments_compute(&w1, nullptr, scr, 2, &on_primary) == 1);
+	REQUIRE(comp_segments_compute(&w2, nullptr, scr, 2, &on_edp) == 1);
+	REQUIRE(comp_segments_compute(&w3, nullptr, scr, 2, &straddle) == 2);
+
+	// Before any update: every screen counts as covered (the session's wish).
+	CHECK(comp_segments_cover_dwell_covered(&d, 0));
+	CHECK(comp_segments_cover_dwell_covered(&d, 1));
+
+	SECTION("first update with the window wholly on a non-primary screen: the primary is uncovered at once")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1000 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_covered(&d, 0));
+		// Steady: no edge while the window stays there.
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1600 * ms) == 0);
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+
+		// The return is immediate.
+		CHECK(comp_segments_cover_dwell_update(&d, &on_primary, scr, 2, 2000 * ms) == (1u << 1));
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+
+		// A real leave of the now-covered primary still waits the dwell.
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 3000 * ms) == 0);
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 3499 * ms) == 0);
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 3500 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+	}
+
+	SECTION("first update with the window on the primary: the other screen is uncovered at once")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &on_primary, scr, 2, 1000 * ms) == (1u << 0));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 0));
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+	}
+
+	SECTION("an empty table is no first look: the next table with coverage is")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &empty, scr, 2, 1000 * ms) == 0);
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1100 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+	}
+
+	SECTION("a re-init (a new manager) starts over with a first look")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &straddle, scr, 2, 1000 * ms) == 0);
+		comp_segments_cover_dwell_init(&d, 0);
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1010 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+	}
+}
+
 TEST_CASE("comp_segments: mask_crop_rect — a segment's share of the zone mask (#2218 #4)", "[comp_segments]")
 {
 	comp_seg_rect out{};
@@ -1518,6 +1672,69 @@ TEST_CASE("comp_segments: a window is paced at its majority screen's refresh rat
 		CHECK(comp_segments_window_refresh_hz(&left, scr, nullptr, 2, today, nullptr) == today);
 		CHECK(comp_segments_window_refresh_hz(nullptr, scr, hz, 2, today, nullptr) == today);
 		CHECK(comp_segments_window_refresh_hz(&left, scr, hz, 0, today, nullptr) == today);
+	}
+}
+
+TEST_CASE("comp_segments: the frame period follows the chain's screen after a move (#3118 refresh)", "[comp_segments]")
+{
+	const uint64_t IGPU = 0x1111, DGPU = 0x2222;
+	comp_segments_period_follow f = {};
+	comp_segments_period_follow_seed(&f, 60.0f);
+	float old_hz = 0.0f;
+
+	SECTION("60 -> 165 -> 60: a 165 Hz screen on the chain's adapter, then the head panel again")
+	{
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(old_hz == 60.0f);
+		CHECK(f.hz == 165.0f);
+		CHECK_FALSE(f.other_adapter);
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(comp_segments_period_follow_update(&f, true, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(old_hz == 165.0f);
+		CHECK(f.hz == 60.0f);
+	}
+	SECTION("the head panel keeps its create value, not a re-read (rule 3)")
+	{
+		// The head panel's monitor now reads 59 Hz: the create value stays.
+		CHECK_FALSE(comp_segments_period_follow_update(&f, true, 60.0f, 59.0f, IGPU, IGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+	}
+	SECTION("a screen on another adapter keeps the head panel's rate (rule 4)")
+	{
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, IGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK(f.other_adapter);
+		// The chain follows the window to that adapter: now its own rate.
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(f.hz == 165.0f);
+		CHECK_FALSE(f.other_adapter);
+	}
+	SECTION("an unknown rate or adapter falls back to the head panel's rate")
+	{
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 0.0f, DGPU, DGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, 0, DGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, 0, &old_hz));
+		CHECK(f.hz == 60.0f);
+	}
+	SECTION("an unknown head panel rate changes nothing")
+	{
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 0.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(nullptr, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+	}
+	SECTION("an unseeded follow takes the first answer, and half a hertz is no change")
+	{
+		comp_segments_period_follow g = {};
+		comp_segments_period_follow_seed(&g, 0.0f);
+		CHECK(g.hz == 0.0f);
+		CHECK(comp_segments_period_follow_update(&g, true, 60.0f, 0.0f, 0, 0, &old_hz));
+		CHECK(old_hz == 0.0f);
+		CHECK(g.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(&g, false, 60.0f, 60.4f, DGPU, DGPU, &old_hz));
+		CHECK(g.hz == 60.0f);
 	}
 }
 
@@ -2180,6 +2397,163 @@ TEST_CASE("tile rects: a segment that starts outside the canvas maps the part in
 	// A segment beside the clipped canvas (another screen's) has no part in it.
 	const comp_seg_rect beside = {3900, 0, 975, 1003};
 	CHECK_FALSE(comp_segments_tile_rect(&beside, &canvas, 1920, 1000, &t));
+}
+
+TEST_CASE("background preview: the DP of the window's screen is asked (#3130)", "[comp_segments][preview]")
+{
+	comp_segments_screen scr[2] = {
+	    screen(EDP, 0, 0, 3840, 2160, 3840, 2160, true),
+	    screen(DS1, 3840, 0, 3840, 2160, 3840, 2160, false),
+	};
+	comp_segment_table t{};
+	uint32_t k = 0;
+	bool woven[COMP_SEGMENTS_MAX] = {};
+	bool holds[COMP_SEGMENTS_MAX] = {}; // nobody, unless a section says so
+
+	SECTION("no table: the session DP")
+	{
+		CHECK(comp_segments_preview_pick(nullptr, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == UINT32_MAX);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == UINT32_MAX);
+	}
+
+	SECTION("wholly on the head panel: the session DP, whatever the segment DPs do")
+	{
+		const comp_seg_rect win{100, 100, 1920, 1080};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 1);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == 0);
+	}
+
+	SECTION("wholly on the other screen: its segment DP, or no source, never the session DP")
+	{
+		const comp_seg_rect win{4000, 100, 1920, 1080};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 1);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_NONE);
+		CHECK(comp_segments_preview_pick(&t, nullptr, holds, &k) == COMP_SEGMENTS_PREVIEW_NONE);
+		woven[0] = true;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		REQUIRE(k == 0);
+		CHECK(t.seg[k].screen_id == DS1);
+	}
+
+	SECTION("straddling, nobody holds the window: the larger part decides, a tie goes to the head panel")
+	{
+		woven[1] = true;
+		comp_seg_rect win{3840 - 1000, 100, 1920, 1080}; // 1000 px head, 920 px other
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		win.x = 3840 - 960;
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		win.x = 3840 - 900;
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		REQUIRE(k == 1);
+		CHECK(t.seg[k].screen_id == DS1);
+	}
+
+	SECTION("the hand-off's dead band: the DP still holding the window is asked, not the majority's")
+	{
+		// 522 px on the head panel, 748 px on the other: a lead of 17.8 %, under
+		// the 20 % the handle needs, so it stays with the session DP for good.
+		const comp_seg_rect win{3840 - 522, 235, 1270, 688};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		REQUIRE(comp_segments_majority(&t) == 1);
+		struct comp_segments_owner o;
+		comp_segments_owner_init(&o, EDP, 500ull * 1000ull * 1000ull, 20);
+		CHECK(comp_segments_owner_update(&o, &t, 1) == 0);
+		CHECK(comp_segments_owner_update(&o, &t, 1 + 10ull * 1000ull * 1000ull * 1000ull) == 0);
+
+		woven[1] = true; // the other screen's DP weaves its part, windowless
+		holds[0] = true;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == 0);
+	}
+
+	SECTION("the same dead band the other way round: the segment DP keeps answering")
+	{
+		const comp_seg_rect win{3840 - 748, 235, 1270, 688};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		REQUIRE(comp_segments_majority(&t) == 0);
+		holds[1] = true;
+		woven[1] = true;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		CHECK(k == 1);
+		// A holder that is not woven has a stale capture: back to the majority.
+		woven[1] = false;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == 0);
+	}
+}
+
+TEST_CASE("background preview: a segment canvas maps onto the window (#3130)", "[comp_segments][preview]")
+{
+	// The right 1440 px of a 1920 px window.
+	const comp_seg_rect seg{480, 0, 1440, 1080};
+	float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+	comp_segments_preview_to_window(&seg, 1920, 1080, uv);
+	CHECK(uv[0] == Catch::Approx(0.25f));
+	CHECK(uv[1] == Catch::Approx(0.0f));
+	CHECK(uv[2] == Catch::Approx(1.0f));
+	CHECK(uv[3] == Catch::Approx(1.0f));
+
+	// A DP that leaves the range empty means its whole canvas.
+	float zero[4] = {};
+	comp_segments_preview_to_window(&seg, 1920, 1080, zero);
+	CHECK(zero[0] == Catch::Approx(0.25f));
+	CHECK(zero[2] == Catch::Approx(1.0f));
+
+	// A margin around the segment, and a segment that is the whole window.
+	float margin[4] = {-0.1f, 0.0f, 0.5f, 0.5f};
+	comp_segments_preview_to_window(&seg, 1920, 1080, margin);
+	CHECK(margin[0] == Catch::Approx(0.175f));
+	CHECK(margin[2] == Catch::Approx(0.625f));
+	CHECK(margin[3] == Catch::Approx(0.5f));
+	const comp_seg_rect whole{0, 0, 1920, 1080};
+	float same[4] = {0.2f, 0.3f, 0.7f, 0.9f};
+	comp_segments_preview_to_window(&whole, 1920, 1080, same);
+	CHECK(same[0] == Catch::Approx(0.2f));
+	CHECK(same[3] == Catch::Approx(0.9f));
+}
+
+TEST_CASE("background preview: another DP's equal generation is a new one (#3130)", "[comp_segments][preview]")
+{
+	const int a = 0, b = 0; // two DPs, by address
+	comp_segments_preview_gen g{};
+
+	// One DP: its own numbers, unchanged.
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 7) == 7);
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 7) == 7);
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 9);
+
+	// Another screen's DP that happens to be at 9 too, asked once in vain first.
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 10);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 10);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 10) == 11);
+
+	// A new DP at the same address.
+	comp_segments_preview_gen_replaced(&g);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 10) == 12);
+
+	// Back on the first DP, which stood still meanwhile.
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 13);
+
+	// A replacement before the first answer changes nothing.
+	comp_segments_preview_gen first{};
+	comp_segments_preview_gen_replaced(&first);
+	comp_segments_preview_gen_ask(&first, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&first, 3) == 3);
 }
 
 TEST_CASE("rect intersect (#1575)", "[comp_segments][overhang]")

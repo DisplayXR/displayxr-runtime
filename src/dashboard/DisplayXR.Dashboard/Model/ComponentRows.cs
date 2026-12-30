@@ -96,7 +96,22 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
     public CatalogPrereq? Missing =>
         HasDetail && !Stale && Catalog!.IsInstalled ? Catalog.Unmet.FirstOrDefault(p => !p.Installable) : null;
 
-    public string? MissingLine => Missing is { } p ? $"Needs {p.Name}, which is not on this PC yet." : null;
+    public string? MissingLine => Missing is { } p ? $"Needs {p.Name}, which is not on this PC yet."
+        : SetupLeft is not null ? UltraleapLayer.Line : null;
+
+    /// <summary>
+    /// Read from the registry by the page (<see cref="UltraleapLayer.IsBackOn"/>): Ultraleap's
+    /// OpenXR layer, which the item had turned off, is on again. Only the item <c>ultraleap</c> uses it.
+    /// </summary>
+    public bool UltraleapLayerBackOn { get; init; }
+
+    /// <summary>
+    /// The item's own installer once more, offered on the row (<see cref="VendorFinish"/>): installed,
+    /// nothing missing, not from an earlier read, and Ultraleap's layer back on. Null otherwise.
+    /// </summary>
+    public VendorFinish? SetupLeft =>
+        UltraleapLayerBackOn && Missing is null && HasDetail && !Stale && Catalog!.IsInstalled && Catalog.Id == UltraleapLayer.ItemId
+            ? UltraleapLayer.Finish(Catalog) : null;
 
     /// <summary>
     /// How an installed row that cannot be removed from here is removed; null when Uninstall is
@@ -123,7 +138,7 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
             if (catalogFacts && Catalog!.Recommended) details.Add(("Catalog", "Recommended"));
             // Never "Ready" while what it needs is missing. (In use is evidence that it works.)
             var state = Installed?.State ?? PlainState.None;
-            if (Missing is not null && state is (PlainState.Ready or PlainState.Standby)) state = PlainState.NeedsAttention;
+            if ((Missing is not null || SetupLeft is not null) && state is (PlainState.Ready or PlainState.Standby)) state = PlainState.NeedsAttention;
             return new RowFace(status, PlainStates.Chip(state),
                                catalogFacts && Catalog!.DetectedHere, details);
         }
@@ -217,9 +232,22 @@ public static class ComponentRows
     /// The catalog's row for the runtime itself opens the page, in a group of its own ("Runtime").
     /// <paramref name="runtimeDir"/> is the runtime directory (see <see cref="ShippedByRuntime"/>):
     /// with it, a component the catalog did not install but the runtime ships reads "Part of the runtime".
+    /// <paramref name="ultraleapLayerBackOn"/> (<see cref="UltraleapLayer.IsBackOn"/>) marks the row of the
+    /// item <c>ultraleap</c> (<see cref="ComponentRow.SetupLeft"/>).
     /// </summary>
     public static IReadOnlyList<ComponentGroup> Join(IReadOnlyList<ComponentSection> sections, CatalogSource? source,
-                                                     string? runtimeDir = null)
+                                                     string? runtimeDir = null, bool ultraleapLayerBackOn = false)
+    {
+        var groups = JoinRows(sections, source, runtimeDir);
+        if (!ultraleapLayerBackOn) return groups;
+        return groups.Select(g => g with
+        {
+            Rows = g.Rows.Select(r => r.Catalog?.Id == UltraleapLayer.ItemId ? r with { UltraleapLayerBackOn = true } : r).ToArray(),
+        }).ToArray();
+    }
+
+    private static IReadOnlyList<ComponentGroup> JoinRows(IReadOnlyList<ComponentSection> sections, CatalogSource? source,
+                                                          string? runtimeDir)
     {
         source ??= CatalogSource.None;
         var catalog = source.List;

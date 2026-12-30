@@ -620,7 +620,8 @@ ipc_server_conv_v4_enum_task(struct ipc_server_conv *sc,
                              uint64_t *out_image_kinds,
                              uint64_t *out_export_kinds);
 
-/*! conv_warm (latches). XRT_ERROR_INPUT_UNSUPPORTED for a non-spec-4 task. */
+/*! conv_warm (latches): conv_core_warm_task_app, so a retryable FAILED task
+ *  is retried now. XRT_ERROR_INPUT_UNSUPPORTED for a non-spec-4 task. */
 xrt_result_t
 ipc_server_conv_v4_warm(struct ipc_server_conv *sc, uint64_t client_id, uint32_t task);
 

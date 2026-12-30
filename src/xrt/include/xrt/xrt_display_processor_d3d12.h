@@ -333,9 +333,14 @@ struct xrt_display_processor_d3d12
 	                                uint64_t seq);
 
 	/*!
-	 * Withdraw this client's zone contribution (#224 Phase 0) — equivalent
-	 * to (and cheaper than) publishing an all-zero mask. Called when the
+	 * Withdraw this client's zone contribution (#224 Phase 0): this
+	 * instance no longer speaks for the panel, so the panel goes back to its
+	 * display mode as far as this instance is concerned. Called when the
 	 * active mask is destroyed or the session ends.
+	 *
+	 * NOT the same as an all-zero mask: empty mask = no 3D area (a
+	 * declaration the display processor acts on); clear = back to the
+	 * display mode (no declaration from this instance any more).
 	 *
 	 * Optional — absent slot or NULL ⟹ not supported. Appended per ADR-020.
 	 *

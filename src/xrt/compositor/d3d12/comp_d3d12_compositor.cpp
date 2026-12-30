@@ -26,6 +26,7 @@
 // cross-adapter transport, both shared with the D3D11 legs.
 #include "comp_xbridge.h"
 #include "comp_split_gate.h"
+#include "comp_hub_follow.h"
 #include "comp_d3d12_deposit.h"
 #include "comp_d3d12_app_release_fence.h" // #2362
 #ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
@@ -473,6 +474,18 @@ struct comp_d3d12_compositor
 		 * drain site holds it).
 		 */
 		bool app_fence_degraded;
+		/*!
+		 * #3118: the head panel's origin the reroute's Stage A was given, so
+		 * a re-home (d3d12_reroute_rehome_locked) asks the hub with the same
+		 * inputs as the create.
+		 */
+		int32_t screen_left;
+		int32_t screen_top;
+		//! #3118: a re-home lost the hub's output side on both adapters; the
+		//! session is reported lost (this route has no mid-session own legs).
+		bool rehome_lost;
+		//! #3118: the one WARN for a cross-adapter re-home the hybrid policy refuses.
+		bool rehome_refused_logged;
 	} reroute;
 
 	/*!
@@ -2546,6 +2559,52 @@ d3d12_reroute_route_d3d11(void)
 }
 
 /*!
+ * #3118: why a HYBRID (cross-adapter) placement may not take the reroute, or
+ * NULL when it may: the kill switches and the divisor control, in the order
+ * d3d12_split_stage_a reads them. @p out_hint: how to get the hub back.
+ */
+static const char *
+d3d12_reroute_hybrid_refusal(const char **out_hint)
+{
+	const char *hint = "";
+	const char *token = nullptr;
+	const enum d3d12_hybrid_reroute_policy hp = d3d12_reroute_hybrid_policy();
+	if (hp == D3D12_HYBRID_REROUTE_DISABLED) {
+		token = COMP_HUB_REASON_HYBRID_REROUTE_DISABLED_BY_ENV;
+	} else if (hp == D3D12_HYBRID_REROUTE_HUB_DISABLED) {
+		token = COMP_HUB_REASON_HUB_DISABLED_BY_ENV;
+		hint = "; the DXR_HUB kill switch covers this route";
+	} else if (d3d12_reroute_hybrid_require_divisor() && u_app_partition_divisor() < 2) {
+		token = COMP_HUB_REASON_HYBRID_REROUTE_NEEDS_DIVISOR;
+		hint = "; DXR_SPLIT_D3D12_HYBRID_REROUTE_REQUIRE_DIVISOR=1 needs DXR_APP_FRAME_DIVISOR>=2";
+	} else if (!d3d12_reroute_route_d3d11()) {
+		token = COMP_HUB_REASON_HYBRID_REROUTE_ROUTE_OWN;
+		hint = "; DXR_SPLIT_D3D12_ROUTE=own keeps the own-legs arm";
+	}
+	if (out_hint != nullptr) {
+		*out_hint = hint;
+	}
+	return token;
+}
+
+/*!
+ * #3118: the reroute's `reason=` on the hub=1 line. A hybrid (cross-adapter)
+ * placement names why it is on the hub; a same-adapter one passes NULL and
+ * prints the one-GPU line (no reason=): after a re-home onto the render
+ * adapter the session is no longer a hybrid reroute, and back on the other
+ * adapter it is one again.
+ */
+static const char *
+d3d12_reroute_route_reason(bool hybrid)
+{
+	if (!hybrid) {
+		return nullptr;
+	}
+	return d3d12_reroute_hybrid_policy() == D3D12_HYBRID_REROUTE_FORCED ? COMP_HUB_REASON_HYBRID_REROUTE_OPT_IN
+	                                                                    : COMP_HUB_REASON_HYBRID_REROUTE_DEFAULT_ON;
+}
+
+/*!
  * #1264 heavy-d3d12 reroute Stage A: stand the d3d11 fill arm up for this
  * session — comp_hub_d3d11's Stage A1 (out device, HWND target, D3D11 DP per
  * ADR-037 §3a), then the deposit ring, then wire the transport. Mirrors the VK
@@ -2573,6 +2632,14 @@ d3d12_test_hub_stage_a_fail(void)
 	return on == 1;
 }
 
+//! #3118: resolve the hub's adapter from the window's screen (not for a
+//! runtime-owned window or a texture session, which stay on the head panel).
+static bool
+d3d12_follow_window_screen(const struct comp_d3d12_compositor *c)
+{
+	return c->hwnd != nullptr && !c->owns_window && !c->has_shared_texture && comp_hub_follow_enabled();
+}
+
 /*!
  * Tear down a reroute whose Stage A failed after the hub was created. A
  * same-adapter session keeps the stock path, so the hub's RETIRED WARN and its
@@ -2594,6 +2661,54 @@ d3d12_reroute_abandon(struct comp_d3d12_compositor *c, bool hybrid, const char *
 		comp_hub_d3d11_retire(&c->reroute.split, why, COMP_SPLIT_REASON_STAGE_A_FAILED);
 	}
 	c->split_off_reason = COMP_SPLIT_REASON_STAGE_A_FAILED;
+}
+
+/*!
+ * Wire the hub to this session's deposit ring: the transport (DIRECT on one
+ * adapter, the cross-adapter bridge otherwise), the consumer-fence bind, the
+ * plane format, the route reason and the `hub placement:` line. The one
+ * sequence the session create (d3d12_reroute_wire) and the #3118 re-home
+ * (d3d12_reroute_rehome_locked) share; the deposit itself is the tier's and
+ * outlives a re-home. NULL on success, else what failed.
+ */
+static const char *
+d3d12_reroute_wire_hub(struct comp_d3d12_compositor *c, bool hybrid, bool client)
+{
+	struct comp_hub_d3d11_handoff handoff = {};
+	if (!comp_d3d12_deposit_get_handoff(c->reroute.dep, &handoff) ||
+	    !comp_hub_d3d11_wire_bridge(c->reroute.split, &handoff)) {
+		return "bridge wire failed";
+	}
+	/*
+	 * #2317 P2a: on one adapter the hub reads the deposit ring DIRECT (no
+	 * transport copy; the default for this producer since #2518, the hub's
+	 * ingress policy decides, DXR_HUB_INGRESS=xbridge forces the bridge). A
+	 * HYBRID reroute (the default on a cross-adapter box, #2375)
+	 * always takes xbridge (ingress_reason=cross_adapter). DIRECT reads are released
+	 * on the hub's own consumer fence, which this queue must open to order a
+	 * slot rewrite after them — no open, no DIRECT. #2370: under
+	 * client-presents the same fence is the texture handoff, so no open, no hub.
+	 */
+	void *cons = comp_hub_d3d11_get_consumer_fence_handle(c->reroute.split);
+	const bool bound = cons != nullptr && comp_d3d12_deposit_bind_consumer_fence(c->reroute.dep, cons);
+	if (client && !bound) {
+		return "the hub's consumer fence could not be opened on this queue";
+	}
+	if (cons != nullptr && !bound) {
+		comp_hub_d3d11_leave_direct(c->reroute.split, COMP_HUB_INGRESS_REASON_DIRECT_FAILED);
+	}
+	// This tier's flatten family is RGBA (the atlas ring's, and the scratch
+	// the plane copies promote from) — the arm's chains must match or the
+	// bind refuses on the typeless-family check.
+	comp_hub_d3d11_set_plane_format(c->reroute.split, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM);
+	// #2317: a hybrid reroute's hub=1 line names why it is on the hub
+	// (reason=hybrid_reroute_default_on, or hybrid_reroute_opt_in when
+	// DXR_SPLIT_D3D12_HYBRID_REROUTE is set to a non-false value); the same-adapter default
+	// (and #2370 client-presents, always on the app's adapter) passes NULL and
+	// keeps its line unchanged.
+	comp_hub_d3d11_set_route_reason(c->reroute.split, d3d12_reroute_route_reason(hybrid));
+	comp_hub_d3d11_log_placement(c->reroute.split, "d3d12");
+	return nullptr;
 }
 
 /*!
@@ -2635,31 +2750,11 @@ d3d12_reroute_wire(struct comp_d3d12_compositor *c, struct xrt_device *xdev, boo
 		fail = "deposit creation failed";
 	}
 	if (fail == nullptr) {
-		struct comp_hub_d3d11_handoff handoff = {};
 		// The #2317 test hook targets the stock reroute's fallback only.
-		const bool test_fail = !client && d3d12_test_hub_stage_a_fail();
-		if (test_fail || !comp_d3d12_deposit_get_handoff(c->reroute.dep, &handoff) ||
-		    !comp_hub_d3d11_wire_bridge(c->reroute.split, &handoff)) {
-			fail = test_fail ? "DXR_TEST_HUB_STAGE_A_FAIL" : "bridge wire failed";
-		}
-	}
-	/*
-	 * #2317 P2a: on one adapter the hub reads the deposit ring DIRECT (no
-	 * transport copy; the default for this producer since #2518, the hub's
-	 * ingress policy decides, DXR_HUB_INGRESS=xbridge forces the bridge). A
-	 * HYBRID reroute (the default on a cross-adapter box, #2375)
-	 * always takes xbridge (ingress_reason=cross_adapter). DIRECT reads are released
-	 * on the hub's own consumer fence, which this queue must open to order a
-	 * slot rewrite after them — no open, no DIRECT. #2370: under
-	 * client-presents the same fence is the texture handoff, so no open, no hub.
-	 */
-	if (fail == nullptr) {
-		void *cons = comp_hub_d3d11_get_consumer_fence_handle(c->reroute.split);
-		const bool bound = cons != nullptr && comp_d3d12_deposit_bind_consumer_fence(c->reroute.dep, cons);
-		if (client && !bound) {
-			fail = "the hub's consumer fence could not be opened on this queue";
-		} else if (cons != nullptr && !bound) {
-			comp_hub_d3d11_leave_direct(c->reroute.split, COMP_HUB_INGRESS_REASON_DIRECT_FAILED);
+		if (!client && d3d12_test_hub_stage_a_fail()) {
+			fail = "DXR_TEST_HUB_STAGE_A_FAIL";
+		} else {
+			fail = d3d12_reroute_wire_hub(c, hybrid, client);
 		}
 	}
 	if (fail != nullptr) {
@@ -2680,21 +2775,6 @@ d3d12_reroute_wire(struct comp_d3d12_compositor *c, struct xrt_device *xdev, boo
 		c->split_panel_h = xdev->hmd->screens[0].h_pixels;
 	}
 
-	// This tier's flatten family is RGBA (the atlas ring's, and the scratch
-	// the plane copies promote from) — the arm's chains must match or the
-	// bind refuses on the typeless-family check.
-	comp_hub_d3d11_set_plane_format(c->reroute.split, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM);
-	// #2317: a hybrid reroute's hub=1 line names why it is on the hub
-	// (reason=hybrid_reroute_default_on, or hybrid_reroute_opt_in when
-	// DXR_SPLIT_D3D12_HYBRID_REROUTE is set to a non-false value); the same-adapter default
-	// (and #2370 client-presents, always on the app's adapter) passes NULL and
-	// keeps its line unchanged.
-	comp_hub_d3d11_set_route_reason(c->reroute.split,
-	                                !hybrid ? nullptr
-	                                        : (d3d12_reroute_hybrid_policy() == D3D12_HYBRID_REROUTE_FORCED
-	                                               ? COMP_HUB_REASON_HYBRID_REROUTE_OPT_IN
-	                                               : COMP_HUB_REASON_HYBRID_REROUTE_DEFAULT_ON));
-	comp_hub_d3d11_log_placement(c->reroute.split, "d3d12");
 	c->reroute.active = true;
 	c->reroute.client_presents = client;
 	if (client && d3d12_tt_bound(c)) {
@@ -2751,6 +2831,49 @@ d3d12_reroute_wire(struct comp_d3d12_compositor *c, struct xrt_device *xdev, boo
 
 
 /*!
+ * Stage A's input for the stock reroute: the one builder the session create
+ * (d3d12_reroute_stage_a) and the #3118 re-home (d3d12_reroute_rehome_locked)
+ * share, so the two can never ask for different hubs.
+ */
+static void
+d3d12_reroute_fill_info(struct comp_d3d12_compositor *c,
+                        struct xrt_device *xdev,
+                        int32_t display_screen_left,
+                        int32_t display_screen_top,
+                        struct comp_hub_d3d11_info *out)
+{
+	const LUID app_luid = c->device->GetAdapterLuid();
+	*out = {};
+	out->xdev = xdev;
+	out->hwnd = c->hwnd;
+	out->dp_factory_d3d11 = c->dp_factory_d3d11;
+	out->has_shared_texture = c->has_shared_texture;
+	out->transparent_background = c->transparent_background;
+	// The gate this bool exists for is Vulkan's (a timeline semaphore the
+	// runtime cannot enable after the fact); D3D12 fences always interop.
+	out->app_timeline_semaphores = true;
+	// #2317 P2a: this caller honours the DIRECT release contract (frame exit).
+	out->ring_direct = true;
+	// #2317 P2c: ...and its plane twin: the plane copies ride the app list
+	// that signals the deposit fence, and a list that rewrites a plane waits
+	// out the hub's last plane read (comp_d3d12_deposit_plane_wait_hub).
+	out->ring_direct_planes = true;
+	// #2518: ...and takes DIRECT by default on one adapter (render == scanout):
+	// the staged ring's per-frame app-queue copy stalled the #2362 drain on a
+	// same-adapter hybrid laptop. DXR_HUB_INGRESS=xbridge forces the bridge.
+	out->ring_direct_default = true;
+	out->render_packed_luid = ((uint64_t)(uint32_t)app_luid.HighPart << 32) | (uint64_t)(uint32_t)app_luid.LowPart;
+	out->display_screen_left = display_screen_left;
+	out->display_screen_top = display_screen_top;
+	out->preferred_width = c->settings.preferred.width;
+	out->preferred_height = c->settings.preferred.height;
+	// #3118: created on the adapter of the window's screen, the same one
+	// d3d12_split_stage_a decided the route from, and moved with the window
+	// (d3d12_reroute_rehome_locked).
+	out->follow_window_screen = d3d12_follow_window_screen(c);
+}
+
+/*!
  * @param out_refused set true when the hub's Stage A1 DECLINED the session (a
  *        policy refusal; `c->split_off_reason` holds its token, nothing was
  *        created), false for a stand-up failure after A1 or on success.
@@ -2767,32 +2890,10 @@ d3d12_reroute_stage_a(struct comp_d3d12_compositor *c,
                       bool *out_refused)
 {
 	*out_refused = false;
-	const LUID app_luid = c->device->GetAdapterLuid();
+	c->reroute.screen_left = display_screen_left;
+	c->reroute.screen_top = display_screen_top;
 	struct comp_hub_d3d11_info si = {};
-	si.xdev = xdev;
-	si.hwnd = c->hwnd;
-	si.dp_factory_d3d11 = c->dp_factory_d3d11;
-	si.has_shared_texture = c->has_shared_texture;
-	si.transparent_background = c->transparent_background;
-	// The gate this bool exists for is Vulkan's (a timeline semaphore the
-	// runtime cannot enable after the fact); D3D12 fences always interop.
-	si.app_timeline_semaphores = true;
-	// #2317 P2a: this caller honours the DIRECT release contract (frame exit).
-	si.ring_direct = true;
-	// #2317 P2c: ...and its plane twin: the plane copies ride the app list
-	// that signals the deposit fence, and a list that rewrites a plane waits
-	// out the hub's last plane read (comp_d3d12_deposit_plane_wait_hub).
-	si.ring_direct_planes = true;
-	// #2518: ...and takes DIRECT by default on one adapter (render == scanout):
-	// the staged ring's per-frame app-queue copy stalled the #2362 drain on a
-	// same-adapter hybrid laptop. DXR_HUB_INGRESS=xbridge forces the bridge.
-	si.ring_direct_default = true;
-	si.render_packed_luid =
-	    ((uint64_t)(uint32_t)app_luid.HighPart << 32) | (uint64_t)(uint32_t)app_luid.LowPart;
-	si.display_screen_left = display_screen_left;
-	si.display_screen_top = display_screen_top;
-	si.preferred_width = c->settings.preferred.width;
-	si.preferred_height = c->settings.preferred.height;
+	d3d12_reroute_fill_info(c, xdev, display_screen_left, display_screen_top, &si);
 
 	const char *short_reason = NULL;
 	if (comp_hub_d3d11_stage_a(&si, &c->reroute.split, &short_reason) != XRT_SUCCESS || c->reroute.split == NULL) {
@@ -2806,6 +2907,104 @@ d3d12_reroute_stage_a(struct comp_d3d12_compositor *c,
 
 	return d3d12_reroute_wire(c, xdev, hybrid, /*client=*/false);
 }
+/*!
+ * #3118: move the reroute's hub to the adapter that scans out the window's
+ * screen, when the hub asks for it (comp_hub_d3d11_rehome_wanted: the window's
+ * majority screen has been on another adapter for the dwell, not mid-drag).
+ *
+ * At the top of layer_commit, under c->mutex (the repaint loop takes it for
+ * its replay, and the visibility, demotion and screen-list entry points take
+ * it too), before anything of this frame reaches the hub. Order:
+ *   1. the app queue goes idle (the deferred frame exit first, #2362): every
+ *      Wait it holds on the hub's consumer fence (the ring's DIRECT release,
+ *      a trailing plane list's plane release) and every deposit signal the
+ *      old bridge waits for has run;
+ *   2. the hub moves IN PLACE (comp_hub_d3d11_rehome drains its own device
+ *      and tears its output side down; the pointer, which the app thread's
+ *      eye / dims accessors read unlocked, never changes);
+ *   3. the deposit forgets the old hub's consumer fence and every release
+ *      owed on it (nothing on the idle queue still waits for one);
+ *   4. the same wiring the create runs (d3d12_reroute_wire_hub) binds the new
+ *      transport and fence and prints the placement line with the honest
+ *      route reason: none on the render adapter, the hybrid token on another.
+ * The deposit ring, its planes, the trailing plane lists and the app's release
+ * fence are this tier's and stay. A failed move falls back to the previous
+ * adapter (latched: never asked again). If that fails too there is no own-legs
+ * rung to fall to mid-session on this route (its own legs are chosen at
+ * create), so the session is reported lost, as for a hub that lost its device.
+ */
+static void
+d3d12_reroute_rehome_locked(struct comp_d3d12_compositor *c)
+{
+	uint64_t to = 0;
+	if (!c->reroute.active || c->reroute.split == NULL || c->reroute.dep == NULL || c->reroute.client_presents ||
+	    c->reroute.rehome_lost || !comp_hub_d3d11_rehome_wanted(c->reroute.split, &to)) {
+		return;
+	}
+	const uint64_t render_luid = comp_hub_d3d11_get_render_luid(c->reroute.split);
+	if (to != render_luid) {
+		// A cross-adapter placement is a hybrid reroute: the same policy as
+		// at create (its kill switches keep their meaning on a move).
+		const char *hint = "";
+		const char *refused = d3d12_reroute_hybrid_refusal(&hint);
+		if (refused != nullptr) {
+			if (!c->reroute.rehome_refused_logged) {
+				c->reroute.rehome_refused_logged = true;
+				U_LOG_W(
+				    "hub placement: the window's screen is scanned out by another adapter, but "
+				    "the d3d12 reroute stays where it is (reason=%s%s; #3118)",
+				    refused, hint);
+			}
+			return;
+		}
+	}
+	if (comp_hub_d3d11_is_device_lost(c->reroute.split)) {
+		return; // wait_frame reports it; never block on a dead consumer fence
+	}
+	struct comp_hub_d3d11_info si = {};
+	d3d12_reroute_fill_info(c, c->xdev, c->reroute.screen_left, c->reroute.screen_top, &si);
+
+	// Every Wait the app queue holds on the old hub's consumer fence, and
+	// every deposit signal its transport waits for, has run on return.
+	d3d12_app_drain_deferred(c);
+	gpu_wait_idle_app(c);
+
+	enum comp_hub_d3d11_rehome_result r = comp_hub_d3d11_rehome(c->reroute.split, &si, to);
+	if (r == COMP_HUB_D3D11_REHOME_BUSY || r == COMP_HUB_D3D11_REHOME_DECLINED) {
+		return; // nothing changed
+	}
+	(void)comp_d3d12_deposit_bind_consumer_fence(c->reroute.dep, NULL);
+	c->repaint.armed = false; // the new chain has no frame to replay yet
+
+	const char *fail = r == COMP_HUB_D3D11_REHOME_LOST ? "lost" : nullptr;
+	if (fail == nullptr) {
+		const bool hybrid = comp_hub_d3d11_get_hub_luid(c->reroute.split) != render_luid;
+		fail = d3d12_reroute_wire_hub(c, hybrid, /*client=*/false);
+	}
+	if (fail != nullptr && r == COMP_HUB_D3D11_REHOME_TARGET) {
+		r = comp_hub_d3d11_rehome_fallback(c->reroute.split, &si);
+		(void)comp_d3d12_deposit_bind_consumer_fence(c->reroute.dep, NULL);
+		fail = r == COMP_HUB_D3D11_REHOME_PREVIOUS ? nullptr : "lost";
+		if (fail == nullptr) {
+			const bool hybrid = comp_hub_d3d11_get_hub_luid(c->reroute.split) != render_luid;
+			fail = d3d12_reroute_wire_hub(c, hybrid, /*client=*/false);
+		}
+	}
+	if (fail != nullptr) {
+		c->reroute.rehome_lost = true;
+		U_LOG_E(
+		    "#3118 d3d12 reroute: the hub could not be stood up again after the window moved screens (%s) — "
+		    "this route has no own legs to fall back to mid-session; the session is reported lost",
+		    fail);
+		return;
+	}
+	if (c->display_refresh_rate > 1.0f) {
+		comp_hub_d3d11_set_display_period(c->reroute.split,
+		                                  (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+	}
+	comp_hub_d3d11_rehome_finish(c->reroute.split);
+}
+
 /*!
  * #2345 review: the list a deposit-plane rewrite is recorded on. Off DIRECT
  * (xbridge) it is the app's main list, as always — the deposit's own plane
@@ -3260,9 +3459,16 @@ d3d12_split_stage_a(struct comp_d3d12_compositor *c,
 	wil::com_ptr<IDXGIAdapter> scanout;
 	DXGI_ADAPTER_DESC sdesc{};
 	if (gin.ineligible_reason == nullptr) {
-		scanout = xrt::auxiliary::d3d::getScanoutAdapter(display_screen_left, display_screen_top,
-		                                                 xdev->hmd->screens[0].w_pixels,
-		                                                 xdev->hmd->screens[0].h_pixels, U_LOGGING_INFO);
+		/*
+		 * #3118: the adapter of the screen holding most of the WINDOW (an
+		 * exact tie goes to the head panel), so the hybrid / same-adapter
+		 * decision below is the one the hub's Stage A makes; the head
+		 * panel's (exactly the pre-#3118 call) for a runtime-owned window,
+		 * a window on the head panel, or DXR_HUB_FOLLOW_WINDOW_SCREEN=0.
+		 */
+		scanout = xrt::auxiliary::d3d::getScanoutAdapterForWindow(
+		    c->hwnd, display_screen_left, display_screen_top, xdev->hmd->screens[0].w_pixels,
+		    xdev->hmd->screens[0].h_pixels, d3d12_follow_window_screen(c), U_LOGGING_INFO, nullptr);
 		gin.scanout_resolved = scanout && SUCCEEDED(scanout->GetDesc(&sdesc));
 		gin.render_luid.low = app_luid.LowPart;
 		gin.render_luid.high = app_luid.HighPart;
@@ -3348,22 +3554,8 @@ d3d12_split_stage_a(struct comp_d3d12_compositor *c,
 	const char *hybrid_hub_reason = nullptr; // hub=0 token for a hybrid session left on its own legs
 	const char *hybrid_hub_hint = "";        // per token: how to get the hub back, if anything
 	if (!gate.same_adapter && gate.split_active) {
-		const enum d3d12_hybrid_reroute_policy hp = d3d12_reroute_hybrid_policy();
-		if (hp == D3D12_HYBRID_REROUTE_DISABLED) {
-			hybrid_hub_reason = COMP_HUB_REASON_HYBRID_REROUTE_DISABLED_BY_ENV;
-		} else if (hp == D3D12_HYBRID_REROUTE_HUB_DISABLED) {
-			hybrid_hub_reason = COMP_HUB_REASON_HUB_DISABLED_BY_ENV;
-			hybrid_hub_hint = "; the DXR_HUB kill switch covers this route";
-		} else if (d3d12_reroute_hybrid_require_divisor() && u_app_partition_divisor() < 2) {
-			hybrid_hub_reason = COMP_HUB_REASON_HYBRID_REROUTE_NEEDS_DIVISOR;
-			hybrid_hub_hint =
-			    "; DXR_SPLIT_D3D12_HYBRID_REROUTE_REQUIRE_DIVISOR=1 needs DXR_APP_FRAME_DIVISOR>=2";
-		} else if (!d3d12_reroute_route_d3d11()) {
-			hybrid_hub_reason = COMP_HUB_REASON_HYBRID_REROUTE_ROUTE_OWN;
-			hybrid_hub_hint = "; DXR_SPLIT_D3D12_ROUTE=own keeps the own-legs arm";
-		} else {
-			hybrid_reroute = true;
-		}
+		hybrid_hub_reason = d3d12_reroute_hybrid_refusal(&hybrid_hub_hint);
+		hybrid_reroute = hybrid_hub_reason == nullptr;
 	}
 	if (hybrid_hub_reason != nullptr) {
 		U_LOG_W(
@@ -3771,12 +3963,19 @@ d3d12_split_render_diag(struct comp_d3d12_compositor *c)
 		uint64_t pb = 0, pc = 0, ps = 0;
 		bool half = false;
 		comp_xbridge_take_plane_stats(c->xbridge, p, &pb, &pc, &ps, &half);
+		// DXR_XB_PLANE_DAMAGE — drained every window, emitted or not.
+		struct comp_xbridge_plane_damage_stats dmg = {};
+		comp_xbridge_take_plane_damage_stats(c->xbridge, p, &dmg);
 		if (pc == 0 && ps == 0) {
 			continue;
 		}
-		U_LOG_W("[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10",
-		        comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
-		        (unsigned long long)ps, (int)half);
+		U_LOG_W(
+		    "[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10 probes=%llu "
+		    "identical=%llu probe_timeouts=%llu probe_wait_us_mean=%llu probe_wait_us_max=%llu",
+		    comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
+		    (unsigned long long)ps, (int)half, (unsigned long long)dmg.probes,
+		    (unsigned long long)dmg.identical, (unsigned long long)dmg.timeouts,
+		    (unsigned long long)dmg.wait_us_mean, (unsigned long long)dmg.wait_us_max);
 	}
 }
 
@@ -3910,6 +4109,27 @@ d3d12_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * #3118 (ADR-047 Amendment 9): on the reroute, the period this tier hands the
+ * app (the predicted display period) and its repaint pacer reads follows the
+ * screen the hub's chain presents on. Off the hub, the value read at create.
+ */
+static void
+d3d12_follow_hub_period(struct comp_d3d12_compositor *c)
+{
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+	if (!c->reroute.active || c->reroute.split == nullptr) {
+		return;
+	}
+	const uint64_t ns = comp_hub_d3d11_get_frame_period_ns(c->reroute.split);
+	if (ns != 0) {
+		c->display_refresh_rate = (float)((double)U_TIME_1S_IN_NS / (double)ns);
+	}
+#else
+	(void)c;
+#endif
+}
+
 static xrt_result_t
 d3d12_compositor_predict_frame(struct xrt_compositor *xc,
                                 int64_t *out_frame_id,
@@ -3926,6 +4146,7 @@ d3d12_compositor_predict_frame(struct xrt_compositor *xc,
 	*out_frame_id = c->frame_id;
 
 	int64_t now_ns = static_cast<int64_t>(os_monotonic_get_ns());
+	d3d12_follow_hub_period(c); // #3118
 	int64_t period_ns = static_cast<int64_t>(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #867: measured wait_frame->scanout lookahead when available; the
@@ -3991,6 +4212,10 @@ d3d12_compositor_wait_frame(struct xrt_compositor *xc,
 	if (c->reroute.split != nullptr && comp_hub_d3d11_is_device_lost(c->reroute.split)) {
 		return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
 	}
+	// #3118: likewise a re-home that found no adapter to stand the hub up on.
+	if (c->reroute.rehome_lost) {
+		return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+	}
 	// #2614: the same for this tier's OWN target (as comp_d3d11_compositor's
 	// wait_frame consults its own): a removed/reset presenting device is a
 	// lost session, not frames committed into a dead chain forever.
@@ -3998,6 +4223,7 @@ d3d12_compositor_wait_frame(struct xrt_compositor *xc,
 		return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
 	}
 
+	d3d12_follow_hub_period(c); // #3118
 	int64_t period_ns = static_cast<int64_t>(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #1257 partition: block until the app's next slot BEFORE the lock —
@@ -5113,15 +5339,20 @@ d3d12_bind_dp_atlas_srv(struct comp_d3d12_compositor *c, ID3D12Resource *dp_reso
  *
  * Everything that is NOT the typed vtable call lives in comp_rear_budget, so
  * this backend runs the SAME policy as D3D11 and VK rather than a third that
- * looks alike. Ticked from exactly ONE place per app frame: the windowed site
- * inside d3d12_dp_weave_and_present (skipped on `is_repaint` - a replay is not
- * an app frame) or the shared-texture site, which are mutually exclusive arms
- * of the same commit.
+ * looks alike. Ticked from exactly ONE place per app frame, never on a replay:
+ * the windowed site inside d3d12_dp_weave_and_present (skipped on
+ * `is_repaint`), the shared-texture site, or the hub site in layer_commit
+ * (#3132), which are mutually exclusive arms of the same commit.
+ *
+ * On the hub (`c->reroute`) the hub's D3D11 display processor weaves and
+ * captures and this tier has none, so the hub alone is asked. Caller holds
+ * c->mutex, which every hub weave, replay and re-home of this session runs
+ * under: the borrowed preview pixels stay valid for the call.
  */
 static void
 d3d12_rear_budget_tick(struct comp_d3d12_compositor *c)
 {
-	if (c->display_processor == nullptr || !comp_rear_budget_is_running(&c->rear_budget)) {
+	if (!comp_rear_budget_is_running(&c->rear_budget)) {
 		return;
 	}
 
@@ -5130,8 +5361,17 @@ d3d12_rear_budget_tick(struct comp_d3d12_compositor *c)
 	struct xrt_dp_background_preview pv;
 	xrt_dp_background_preview_init(&pv);
 	const bool polled = comp_rear_budget_should_poll(&c->rear_budget, now_ns);
-	const bool got =
-	    polled && xrt_display_processor_d3d12_get_background_preview(c->display_processor, &pv);
+	bool got = false;
+	if (polled) {
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+		if (c->reroute.active) {
+			got = comp_hub_d3d11_get_background_preview(c->reroute.split, &pv);
+		} else
+#endif
+		    if (c->display_processor != nullptr) {
+			got = xrt_display_processor_d3d12_get_background_preview(c->display_processor, &pv);
+		}
+	}
 
 	comp_rear_budget_tick(&c->rear_budget, got ? &pv : nullptr, polled, c->transparent_background, now_ns);
 }
@@ -5480,10 +5720,15 @@ d3d12_tt_lens_follow(struct comp_d3d12_compositor *c, enum comp_texture_target_c
 	// The same latch the request_display_mode entry points read, so a mode
 	// request while the target is away keeps the screen at 2D.
 	c->seg_primary_uncovered = uncovered;
+	if (uncovered) {
+		// #3118: the zone wish is withheld from now on; back, it starts from scratch.
+		c->zone_reeval_owed = true;
+	}
 	const bool want = c->hardware_display_3d && !uncovered && !c->window_hidden.load();
 	xrt_display_processor_d3d12_request_display_mode(c->display_processor, want);
-	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s (#2382)",
-	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s%s (#2382)",
+	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+	        uncovered ? ", its zone wish withheld (#3118)" : "");
 }
 
 /*!
@@ -5807,14 +6052,19 @@ d3d12_segments_tick(struct comp_d3d12_compositor *c,
 		const bool uncovered = !comp_d3d12_segments_primary_covered(c->segments);
 		if (uncovered != c->seg_primary_uncovered.load()) {
 			c->seg_primary_uncovered = uncovered;
+			if (uncovered) {
+				// #3118: the primary's zone wish is withheld from now on
+				// (d3d12_sync_zone_mask_to_dp); back, it starts from scratch.
+				c->zone_reeval_owed = true;
+			}
 			const bool want = c->hardware_display_3d && !uncovered && !c->window_hidden.load();
 			// A mode switch perturbs the display: drain the present first, as
 			// the request_display_mode entry point does (an edge, not per frame).
 			gpu_wait_idle_out(c);
 			xrt_display_processor_d3d12_request_display_mode(c->display_processor, want);
-			U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247)",
+			U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247)",
 			        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "",
-			        want ? "3D" : "2D");
+			        want ? "3D" : "2D", uncovered ? ", its zone wish withheld (#3118)" : "");
 		}
 	}
 
@@ -6139,15 +6389,20 @@ d3d12_dp_weave_and_present(struct comp_d3d12_compositor *c, bool is_repaint, ID3
 	// Timing feedback: hand the DP last frame's MEASURED weave→scanout residual
 	// so the vendor eye predictor runs with an exact horizon (0 = unknown ⟹ DP
 	// heuristic).
-	xrt_display_processor_d3d12_set_frame_timing(c->display_processor,
-	                                             comp_d3d12_target_get_measured_weave_ns(c->target),
-	                                             (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+	// #3118: kept for the segment DPs of a split weave below.
+	struct comp_segments_weave_timing weave_timing = {};
+	weave_timing.valid = true;
+	weave_timing.measured_weave_ns = comp_d3d12_target_get_measured_weave_ns(c->target);
+	weave_timing.display_period_ns = (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
+	xrt_display_processor_d3d12_set_frame_timing(c->display_processor, weave_timing.measured_weave_ns,
+	                                             weave_timing.display_period_ns);
 
 	// #206: forward-computed horizon for THIS weave, from the vsync-locked
 	// vblank grid — exact per weave, no estimator lag under variable
 	// cadence. 0 = no trusted grid ⟹ DP keeps the retrospective value.
-	xrt_display_processor_d3d12_set_predicted_scanout(
-	    c->display_processor, comp_d3d12_target_predict_weave_to_scanout_ns(c->target));
+	// Read once (the predictor is stateful); #3118 hands it on below.
+	weave_timing.predicted_scanout_ns = comp_d3d12_target_predict_weave_to_scanout_ns(c->target);
+	xrt_display_processor_d3d12_set_predicted_scanout(c->display_processor, weave_timing.predicted_scanout_ns);
 
 	// Multi-screen M6 (ADR-047 D2): one DP per screen a spanning window covers.
 	// Only on the runtime's own atlas — never the app's swapchain image
@@ -6186,6 +6441,7 @@ d3d12_dp_weave_and_present(struct comp_d3d12_compositor *c, bool is_repaint, ID3
 		sf.screen_entries = d3d12_view_size_on(c);
 		sf.active_slot =
 		    c->xdev != nullptr && c->xdev->hmd != nullptr ? c->xdev->hmd->active_rendering_mode_index : 0;
+		sf.weave_timing = weave_timing; // #3118: the grid's screen gets the horizon
 		comp_d3d12_segments_record(c->segments, &sf);
 	} else {
 		// Pass actual backbuffer dimensions to the DP. Canvas offset and size are
@@ -6469,7 +6725,7 @@ d3d12_repaint_thread(struct comp_d3d12_compositor *c)
 		 */
 		if (c->reroute.active) {
 			if (c->repaint_quit.load(std::memory_order_relaxed) || !c->repaint.armed ||
-			    c->repaint.app_frame_in_progress || c->reroute.split == NULL ||
+			    c->repaint.app_frame_in_progress || c->reroute.split == NULL || c->reroute.rehome_lost ||
 			    !comp_hub_d3d11_has_weave_slot(c->reroute.split)) {
 				c->repaint.bail_armed++;
 				u_repaint_trace_bail_armed(&c->repaint.trace);
@@ -7149,6 +7405,16 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 		c->capture_intent.pending = false;
 	} else if (!c->reroute.active && c->reroute.capture.pending) {
 		u_capture_intent_complete(&c->reroute.capture, &c->mcp_capture, false);
+	}
+	// #3118: the hub follows the window's screen, at this frame boundary.
+	d3d12_reroute_rehome_locked(c);
+	if (c->reroute.rehome_lost) {
+		// No output side on either adapter: wait_frame reports the session
+		// lost; nothing of this frame reaches the hub.
+		if (c->reroute.capture.pending) {
+			u_capture_intent_complete(&c->reroute.capture, &c->mcp_capture, false);
+		}
+		return XRT_SUCCESS;
 	}
 #endif
 
@@ -8040,6 +8306,8 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 			c->repaint.cols = c->eff_layout.cols;
 			c->repaint.rows = c->eff_layout.rows;
 			c->repaint.armed = true;
+			// XR_DXR_depth_budget: still an app frame (as on the Vulkan tier).
+			d3d12_rear_budget_tick(c);
 			d3d12_capture_while_hidden(c);
 			return XRT_SUCCESS;
 		}
@@ -8090,6 +8358,11 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 				u_capture_intent_complete(&c->reroute.capture, &c->mcp_capture, cap_ok);
 			}
 		}
+
+		// XR_DXR_depth_budget (#3132): the hub's weaver has this frame, so its
+		// capture is settled. NOT gated on `rr_wove`: a frame that wove nothing
+		// is still an app frame, and the ramp is time-based.
+		d3d12_rear_budget_tick(c);
 
 		// #868: arm the repaint replay exactly as the VK tier does — a frame
 		// that wove nothing keeps the panel's last woven frame and stays
@@ -10742,8 +11015,9 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 			xrt_display_processor_d3d12_clear_local_zone_mask(c->display_processor);
 			c->zone_published = false;
 			// #2671: a clear hands the lens back to the mode authority; while
-			// the window is hidden that stays 2D.
-			if (c->window_hidden.load()) {
+			// the window is hidden (or, #3118, off the primary screen) that
+			// stays 2D.
+			if (c->window_hidden.load() || c->seg_primary_uncovered.load()) {
 				xrt_display_processor_d3d12_request_display_mode(c->display_processor, false);
 			}
 		}
@@ -10763,11 +11037,19 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 	if (c->window_hidden.load()) {
 		return;
 	}
-	if (c->zone_reeval_owed.exchange(false) && c->zone_published) {
+	/*
+	 * #3118: likewise for the session's own DP while the window (or the
+	 * texture target) has wholly left the primary screen (#2247, #2382). Only
+	 * its publish is withheld: the segment DPs still get their crops below.
+	 */
+	const bool primary_gated = c->seg_primary_uncovered.load();
+	if (!primary_gated && c->zone_reeval_owed.exchange(false) && c->zone_published) {
 		xrt_display_processor_d3d12_clear_local_zone_mask(c->display_processor);
 		c->zone_published = false;
 		comp_d3d12_segments_clear_zone_mask(c->segments);
-		U_LOG_W("#2671 d3d12: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 d3d12: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 
 	// Screen-anchor the mask: client-area origin in physical screen pixels
@@ -10784,10 +11066,9 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 		r.bottom = (LONG)ch;
 	}
 
-	bool ok = xrt_display_processor_d3d12_publish_local_zone_mask(c->display_processor, res, mask_w, mask_h,
-	                                                              (int32_t)origin.x, (int32_t)origin.y,
-	                                                              (uint32_t)r.right, (uint32_t)r.bottom,
-	                                                              c->zone_publish_seq);
+	bool ok = !primary_gated && xrt_display_processor_d3d12_publish_local_zone_mask(
+	                                c->display_processor, res, mask_w, mask_h, (int32_t)origin.x, (int32_t)origin.y,
+	                                (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}

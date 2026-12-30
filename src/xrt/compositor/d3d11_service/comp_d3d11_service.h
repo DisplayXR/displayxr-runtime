@@ -1277,6 +1277,11 @@ struct comp_d3d11_render_diag
 	uint32_t pipe_active_backoff; //!< Watchdog / occlusion parking.
 	uint32_t pipe_flat_present;   //!< Flat presenter presents.
 	uint32_t pipe_flat_skip;      //!< Flat presenter skips.
+	uint32_t slot_token_stored;   //!< App-chain slots the pacer won.
+	uint32_t slot_token_spent;    //!< Presents on such a slot.
+	uint32_t slot_token_refused;  //!< Slots won on a chain that was released meanwhile.
+	uint32_t slot_held_spent;     //!< Presents on a slot kept from an earlier frame.
+	uint32_t slot_none;           //!< Presents on a waitable app chain without a slot.
 	uint32_t pipe_rebind;         //!< Presenter rebinds.
 	uint32_t dp_stale_recreate;   //!< DP recreations after a STALE backend.
 	uint32_t atlas_contention;    //!< Atlas reads skipped mid-write (#1018).
@@ -1571,12 +1576,165 @@ comp_d3d11_service_compositor_export_transparent_output(struct xrt_compositor *x
                                                         uint64_t *out_hwnd);
 
 /*!
+ * #3134 — a client-presents session's window may have changed size (a user
+ * resize, maximise, or a DPI change on a move to another screen). Measures the
+ * window and, when the output has another size, replaces it. The fence stays and
+ * keeps counting.
+ *
+ * Call on the client's own IPC thread between two commits (its RPCs are
+ * serialised, and the weave runs inside the commit).
+ *
+ * @param have_width,have_height The size of the output the client holds, 0x0 when
+ *                               it holds none that is still woven into.
+ * @param out_first_fence_value  The first fence value woven into the returned
+ *                               output; earlier values are in the previous one.
+ * @return true with a handle (still owned by the service) when the client must
+ *         import an output; false when the one it holds is right, the window
+ *         has no client area, or no new output could be made.
+ */
+bool
+comp_d3d11_service_compositor_follow_transparent_output(struct xrt_compositor *xc,
+                                                        uint32_t have_width,
+                                                        uint32_t have_height,
+                                                        xrt_graphics_buffer_handle_t *out_handle,
+                                                        uint32_t *out_width,
+                                                        uint32_t *out_height,
+                                                        uint64_t *out_first_fence_value);
+
+/*!
  * #551 — export the service→client transparent-output fence handle (the service
  * signals it after each weave; the client GPU-waits before presenting).
  */
 bool
 comp_d3d11_service_compositor_export_transparent_output_fence(struct xrt_compositor *xc,
                                                               xrt_graphics_sync_handle_t *out_handle);
+
+/*
+ * XR_DXR_weave v27 (ADR-067): several weave windows per client.
+ *
+ * Implemented by comp_d3d11_service_weave_window.cpp, which refuses until the
+ * per-window engine (work package R3) fills it in.
+ *
+ * Calling rules, the same for every engine:
+ *
+ *  - All of them run on the client's own IPC thread. A session uses window
+ *    objects or its implicit window, never both (the state tracker enforces it;
+ *    the wire is not trusted, so an engine still has to stay sane if a client
+ *    mixes them).
+ *  - _select makes @p window_id the client's CURRENT window. From then on every
+ *    existing comp_d3d11_service_weave_* entry point of this client that is
+ *    per window (geometry, submit and its per-submit setters, flat regions, lift
+ *    rects, cursor, present feedback, output / fence / segment getters, snap)
+ *    acts on that window. A client that never selects acts on its implicit
+ *    window, as before v27. false = no such window.
+ *  - A submit for a window that cannot be woven now returns false from the
+ *    existing submit entry point, exactly like a transient refusal; _get_state
+ *    tells the two apart.
+ */
+
+/*!
+ * Create the client's window for @p hwnd (0 where the platform has no handle)
+ * with the caller's @p geometry (never NULL; valid 0 = none given).
+ *
+ * @return XRT_SUCCESS with a non-zero @p out_window_id that is never reused in
+ *         the client's life; XRT_ERROR_FEATURE_NOT_SUPPORTED when this engine
+ *         weaves one window per client (the app falls back to it);
+ *         XRT_ERROR_WEAVE_WINDOW_LIMIT at XRT_WEAVE_MAX_WINDOWS live windows or
+ *         earlier; XRT_ERROR_WEAVE_REFUSED for anything else.
+ */
+xrt_result_t
+comp_d3d11_service_weave_window_create(struct xrt_compositor *xc,
+                                       uint64_t hwnd,
+                                       const struct xrt_weave_window_geometry *geometry,
+                                       uint32_t *out_window_id);
+
+/*!
+ * Destroy a window. Its areas are out of the published mask when this returns.
+ * Destroying the client's compositor destroys what is left without a call.
+ */
+xrt_result_t
+comp_d3d11_service_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id);
+
+//! Make @p window_id the client's current window.
+bool
+comp_d3d11_service_weave_window_select(struct xrt_compositor *xc, uint32_t window_id);
+
+/*!
+ * The window's submit of no 3D area: withdraw its areas from the mask. _get_state
+ * then reports XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY (or FLAT_GONE).
+ */
+bool
+comp_d3d11_service_weave_window_submit_empty(struct xrt_compositor *xc, uint32_t window_id);
+
+/*!
+ * The outcome of the window's LAST submit: WOVEN when it wove; FLAT_* when the
+ * window itself could not be woven, so the caller is told to draw it flat;
+ * XRT_WEAVE_WINDOW_STATE_NONE when the submit was refused for a reason that is not
+ * the window's (the caller retries, as before v27).
+ */
+bool
+comp_d3d11_service_weave_window_get_state(struct xrt_compositor *xc,
+                                          uint32_t window_id,
+                                          struct xrt_weave_window_state *out_state);
+
+struct u_weave_window_published; // util/u_weave_peer.h
+
+/*!
+ * @name Per-window reads (ADR-067 section 6.4)
+ *
+ * They name the window, and none of them reads or changes the client's CURRENT
+ * window: a locate for one window may come between another window's select and its
+ * calls. A window this client does not have answers false (0 ids) - never another
+ * window's data, and never the session's.
+ * @{
+ */
+
+/*!
+ * The client's live windows, oldest first (ids only grow, so ascending).
+ *
+ * Also called for OTHER clients, from any IPC thread and from the server's main
+ * loop, with global_state.lock held: leaf locks only.
+ *
+ * @return how many ids were written, at most @p capacity.
+ */
+uint32_t
+comp_d3d11_service_weave_window_enumerate(struct xrt_compositor *xc, uint32_t *out_ids, uint32_t capacity);
+
+/*!
+ * What the engine last published for the window (u_weave_peer.h). Same callers and
+ * the same locking rule as _enumerate. key.window_id is the @p hwnd of the create.
+ * true = the window exists, whether or not it ever wove.
+ */
+bool
+comp_d3d11_service_weave_window_get_published(struct xrt_compositor *xc,
+                                              uint32_t window_id,
+                                              struct u_weave_window_published *out);
+
+/*!
+ * The window's client area as it is now, relative to the SESSION screen (the one
+ * xrt_system_compositor_info describes), whichever screen the window is on: size
+ * in px and metres, and the offset of its centre from that screen's centre. The
+ * client's own IPC thread only. false = no such window, or not placed yet.
+ */
+bool
+comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
+                                            uint32_t window_id,
+                                            struct xrt_window_metrics *out);
+
+/*!
+ * The viewer's eyes for the window's views at @p at_timestamp_ns, in the SESSION
+ * screen's display space, from a display processor of this client that is on that
+ * screen: the window's own, else any other this client has there. false = there is
+ * none; the views are then framed for the nominal viewer. The eyes for another
+ * screen travel in the published segments, never here. The client's own IPC
+ * thread only.
+ */
+bool
+comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
+                                         uint32_t window_id,
+                                         int64_t at_timestamp_ns,
+                                         struct xrt_eye_positions *out);
+/*! @} */
 
 /*!
  * XR_DXR_weave (#625) — window-bound synchronous weave service. An ADDITIVE
@@ -1736,12 +1894,35 @@ void
 comp_d3d11_service_weave_set_overlay_filter_strength(struct xrt_compositor *xc, float strength);
 
 /*!
+ * XR_DXR_weave v24 (XrWeaveSubmitInputFenceDXR): the NEXT
+ * @ref comp_d3d11_service_weave_submit's input has no keyed mutex and is ready
+ * once the session's input fence (@ref comp_d3d11_service_weave_export_input_fence)
+ * reaches @p value; 0 = the keyed-mutex contract. Per submit, consumed and reset
+ * by the submit like the v14 / v15 setters.
+ */
+void
+comp_d3d11_service_weave_set_input_fence_value(struct xrt_compositor *xc, uint64_t value);
+
+/*!
  * XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift rects of the last
  * @ref comp_d3d11_service_weave_submit got the depth cursor — bit i = the
  * submit's i-th lift binding (XrWeaveSubmitLiftRectsDXR::lifts[i]).
  */
 uint32_t
 comp_d3d11_service_weave_lift_cursor_mask(struct xrt_compositor *xc);
+
+/*!
+ * XR_DXR_weave v21 (XrWeaveSubmitPresentFeedbackDXR): when earlier woven frames
+ * of this present-owner session reached the screen. The service pairs each
+ * report with the weave start it recorded for that fenceValue and from then on
+ * hands the display processor the forward horizon of every weave
+ * (set_predicted_scanout). Present times are nanoseconds on the runtime's
+ * monotonic clock (QueryPerformanceCounter scaled to ns), which is what DXGI's
+ * frame statistics report. No report, or none for a second: horizon unknown.
+ * Ignored with DXR_WEAVE_PRESENT_FEEDBACK=0.
+ */
+void
+comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
 
 /*!
  * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): stage the weave-rect cursor
@@ -1784,6 +1965,14 @@ comp_d3d11_service_weave_export_output(struct xrt_compositor *xc,
  */
 bool
 comp_d3d11_service_weave_export_fence(struct xrt_compositor *xc, xrt_graphics_sync_handle_t *out_handle);
+
+/*!
+ * XR_DXR_weave v24: the caller-to-service input fence (the caller signals it after
+ * writing a submit's input, the service only reads it). Created on the first
+ * call and kept for the session; the handle stays owned by the compositor.
+ */
+bool
+comp_d3d11_service_weave_export_input_fence(struct xrt_compositor *xc, xrt_graphics_sync_handle_t *out_handle);
 
 /*!
  * XR_DXR_display_info xrRequestEyeTrackingModeDXR from an IPC session client
@@ -1884,6 +2073,17 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
  */
 uint32_t
 comp_d3d11_service_weave_segment_count(struct xrt_compositor *xc);
+
+/*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR): the display time predicted
+ * for the present-owner weave this session's last weave_submit ran, and for its
+ * next submit — the horizon published to the display processor from the
+ * caller's present feedback (grid by default; DXR_WEAVE_PF_QUEUE /
+ * DXR_WEAVE_PF_GRID choose, DXR_WEAVE_PRESENT_FEEDBACK=0 switches it off).
+ * Monotonic ns. False (and @p out zeroed) when that weave published nothing.
+ */
+bool
+comp_d3d11_service_weave_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
 
 /*!
  * XR_DXR_weave v12 §5e on Windows (ADR-060 R3): the window origin the last

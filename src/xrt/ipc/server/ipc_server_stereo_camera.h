@@ -578,6 +578,16 @@ struct ipc_server_stereo_camera_status
 	uint64_t frame_rectifies;
 	uint64_t refine_measures;
 	uint64_t refine_worker_remaps;
+	/*
+	 * DXR_STEREO_CAMERA_VK_REMAP, since the service started (a rebuilt rectifier
+	 * does not reset these): frames the Vulkan pass rectified, and the CPU
+	 * kernels on the camera threads; how often the pass was given up (no device,
+	 * error, timeout); and the cameras holding a Vulkan device now.
+	 */
+	uint64_t vk_rectifies;
+	uint64_t cpu_rectifies;
+	uint64_t vk_failures;
+	uint32_t vk_contexts;
 	//! Spec v9 §5.10: each camera's current (or last) GPU-delivery period, summed over the cameras.
 	struct ipc_server_stereo_camera_gpu_totals gpu;
 };

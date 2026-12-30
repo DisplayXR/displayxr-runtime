@@ -564,7 +564,7 @@ cube vanished"; no window-relative Kooima line for the whole unplug). Decision:
 
 ## Amendment 9 (2026-10-20): a screen's frame period and scanout adapter are its own
 
-**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18).**
+**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18); phase C implemented through the in-process D3D11 hub (#3118): the adapter half for all four hub tiers, the period half for the hub's own readers and the tiers' predicted display period (see "Phase C, as built" below); phase B implemented for the D3D11 service's direct pipeline, whole window only (#3118, see "Phase B, as built" below). Not yet hardware-validated.**
 
 Decision 2 gave every segment its own DP, eyes and frustum, but two values are still decided once,
 from the OS primary screen, and handed to every window and every segment: the **frame period** and
@@ -685,13 +685,132 @@ primary's period until B. The render loop and the egress ring are untouched — 
   frame predictor), high for the adapter (each compositor's split owns its own bridge and repaint
   path).
 
+### Phase B, as built (#3118, direct pipeline)
+
+The D3D11 service places each app window's presenter (`APP_HWND`: an IPC client with its own window,
+no workspace controller) on one of the two devices it already has, instead of building an output side
+per adapter. The service had both placements before this: the split (weave and present on the output
+device) and "weaves on the RENDER adapter" for presenters the split cannot serve. A window whose home
+screen (most of the window; an exact tie goes to the head panel, the hub's rule and helper) is
+scanned out by the render adapter now takes the second one: chain, session DP and segment DPs on the
+render device, nothing through the egress ring.
+
+- **At create** the placement follows the window at once. **On a move** the client's own commit
+  observes the window at ~10 Hz; after 500 ms on the new screen, not during a move/size loop
+  (`comp_service_placement.c` over `comp_hub_follow.c`, unit-tested in
+  `tests_comp_service_placement`), it rebuilds the chain on the other device at that frame boundary.
+  The panel DP follows on the render thread's next tick, retire first. A move that fails goes back
+  and is not tried again for the session. Log: `presenter placement: CHANGED split=1 -> split=0
+  reason=window_screen_adapter`, and back with `reason=window_screen_on_output_adapter`.
+- **Rule 4's gate** compares a screen's adapter with the client's own chain, so such a client is
+  paced at that screen's rate. The weave-latency grid is forgotten with the old chain; the learned
+  present-queue offset moves by the difference in queue depth.
+- **Queue depth.** A chain on the render device has a frame-latency depth of 1, one on the split 2
+  (`DXR_APP_HWND_LATENCY` overrides both; measurements at `dxr_app_hwnd_latency`).
+- **Two clients** on different screens each keep their own placement. The one panel DP follows the
+  focused client; a focus change between them is a device crossing, at most one per second.
+- **Unchanged.** A window on a screen of the output adapter (the head panel), a one-adapter machine,
+  and `DXR_SERVICE_FOLLOW_WINDOW_SCREEN=0`. Under a workspace controller the placement is held:
+  its presenters were already per screen. The present-owner weave route (`XR_DXR_weave`) already
+  weaves on the render device.
+- **Not done.** The full per-adapter output side: a window straddling two adapters' screens has all
+  its segments on one device, and one of them still crosses. A screen on a third adapter moves
+  nothing.
+
+### Phase C, as built (#3118, through the hub)
+
+The in-process tiers that weave through the D3D11 hub (`comp_hub_d3d11`, ADR-059) get rule 2
+for the WHOLE window, not per segment: the hub has one device, and it lives on the adapter that
+scans out the window's majority screen. Per-segment output adapters (B's shape, in process) are
+not built.
+
+- **At create.** Stage A1 (`comp_hub_d3d11_stage_a`) resolves the scanout adapter from the
+  window's monitor (`MonitorFromWindow`; an exact tie with the head panel's monitor goes to the
+  head panel, `d3d_scanout_home_majority_wins`) instead of the head panel's rect
+  (`getScanoutAdapterForWindow`, `auxiliary/d3d/d3d_scanout_helpers.cpp`). The split gate then
+  decides as before: the render adapter's screen is a same-adapter engage (DIRECT ingress, no
+  `reason=`, as on a one-GPU PC), another adapter's screen is the cross-adapter bridge. No window,
+  a window on no monitor, a runtime-owned (hosted) window, a texture-class / client-presents
+  session, or `DXR_HUB_FOLLOW_WINDOW_SCREEN=0`: the head panel's rect decides, exactly as before.
+  All four hub tiers (Vulkan, D3D11, the D3D12 reroute, GL) take the create-time rule; the D3D12
+  tier's own split gate resolves the same adapter so its route (hybrid vs same-adapter) agrees
+  with the hub's. The `hub placement:` line names `home=window_screen` or `home=head_panel`.
+- **On a move (all four hub tiers).** Every app-frame weave observes the window at ~10 Hz;
+  when its home screen has been on another adapter for 500 ms, not during a move/size loop
+  (`comp_hub_follow.c`, unit-tested in `tests_comp_hub_follow`), the hub raises a re-home flag.
+  The tier, at its next frame boundary and under its frame lock, re-homes the hub IN PLACE
+  (`comp_hub_d3d11_rehome`): it waits out a repaint pacing on the chain, drains the old device,
+  releases the output side (segment DPs, then the session DP, then the chain, then the device),
+  forgets the weave-latency grid, stands device + DP + chain up on the new adapter by the same
+  function Stage A1 uses, and re-runs the tier's own A2 wiring. One `hub placement: CHANGED hub=1
+  hub_dev=<old> -> <new> home=... reason=window_screen_adapter` WARN, then the normal placement
+  line. A failed move falls back to the previous adapter and latches the target (one WARN, never
+  retried); failing that too, the tier retires the hub to its own legs.
+  - *D3D12 reroute.* At the top of `layer_commit` under the tier's mutex: the deferred frame exit
+    is drained and the app queue goes idle (every Wait it holds on the hub's consumer fence has
+    run), the hub moves, the deposit ring forgets the old consumer fence, and the create's wiring
+    (`d3d12_reroute_wire_hub`) runs again. The ring, its planes and the app's release fence are the
+    tier's and stay. The route reason is re-decided: a move onto the render adapter prints the
+    one-GPU line (no `reason=`), a move onto another adapter the hybrid token
+    (`hybrid_reroute_default_on` / `_opt_in`). A cross-adapter target the hybrid policy refuses
+    (`DXR_SPLIT_D3D12_HYBRID_REROUTE=0`, `DXR_HUB=0`, the divisor control, `DXR_SPLIT_D3D12_ROUTE=own`)
+    is not moved to (one WARN). This route chooses its own legs at create only, so a move that
+    fails on both adapters reports the session lost (`xrWaitFrame` returns
+    `XR_ERROR_SESSION_LOST`), as a hub that lost its device already does. Client-presents (#2370)
+    never moves.
+  - *GL (`DXR_HUB=1`).* In `layer_commit` with the GL context current, after the retire check and
+    before the atlas pass: the GPU-side wait for the old hub's last read is queued on the deposit's
+    context, the hub moves under `dp_swap_mutex`, and the create's wiring (`gl_hub_wire`) runs
+    again. The deposit (on the GL context's adapter, imported into this context) is not rebuilt.
+    A move that fails on both adapters retires to the GL legs.
+- **Lazy transparency on segments.** A window on a screen other than the head panel is woven by
+  that screen's segment DP (the frame is split even when the window is wholly there), and on such
+  a frame the hub used to skip the alpha probe, count the content as carrying alpha, and never
+  tell a segment DP `set_transparency_active`: a transparency-capable window there kept the
+  composed chain and its segment DP's transparency work all session. Now the hub probes and judges
+  split frames like whole ones (the probe reads the whole content rect, before any segment's
+  crop), and the verdict reaches every DP that weaves: segment DPs are fed it through
+  `comp_d3d11_segments_frame::transparency_active` (change-only, a new DP brought to it before its
+  first weave), alongside encoding, transparent background, mode, phase and timing. A re-home keeps
+  the verdict and, when the session was on the opaque chain, confirms it in 12 frames on the new
+  chain instead of the 2 s dwell (`docs/architecture/transparency-modes.md`).
+- **The period half (rules 1, 3, 4, 5).** The same ~10 Hz observation reads the home monitor's
+  current rate (`comp_display_refresh_hz_monitor_win`; again when the monitor changes, after a
+  re-home, and every 2 s for a rate-only mode change) and feeds the pure rule
+  `comp_segments_period_follow_update` (`util/comp_segments.c`, unit-tested in
+  `tests_comp_segments`): on the head panel, the head panel's rate read at create (rule 3); on
+  another screen, its own rate when the hub's device is on that screen's adapter, else the head
+  panel's (rule 4, `comp_segments_gated_refresh_hz`); an unknown rate or adapter falls back to the
+  head panel's. On a change the hub replaces its target's period (the DPs' frame timing, the
+  forward horizon, the late-weave governor and the hub's repaint pacer read it), forgets the old
+  screen's weave-latency grid, logs `frame period: <old> Hz -> <new> Hz (screen <device>…)`, and
+  publishes the period (`comp_hub_d3d11_get_frame_period_ns`), which each tier's predict / wait
+  frame takes into `display_refresh_rate` (the predicted display period handed to the app and the
+  tier's repaint pacer; GL, which keeps no such field, at its three readers). Under
+  `DXR_HUB_FOLLOW_WINDOW_SCREEN=0` the period does not follow either.
+- **The head panel's lens while the window is elsewhere.** After the Amendment 2 hand-off the
+  hub's primary DP is the head panel's windowless DP. The #2247 coverage gate already asked it for
+  2D, but the next zone publish reached it as a first publish, and the vendor's first-publish edge
+  asked for 3D again. The zone publish to the primary is now withheld (not cleared: a clear would
+  hand the lens back to the rendering mode, which is 3D) while the window is wholly off the head
+  panel, as it already was for a hidden window (#2671), and the wish is re-published from scratch
+  when the window returns. The same gate is in the D3D11, D3D12, GL and Vulkan tiers' own legs.
+  The segment manager's per-screen publish never fed the primary and has no such hole. The D3D11
+  service had no #2247 primary gate; Amendment 11 adds it.
+- **Not done.** The tiers' own legs (no hub) keep the period read at
+  create. A per-screen period for segment DPs on the hub (each segment DP's own screen's rate) is
+  not built: they are handed the hub's period. The owner screen's DP after a hand-off gets no zone
+  wish (the segment manager skips the screen holding the window, and the hub publishes to its
+  primary only).
+
 ### Out of scope
 
 Linux and macOS (one adapter per desktop on the shipping configurations; their compositors read the
 period from their own surface); a window straddling two adapters at two rates beyond rule 1's
 "the majority screen's period" — it is not paced per segment; variable-refresh pacing; the workspace
 compose path's presenter set (ADR-052), whose period follows once B gives each presenter its
-screen; the `CLIENT_TEXTURE` and legacy per-client weaves, which keep the primary's period.
+screen; the legacy per-client weave, which keeps the primary's period (the `CLIENT_TEXTURE` weave
+follows its window's screen since Amendment 11).
 
 ## Amendment 10 (2026-11-23): the view size follows the window's screen
 
@@ -899,3 +1018,57 @@ mode. Both are how a screen renders the app's mode; neither is a mode change.
    and is it per user or per machine?
 5. **Rotation** (decision 2): does every DP flatten a non-`CAN_ROTATE` mode on a rotated screen, or
    do some weave in the rotated orientation correctly? Stage 1b's rotated-screen runs answer it.
+
+## Amendment 11 (2026-12-26): client-presents sessions, and the primary's lens, in the service
+
+**Status: implemented in the D3D11 service (#3134). Not yet hardware-validated.**
+
+**The bug.** A Vulkan or OpenGL app on the IPC route is a `CLIENT_TEXTURE` presenter: the service
+weaves into a texture the app presents in its own window. On another 3D screen it showed an unwoven
+double image, with the primary's lens on and the primary's eyes in its views. Its weave runs on the
+client's IPC thread (`pipeline_client_texture_weave`, since #1017), so it never reached
+`pipeline_segments_weave`, which the render thread calls and which took `APP_HWND` only. The client
+had enabled segments, but no segment manager was ever built and no table was published.
+
+**Decision.** One segment path for every presenter that shows an app-owned window
+(`svc_kind_shows_app_window`): the client-texture weave calls `pipeline_segments_weave` too.
+
+- **Which DP.** As for `APP_HWND`: the DP of each screen the window covers weaves its part, and a
+  straddling window is woven per segment. The target is the client's private scratch, copied to the
+  output ring as before; the DPs are declared alpha-gate-only (`client_presents`).
+- **Device.** The segment DPs live on the render device, where the client's texture and its own
+  weave DP are. The weave crosses no adapter, whatever screen the window is on.
+- **Eyes, framing, view size.** The published table reaches `xrLocateViews` as for `APP_HWND`
+  (Amendment 3), and the view size follows the window (Amendment 10). The render thread keeps the
+  table fresh between the client's commits.
+- **Phase.** The client's windowless weave DP is now fed its window's origin before every weave, as
+  the present-owner's is. It was never fed one, so its phase did not follow the window on the
+  primary screen either.
+- **Timing.** The session is paced at its window's screen, and the forward horizon from the client's
+  present reports goes to the DP of the screen the window's vblank grid is on, 0 to the others. That
+  last rule now also holds for the panel DP of an `APP_HWND` presenter.
+- **The primary's lens (both kinds).** While the window is wholly off the primary screen, the DPs
+  that weave that screen (the panel DP and a client-presents session's own weave DP) ask for 2D, get
+  no zone wish, and the vendor-state poll does not follow them. The segment DPs still get their share
+  of the wish. Back on the primary: the session's mode at once, then the wish from scratch. Same
+  dwell and same rule as the hub's (#2247, #3118). The session's recorded 3D state and its events do
+  not change (`comp_primary_lens_policy.h`).
+- **The same for a weave present-owner (#2579).** Its window's coverage is that of its last submit.
+  Its own weave DP and the panel DP ask for 2D while the window is wholly elsewhere, and its zone
+  wish is withheld; the first submit that touches the primary again publishes it from scratch.
+- **A client that loses the panel** is drawn flat, so its segment DPs drop their lens wishes.
+
+**The output follows the window's size.** A client texture used to keep the size its window had at
+session creation, so a move between screens of different scaling cropped the picture, as did a plain
+resize or maximise on one screen. It is now replaced at the window's size: ADR-029, "The shared
+output follows the window's client size".
+
+**Not done.** The IPC drag snap still
+declines client-texture windows.
+
+**The primary's eye tracker.** The primary's DPs stay alive while the window is elsewhere. The runtime
+tells them 2D and no more: the DP interface has no slot that says "release the tracker now". When the
+tracker rests is the vendor's rule for a DP that asks for 2D (the Leia SR runtime: 20 s after the lens
+wish went off, and awake again on the 3D request). The 3D request goes out as soon as any part of the
+window touches the primary, with no dwell; until the tracker follows a viewer again, that screen's part
+shows what its DP shows without one. The in-process compositors and the hub do the same.

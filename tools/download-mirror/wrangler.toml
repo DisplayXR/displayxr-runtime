@@ -1,0 +1,17 @@
+# Cloudflare Worker that keeps dl.displayxr.org (R2 bucket displayxr-downloads)
+# filled with copies of signed release assets. See README.md.
+name = "displayxr-download-mirror"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+account_id = "ee1192962dfd260c76dd37d7b97d90c8"
+workers_dev = true
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "displayxr-downloads"
+
+[observability]
+enabled = true

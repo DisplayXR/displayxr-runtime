@@ -102,6 +102,19 @@ void
 comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool mode_3d);
 
 /*!
+ * #2337: the two halves of @ref comp_d3d11_target_weave_mark, for a caller that
+ * settles WHICH frame it weaves (and so the predicted display time) only after
+ * the wait. Always call both, in this order, with no early-out in between.
+ *
+ * @return false when the frame-latency wait timed out; hand it to the stamp.
+ */
+bool
+comp_d3d11_target_weave_wait(struct comp_d3d11_target *target, bool mode_3d);
+
+void
+comp_d3d11_target_weave_stamp(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool wait_ok);
+
+/*!
  * #868: pace a repaint to the panel. Runs WITHOUT the compositor lock, and never
  * waits on the frame-latency waitable (a semaphore — see the implementation).
  */
@@ -238,6 +251,15 @@ void
 comp_d3d11_target_set_display_period(struct comp_d3d11_target *target, uint64_t period_ns);
 
 /*!
+ * #3118: the chain now presents on a screen at another rate. Unlike
+ * @ref comp_d3d11_target_set_display_period (a seed, taken only while nothing
+ * is known), this replaces the period at once; the frame statistics keep
+ * refining it from there. 0 is ignored.
+ */
+void
+comp_d3d11_target_reseed_display_period(struct comp_d3d11_target *target, uint64_t period_ns);
+
+/*!
  * #1482: tell the target whether a #1257 partition grid is pacing the app's
  * frame releases. Pushed by the compositor at its `u_app_partition_throttle`
  * call and keyed on that compositor's OWN grid (`next_release_ns != 0`), which
@@ -266,6 +288,42 @@ comp_d3d11_target_get_display_period_ns(struct comp_d3d11_target *target);
  */
 uint64_t
 comp_d3d11_target_get_measured_weave_ns(struct comp_d3d11_target *target);
+
+/*!
+ * #2337: how much later than now an app weave could start and still make the
+ * vblank it can make now, in ns; -1 = no trusted vblank grid. Read right after
+ * @ref comp_d3d11_target_weave_wait. The weave's GPU time is not in it.
+ */
+int64_t
+comp_d3d11_target_get_weave_slack_ns(struct comp_d3d11_target *target);
+
+/*!
+ * #2337: at the end of an app frame's weave wait, note the vblank its weave is
+ * on course for. The present statistics check it a few frames later.
+ */
+void
+comp_d3d11_target_arm_vblank_check(struct comp_d3d11_target *target);
+
+//! #2337: the frame just armed waited for its copy after that.
+void
+comp_d3d11_target_tag_copy_wait(struct comp_d3d11_target *target);
+
+//! #2337: app frames whose flip was checked, by whether they waited for their copy.
+struct comp_d3d11_target_vblank_checks
+{
+	uint32_t waited, waited_late, other, other_late;
+};
+
+//! #2337: the checks since the last call.
+void
+comp_d3d11_target_take_vblank_checks(struct comp_d3d11_target *target, struct comp_d3d11_target_vblank_checks *out);
+
+/*!
+ * #2564 / #2337: true while the target was resized less than half a second ago,
+ * when neither the frame cadence nor a late copy says anything about load.
+ */
+bool
+comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target);
 
 /*!
  * #206: FORWARD-computed weave→scanout for a weave recorded now, from the
@@ -397,6 +455,95 @@ comp_d3d11_target_is_present_wedged(struct comp_d3d11_target *target);
  */
 bool
 comp_d3d11_target_repaint_forbidden(struct comp_d3d11_target *target);
+
+/*!
+ * Lazy present chain: is the target presenting on the composed chain (DComp +
+ * PREMULTIPLIED)? False for the opaque HWND flip chain. NULL-safe (false).
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_target_is_composed(struct comp_d3d11_target *target);
+
+//! Outcome of @ref comp_d3d11_target_set_composed.
+enum comp_d3d11_target_chain_result
+{
+	//! The target presents on the requested chain (also: it already did).
+	COMP_D3D11_TARGET_CHAIN_SWITCHED = 0,
+	//! A repaint is pacing on the current chain outside the lock, the chain
+	//! the previous switch replaced is still on screen (it retires a few
+	//! presents after that switch), or the opaque chain's child window is
+	//! still being created; the current chain was not touched. Ask again on
+	//! the next frame.
+	COMP_D3D11_TARGET_CHAIN_BUSY,
+	//! Not switched: the current chain was never released and is kept. A
+	//! failed switch to the opaque chain is final for this target; a failed
+	//! switch to the composed chain may be asked for again.
+	COMP_D3D11_TARGET_CHAIN_FAILED,
+};
+
+/*!
+ * Lazy present chain: move the target to the composed chain (@p composed) or
+ * the opaque HWND flip chain, over the same HWND and device, keeping its size,
+ * its #2603 present worker and its watchdog. Make before break: the new chain
+ * is built while the old one stays on screen; the next presents go to the new
+ * chain, and the old one is retired from inside a later
+ * @ref comp_d3d11_target_present once the new chain's first frame is on
+ * screen (one WARN: "old ... chain retired after N presents / X ms"), or at a
+ * resize or destroy before that. From the switch on, everything keyed to a
+ * chain belongs to the new one (back buffer, RTV, frame-latency waitable,
+ * token ledger, weave-latency ring); the late-weave governor restarts at its
+ * base depth. The old chain takes no further present, wait or statistics call.
+ *
+ * The opaque chain is bound to a disabled child window over the app window's
+ * client area, created for it (on its own thread, so the first requests return
+ * BUSY) and destroyed when it is retired. Bound to the app's window itself, its
+ * last frame would stay there after its release and show through the composed
+ * chain's transparent pixels until the window is gone (#3129). For the same
+ * reason only a target created on the composed chain can switch.
+ *
+ * Same exclusion as @ref comp_d3d11_target_resize: the caller holds the
+ * compositor lock every Present on this target runs under, before the
+ * frame's acquire and weave mark (an app frame, or a repaint returning to the
+ * composed chain: neither holds a frame-latency token there). Waits up to
+ * 50 ms for a repaint pacing on the old chain outside that lock, else returns
+ * BUSY.
+ *
+ * A failed build leaves the current chain as it was (it was never released).
+ * Kept COMPOSED, it latches: no further switch is attempted (WARN once). Kept
+ * OPAQUE, it does not latch, so the caller can retry the composed chain at a
+ * low rate (INFO per failure; the caller warns). The caller logs a switch.
+ *
+ * @ingroup comp_d3d11
+ */
+enum comp_d3d11_target_chain_result
+comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed);
+
+/*!
+ * #3118 (hub re-home): wait, up to @p max_wait_ms, for every repaint pacing
+ * on a chain outside the compositor lock (comp_d3d11_target_repaint_pace_hold)
+ * to let go of it. The hold keeps a reference on its swapchain, and a
+ * flip-model chain alive on a window refuses the next chain on that window.
+ * Call with the compositor lock held (no new hold can start).
+ *
+ * @return true when no hold is outstanding; false = busy, try next frame.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_target_wait_pace_holds(uint32_t max_wait_ms);
+
+/*!
+ * #3118 (hub re-home): forget the weave-latency state that describes the OLD
+ * output's vblanks (the forward-horizon grid, the realised residual, the
+ * present-count ring, the governor's sync sample). Process-wide, like the
+ * state itself; call after the old target is destroyed and before the new
+ * one presents. The new chain's statistics re-learn it.
+ *
+ * @ingroup comp_d3d11
+ */
+void
+comp_d3d11_target_forget_output_grid(void);
 
 #ifdef __cplusplus
 }

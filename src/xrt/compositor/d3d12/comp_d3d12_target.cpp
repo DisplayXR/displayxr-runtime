@@ -426,7 +426,7 @@ comp_d3d12_target_create(void *hwnd,
 
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to create swapchain: 0x%08x", hr);
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 		target->rtv_heap->Release();
 		delete target;
 		return XRT_ERROR_D3D;
@@ -438,12 +438,15 @@ comp_d3d12_target_create(void *hwnd,
 	swapchain1->Release();
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to get IDXGISwapChain3: 0x%08x", hr);
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 		target->rtv_heap->Release();
 		delete target;
 		return XRT_ERROR_D3D;
 	}
 
+	// A fresh chain, waitable or not, has no presentation mode and no present
+	// queue yet: the horizon's known terms start from "unknown" (#1435).
+	g_weave_latency_d3d12.chain_terms_reset();
 	if ((desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
 		const int lat = g_lw_gov_d3d12.base_latency();
 		// #2564: a fresh chain owes no tokens and has no presentation mode yet.
@@ -519,7 +522,7 @@ comp_d3d12_target_create(void *hwnd,
 		if (target->dcomp_target != nullptr) target->dcomp_target->Release();
 		if (target->dcomp_device != nullptr) target->dcomp_device->Release();
 		target->swapchain->Release();
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 		target->rtv_heap->Release();
 		delete target;
 		return xret;
@@ -577,7 +580,7 @@ comp_d3d12_target_destroy(struct comp_d3d12_target **target_ptr)
 		target->swapchain->Release();
 	}
 
-	comp_child_window_win_destroy(&target->child_ctx);
+	comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 
 	delete target;
 	*target_ptr = nullptr;
@@ -806,6 +809,9 @@ comp_d3d12_target_weave_mark(struct comp_d3d12_target *target, uint64_t predicte
 				        g_lw_gov_d3d12.period_ns / 1e6);
 			}
 		}
+		// The horizon of this weave: the offset learned at another depth is not
+		// this depth's.
+		g_weave_latency_d3d12.po_set_depth(g_lw_gov_d3d12.effective);
 	}
 }
 
@@ -946,6 +952,13 @@ comp_d3d12_target_present(struct comp_d3d12_target *target, uint32_t sync_interv
 		g_frame_witness_d3d12.count_present();
 	}
 	g_weave_latency_d3d12.after_present("d3d12", target->swapchain, &g_lw_gov_d3d12);
+	// The forward horizon carries the chain's presentation mode as a known term
+	// (one period while DWM composes it), read here after every present so it
+	// follows the window instead of being learned ~17 s late; and, on a chain
+	// that scans out directly, the present queue as a known bound.
+	if (SUCCEEDED(hr)) {
+		g_weave_latency_d3d12.note_chain_mode(target->swapchain, sync_interval != 0);
+	}
 	if (SUCCEEDED(hr) && target->frame_latency_waitable != nullptr) {
 		target->swapchain->GetLastPresentCount(&target->last_present_count);
 	}

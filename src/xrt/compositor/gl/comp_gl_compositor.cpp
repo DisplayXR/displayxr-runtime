@@ -48,7 +48,7 @@
 #include "util/comp_segments_route.h"
 #include "util/comp_segments_view_size.h"
 #ifdef XRT_GL_HUB
-// #2317 P3: the GL shim onto the D3D11 hub (DXR_HUB=1). The atlas renders into
+// #2317 P3: the GL shim onto the D3D11 hub (default; DXR_HUB=0 kills). The atlas renders into
 // a D3D11 deposit on the GL context's adapter; the hub weaves and presents it.
 #include "comp_gl_deposit.h"
 #include "hub_d3d11/comp_hub_d3d11.h"
@@ -1318,7 +1318,7 @@ struct comp_gl_compositor
 
 #ifdef XRT_GL_HUB
 	/*!
-	 * @name #2317 P3: the D3D11 hub (DXR_HUB=1)
+	 * @name #2317 P3: the D3D11 hub (default; DXR_HUB=0 kills)
 	 *
 	 * While @ref hub.active the GL atlas IS the deposit's texture (zero copies),
 	 * painted top-down; the hub weaves it with the D3D11 display processor and
@@ -1329,6 +1329,10 @@ struct comp_gl_compositor
 	struct
 	{
 		bool active;
+		//! Stage A1 stood the hub up at create; never cleared. Only such a
+		//! session takes c->mutex and dp_swap_mutex in predict_frame (a
+		//! refused one never did).
+		bool engaged;
 		struct comp_hub_d3d11 *split;
 		struct comp_gl_deposit *dep;
 		//! The GL atlas the native legs paint, swapped back in on a retire.
@@ -1352,6 +1356,11 @@ struct comp_gl_compositor
 		uint64_t last_display_time_ns;
 		//! The POST_COMPOSE capture intent handed to the hub this frame.
 		struct u_capture_intent capture;
+		//! #3118: Stage A's inputs, kept so a re-home (gl_hub_rehome_locked)
+		//! asks the hub exactly as the create did.
+		void *dp_factory_d3d11;
+		int32_t screen_left;
+		int32_t screen_top;
 	} hub;
 	/*! @} */
 #endif
@@ -1397,23 +1406,47 @@ gl_hub_active(const struct comp_gl_compositor *c)
 #endif
 }
 
+#ifdef XRT_GL_HUB
 /*!
- * #2317 P3: the GL shim's OWN gate — `DXR_HUB=1` exactly, read once; unset (or
- * any other value) is OFF. Deliberately not the D3D11 tier's hub policy, whose
- * default may engage the hub on its own (#2363): GL stays opt-in on every
- * topology until the Intel interop transit cost and a single-dGPU desktop run
- * are settled (the flip is tracked in #2317).
+ * #2317 P3: what `DXR_HUB` asks of the GL shim — the D3D11 tier's policy
+ * (`d3d11_hub_policy`), read the same way: once, through the settings chain
+ * (env > per-user > machine), parsed by the split gate's shared tri-state
+ * parser, so both tiers agree on every spelling.
+ *
+ * - unset / empty: was DEFAULT under #3154; now NOT requested (see @ref gl_hub_allowed). Then: the hub engages for a session that passes
+ *   @ref gl_hub_stage_a1's checks, on a cross-adapter box and on one adapter,
+ *   as for D3D11 (ADR-059 Amendment 4). GL was opt-in (exactly `=1`) until
+ *   this flip.
+ * - a false spelling (`0`, `f…`, `n…`, `off`): the KILL SWITCH — the GL
+ *   compositor's own legs (`reason=disabled_by_env`).
+ * - anything else (`1`): FORCED — today the same engage as the default; it
+ *   forces nothing past a refusal.
+ */
+static enum comp_split_gate_setting_policy
+gl_hub_policy(void)
+{
+	static int policy = -1;
+	if (policy < 0) {
+		policy = (int)comp_split_gate_setting_policy("DXR_HUB");
+	}
+	return (enum comp_split_gate_setting_policy)policy;
+}
+
+/*!
+ * The hub may carry this process's GL sessions: OPT-IN again (`DXR_HUB=1`).
+ *
+ * The default of #3154 is withdrawn until the resize crash is understood: with
+ * the hub up, an app that resizes its window in quick steps dies in its own
+ * `glDrawElements` (a read of address 0 in the GL driver), 4 of 4 runs on a
+ * cross-adapter box, and never with the GL compositor's own legs. Unset is
+ * therefore `reason=not_requested`, as before that change.
  */
 static inline bool
-gl_hub_requested(void)
+gl_hub_allowed(void)
 {
-	static int on = -1;
-	if (on < 0) {
-		const char *e = getenv("DXR_HUB");
-		on = (e != NULL && e[0] == '1') ? 1 : 0;
-	}
-	return on == 1;
+	return gl_hub_policy() == COMP_SPLIT_GATE_SETTING_FORCED;
 }
+#endif
 
 static inline struct comp_gl_compositor *
 gl_comp(struct xrt_compositor *xc)
@@ -1540,10 +1573,15 @@ gl_tt_lens_follow(struct comp_gl_compositor *c, enum comp_texture_target_coverag
 	}
 	// The same latch the request_display_mode entry point reads.
 	c->seg_primary_uncovered = uncovered;
+	if (uncovered) {
+		// #3118: the zone wish is withheld from now on; back, it starts from scratch.
+		InterlockedExchange(&c->zone_reeval_owed, 1);
+	}
 	const bool want = c->hardware_display_3d && !uncovered && !c->window_hidden;
 	(void)xrt_display_processor_gl_request_display_mode(c->display_processor, want);
-	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s (gl, #2721)",
-	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s%s (gl, #2721)",
+	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+	        uncovered ? ", its zone wish withheld (#3118)" : "");
 }
 
 /*!
@@ -3239,6 +3277,31 @@ gl_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * #3118 (ADR-047 Amendment 9): under the hub, the period the hub follows from
+ * the screen its chain presents on; 0 off the hub or before it first differs
+ * from the create value (the caller keeps its own reading). Takes
+ * dp_swap_mutex: the app's wait thread and the repaint thread call it while a
+ * commit on another thread may retire (free) the hub.
+ */
+static uint64_t
+gl_hub_period_ns(struct comp_gl_compositor *c)
+{
+#ifdef XRT_GL_HUB
+	if (!c->hub.engaged) {
+		return 0;
+	}
+	os_mutex_lock(&c->dp_swap_mutex); // hub.split's lifetime
+	const uint64_t ns =
+	    (c->hub.active && c->hub.split != NULL) ? comp_hub_d3d11_get_frame_period_ns(c->hub.split) : 0;
+	os_mutex_unlock(&c->dp_swap_mutex);
+	return ns;
+#else
+	(void)c;
+	return 0;
+#endif
+}
+
 static xrt_result_t
 gl_compositor_predict_frame(struct xrt_compositor *xc,
                              int64_t *out_frame_id,
@@ -3260,8 +3323,13 @@ gl_compositor_predict_frame(struct xrt_compositor *xc,
 #ifdef XRT_GL_HUB
 		// The hub's output device was removed/reset: report the session
 		// lost instead of committing frames that can never present.
-		if (c->hub.split != NULL && comp_hub_d3d11_is_device_lost(c->hub.split)) {
-			return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+		if (c->hub.engaged) {
+			os_mutex_lock(&c->dp_swap_mutex); // hub.split's lifetime
+			const bool lost = c->hub.split != NULL && comp_hub_d3d11_is_device_lost(c->hub.split);
+			os_mutex_unlock(&c->dp_swap_mutex);
+			if (lost) {
+				return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+			}
 		}
 #endif
 	}
@@ -3281,6 +3349,11 @@ gl_compositor_predict_frame(struct xrt_compositor *xc,
 			        1000.0 / cached_hz);
 		}
 		period_ns = (int64_t)(1000000000.0 / cached_hz);
+		// #3118: under the hub, the screen its chain presents on.
+		const uint64_t hub_ns = gl_hub_period_ns(gl_comp(xc));
+		if (hub_ns != 0) {
+			period_ns = (int64_t)hub_ns;
+		}
 	}
 #endif
 
@@ -3298,7 +3371,7 @@ gl_compositor_predict_frame(struct xrt_compositor *xc,
 		 * the D3D11 tier's monotonic clamp. Off the hub: unchanged.
 		 */
 		struct comp_gl_compositor *c = gl_comp(xc);
-		const bool hub_on = gl_hub_requested();
+		const bool hub_on = c->hub.engaged;
 		if (hub_on) {
 			os_mutex_lock(&c->mutex);
 		}
@@ -3355,6 +3428,10 @@ gl_compositor_wait_frame(struct xrt_compositor *xc,
 		const float hz = comp_display_refresh_hz_win(c->hwnd);
 		if (hz > 1.0f) {
 			period_ns = (int64_t)(1000000000.0 / hz);
+		}
+		const uint64_t hub_ns = gl_hub_period_ns(c);
+		if (hub_ns != 0) {
+			period_ns = (int64_t)hub_ns; // #3118: the hub's followed period
 		}
 #endif
 		// This in-process tier is UNSUPPORTED (see u_app_partition.h) —
@@ -5373,8 +5450,9 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 			c->zone_published = false;
 #ifdef XRT_OS_WINDOWS
 			// #2671: a clear hands the lens back to the mode authority; while
-			// the window is hidden that stays 2D.
-			if (c->window_hidden) {
+			// the window is hidden (or, #3118, off the primary screen) that
+			// stays 2D.
+			if (c->window_hidden || c->seg_primary_uncovered) {
 				xrt_display_processor_gl_request_display_mode(c->display_processor, false);
 			}
 #endif
@@ -5393,10 +5471,19 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 	if (c->window_hidden) {
 		return;
 	}
-	if (InterlockedExchange(&c->zone_reeval_owed, 0) != 0 && c->zone_published) {
+	/*
+	 * #3118: likewise while the window (or the texture target) has wholly left
+	 * the primary screen (#2247): off it, the session's DP is a windowless one
+	 * for that screen after the hand-off, and the wish would turn its lens 3D
+	 * over the coverage gate's 2D.
+	 */
+	const bool primary_gated = c->seg_primary_uncovered;
+	if (!primary_gated && InterlockedExchange(&c->zone_reeval_owed, 0) != 0 && c->zone_published) {
 		xrt_display_processor_gl_clear_local_zone_mask(c->display_processor);
 		c->zone_published = false;
-		U_LOG_W("#2671 gl: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 gl: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 
 	// Screen-anchor the mask: client-area origin in physical screen pixels
@@ -5413,10 +5500,9 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 		r.bottom = (LONG)ch;
 	}
 
-	bool ok = xrt_display_processor_gl_publish_local_zone_mask(c->display_processor, tex, mask_w, mask_h,
-	                                                           (int32_t)origin.x, (int32_t)origin.y,
-	                                                           (uint32_t)r.right, (uint32_t)r.bottom,
-	                                                           c->zone_publish_seq);
+	bool ok = !primary_gated && xrt_display_processor_gl_publish_local_zone_mask(
+	                                c->display_processor, tex, mask_w, mask_h, (int32_t)origin.x, (int32_t)origin.y,
+	                                (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}
@@ -5624,9 +5710,15 @@ gl_seg_primary_lens(struct comp_gl_compositor *c, struct xrt_display_processor_g
 	if (dp != NULL) {
 		xrt_display_processor_gl_request_display_mode(dp, want);
 	}
+	if (edge && uncovered) {
+		// #3118: the primary's zone wish is withheld from now on
+		// (gl_sync_zone_mask_to_dp); covered again, it starts from scratch.
+		InterlockedExchange(&c->zone_reeval_owed, 1);
+	}
 	if (edge) {
-		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247)",
-		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247)",
+		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+		        uncovered ? ", its zone wish withheld (#3118)" : "");
 	}
 }
 
@@ -6002,7 +6094,8 @@ gl_log_weave_placement_native(struct comp_gl_compositor *c,
 #ifdef XRT_GL_HUB
 /*
  *
- * #2317 P3: the OpenGL shim onto the D3D11 hub (DXR_HUB=1, default OFF).
+ * #2317 P3: the OpenGL shim onto the D3D11 hub — the default, under the D3D11
+ * tier's DXR_HUB policy (@ref gl_hub_policy; `DXR_HUB=0` is the kill switch).
  *
  * The D3D11 tier's P1b shim with a GL producer. Stage A1 (at create, before the
  * GL display processor would exist) decides and stands the hub up on the
@@ -6014,6 +6107,46 @@ gl_log_weave_placement_native(struct comp_gl_compositor *c,
  * hub cannot carry (planes) retires it for the rest of the session.
  *
  */
+
+/*!
+ * Stage A's input: the one builder the session create (gl_hub_stage_a1) and
+ * the #3118 re-home (gl_hub_rehome_locked) share, so the two can never ask
+ * for different hubs. Reads the inputs Stage A1 kept in @ref comp_gl_compositor::hub.
+ */
+static void
+gl_hub_fill_info(struct comp_gl_compositor *c,
+                 struct xrt_device *xdev,
+                 uint64_t render_packed_luid,
+                 struct comp_hub_d3d11_info *out)
+{
+	*out = {};
+	out->xdev = xdev;
+	out->hwnd = c->hwnd;
+	out->dp_factory_d3d11 = c->hub.dp_factory_d3d11;
+	out->has_shared_texture = false;
+	out->transparent_background = false;
+	// The gate this bool exists for is Vulkan's; the GL deposit's sync is a
+	// shared D3D11 fence (memory_object) or the interop lock.
+	out->app_timeline_semaphores = true;
+	out->render_packed_luid = render_packed_luid;
+	out->display_screen_left = c->hub.screen_left;
+	out->display_screen_top = c->hub.screen_top;
+	out->preferred_width = GL_DEFAULT_WIDTH;
+	out->preferred_height = GL_DEFAULT_HEIGHT;
+	{
+		RECT rc;
+		if (GetClientRect(c->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+			out->preferred_width = (uint32_t)(rc.right - rc.left);
+			out->preferred_height = (uint32_t)(rc.bottom - rc.top);
+		}
+	}
+	// One texture for the deposit's life, rewritten only after the hub's
+	// back-fence: the D3D11 tier's stable-atlas shape.
+	out->stable_atlas = true;
+	// #3118: created on the adapter of the window's screen (the head panel's
+	// when the window is on it), and moved with the window (gl_hub_rehome_locked).
+	out->follow_window_screen = true;
+}
 
 /*!
  * Stage A1. GL context current. NULL = the hub is up (Stage A2 still owed),
@@ -6029,8 +6162,8 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
                 int32_t display_screen_top,
                 struct gl_interop_adapter *out_adapter)
 {
-	if (!gl_hub_requested()) {
-		return COMP_HUB_REASON_NOT_REQUESTED;
+	if (!gl_hub_allowed()) {
+		return COMP_HUB_REASON_DISABLED_BY_ENV;
 	}
 	if (c->hwnd == NULL) {
 		return COMP_SPLIT_REASON_NO_HWND;
@@ -6063,30 +6196,11 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
 	const uint64_t render_packed_luid =
 	    ((uint64_t)(uint32_t)out_adapter->luid.HighPart << 32) | (uint64_t)(uint32_t)out_adapter->luid.LowPart;
 
+	c->hub.dp_factory_d3d11 = dp_factory_d3d11;
+	c->hub.screen_left = display_screen_left;
+	c->hub.screen_top = display_screen_top;
 	struct comp_hub_d3d11_info si = {};
-	si.xdev = xdev;
-	si.hwnd = c->hwnd;
-	si.dp_factory_d3d11 = dp_factory_d3d11;
-	si.has_shared_texture = false;
-	si.transparent_background = false;
-	// The gate this bool exists for is Vulkan's; the GL deposit's sync is a
-	// shared D3D11 fence (memory_object) or the interop lock.
-	si.app_timeline_semaphores = true;
-	si.render_packed_luid = render_packed_luid;
-	si.display_screen_left = display_screen_left;
-	si.display_screen_top = display_screen_top;
-	si.preferred_width = GL_DEFAULT_WIDTH;
-	si.preferred_height = GL_DEFAULT_HEIGHT;
-	{
-		RECT rc;
-		if (GetClientRect(c->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
-			si.preferred_width = (uint32_t)(rc.right - rc.left);
-			si.preferred_height = (uint32_t)(rc.bottom - rc.top);
-		}
-	}
-	// One texture for the deposit's life, rewritten only after the hub's
-	// back-fence: the D3D11 tier's stable-atlas shape.
-	si.stable_atlas = true;
+	gl_hub_fill_info(c, xdev, render_packed_luid, &si);
 
 	const char *short_reason = NULL;
 	if (comp_hub_d3d11_stage_a(&si, &c->hub.split, &short_reason) != XRT_SUCCESS || c->hub.split == NULL) {
@@ -6096,9 +6210,30 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
 		return short_reason != NULL ? short_reason : COMP_SPLIT_REASON_STAGE_A_FAILED;
 	}
 	c->hub.active = true;
+	c->hub.engaged = true;
 	c->hub.want_3d = true;
 	// ADR-061 arm 2: no share tap for GL (its atlas orientation is not the hub's to know).
 	comp_hub_d3d11_decline_share_tap(c->hub.split, XRT_APP_SHARE_UNAVAILABLE_UNSUPPORTED_API);
+	return NULL;
+}
+
+/*!
+ * Wire the hub to the deposit (DIRECT on one adapter, comp_xbridge across
+ * adapters) and hand it the display period. The one sequence the session
+ * create (gl_hub_stage_a2) and the #3118 re-home (gl_hub_rehome_locked)
+ * share. The deposit is this tier's (on the GL context's adapter, bound to
+ * the GL context) and is never rebuilt by either. NULL, else the reason token.
+ */
+static const char *
+gl_hub_wire(struct comp_gl_compositor *c)
+{
+	struct comp_hub_d3d11_handoff h = {};
+	comp_gl_deposit_fill_handoff(c->hub.dep, &h);
+	if (!comp_hub_d3d11_wire_bridge(c->hub.split, &h)) {
+		return COMP_HUB_REASON_WIRE_FAILED;
+	}
+	const float hz = comp_display_refresh_hz_win(c->hwnd);
+	comp_hub_d3d11_set_display_period(c->hub.split, (uint64_t)(U_TIME_1S_IN_NS / (hz > 1.0f ? hz : 60.0f)));
 	return NULL;
 }
 
@@ -6121,11 +6256,7 @@ gl_hub_stage_a2(struct comp_gl_compositor *c, struct gl_interop_adapter *adapter
 	adapter->adapter->Release();
 	adapter->adapter = NULL;
 	if (why == NULL) {
-		struct comp_hub_d3d11_handoff h = {};
-		comp_gl_deposit_fill_handoff(c->hub.dep, &h);
-		if (!comp_hub_d3d11_wire_bridge(c->hub.split, &h)) {
-			why = COMP_HUB_REASON_WIRE_FAILED;
-		}
+		why = gl_hub_wire(c);
 	}
 	if (why != NULL) {
 		comp_hub_d3d11_destroy(&c->hub.split);
@@ -6137,8 +6268,6 @@ gl_hub_stage_a2(struct comp_gl_compositor *c, struct gl_interop_adapter *adapter
 	// The atlas IS the deposit from here on (zero copies).
 	c->hub.native_atlas = c->atlas_texture;
 	c->atlas_texture = comp_gl_deposit_gl_texture(c->hub.dep);
-	const float hz = comp_display_refresh_hz_win(c->hwnd);
-	comp_hub_d3d11_set_display_period(c->hub.split, (uint64_t)(U_TIME_1S_IN_NS / (hz > 1.0f ? hz : 60.0f)));
 	return NULL;
 }
 
@@ -6205,22 +6334,24 @@ gl_hub_hold_frame(struct comp_gl_compositor *c)
 }
 
 /*!
- * Mid-session RETIRE (@ref COMP_HUB_REASON_PLANES_UNSUPPORTED_GL): the hub's
- * RETIRED + `weave placement: CHANGED` lines, the deposit freed, the GL atlas
- * and the GL display processor back. Caller holds c->mutex with the GL context
- * current; the frame that triggered it is then composed natively.
+ * Mid-session RETIRE: the hub's RETIRED + `weave placement: CHANGED` lines,
+ * the deposit freed, the GL atlas and the GL display processor back. Caller
+ * holds c->mutex with the GL context current; the frame that triggered it is
+ * then composed natively. @p token is the reason
+ * (@ref COMP_HUB_REASON_PLANES_UNSUPPORTED_GL: a frame carried 2D planes;
+ * @ref COMP_HUB_REASON_GL_REHOME_FAILED: a live re-home failed on both
+ * adapters, #3118) and @p why its prose.
  */
 static void
-gl_hub_retire(struct comp_gl_compositor *c, const char *token)
+gl_hub_retire(struct comp_gl_compositor *c, const char *token, const char *why)
 {
 	U_LOG_W(
-	    "hub placement: CHANGED hub=0 reason=%s — the D3D11 hub cannot carry this session's 2D planes "
-	    "(the GL flatten scratches are not D3D11-shareable); the GL compositor's own legs take over for the "
-	    "rest of the session (#2317 P3)",
-	    token);
+	    "hub placement: CHANGED hub=0 reason=%s — %s; the GL compositor's own legs take over for the rest of "
+	    "the session (#2317 P3)",
+	    token, why);
 
 	os_mutex_lock(&c->dp_swap_mutex);
-	comp_hub_d3d11_retire(&c->hub.split, "the GL session needs planes the D3D11 hub cannot carry", token);
+	comp_hub_d3d11_retire(&c->hub.split, why, token);
 	c->hub.split = NULL;
 	c->hub.active = false;
 	os_mutex_unlock(&c->dp_swap_mutex);
@@ -6261,14 +6392,20 @@ gl_hub_log_placement(struct comp_gl_compositor *c,
 	const char *ir = comp_hub_d3d11_ingress_reason(c->hub.split);
 	const char *mr = comp_gl_deposit_import_reason(c->hub.dep);
 	U_LOG_W(
-	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s import=%s%s%s sync=%s luid=%s "
+	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s home=%s import=%s%s%s sync=%s "
+	    "luid=%s "
 	    "— weave/present on the D3D11 hub's own device, the GL atlas in a D3D11 deposit on the GL adapter "
-	    "(#2317 P3; DXR_HUB=1)",
+	    "(#2317 P3; %s)",
 	    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
 	    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
 	    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge", ir != NULL ? " ingress_reason=" : "",
-	    ir != NULL ? ir : "", comp_gl_deposit_import_name(c->hub.dep), mr != NULL ? " import_reason=" : "",
-	    mr != NULL ? mr : "", comp_gl_deposit_sync_name(c->hub.dep), c->hub.luid_exact ? "exact" : "heuristic");
+	    ir != NULL ? ir : "", comp_hub_d3d11_get_home(c->hub.split), comp_gl_deposit_import_name(c->hub.dep),
+	    mr != NULL ? " import_reason=" : "", mr != NULL ? mr : "", comp_gl_deposit_sync_name(c->hub.dep),
+	    c->hub.luid_exact ? "exact" : "heuristic",
+	    // No other `hub=<digit>` in this line: the leading field is a parse
+	    // target (the D3D11 tier's wording).
+	    gl_hub_policy() == COMP_SPLIT_GATE_SETTING_FORCED ? "forced by the DXR_HUB env var"
+	                                                      : "the default; the DXR_HUB env var at 0 kills it");
 
 	uint64_t render_packed_luid = 0;
 	memcpy(&render_packed_luid, &rdesc.AdapterLuid, sizeof(render_packed_luid));
@@ -6276,6 +6413,66 @@ gl_hub_log_placement(struct comp_gl_compositor *c,
 	const uint32_t ph = (xdev != NULL && xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0;
 	d3d_log_weave_placement(render_packed_luid, display_screen_left, display_screen_top, pw, ph,
 	                        /* split_active */ true, NULL);
+}
+
+/*!
+ * #3118: move the hub to the adapter that scans out the window's screen, when
+ * the hub asks for it (comp_hub_d3d11_rehome_wanted: the window's majority
+ * screen has been on another adapter for the dwell, not mid-drag).
+ *
+ * In layer_commit, under c->mutex (the repaint loop takes it for its replay)
+ * with this compositor's GL context current, after the retire check and
+ * before the atlas pass writes the deposit. The deposit is NOT rebuilt: it is
+ * a D3D11 texture on the GL context's own adapter, imported into this GL
+ * context, and it has no tie to the hub's device beyond the handoff the
+ * wiring re-reads. So the move is the D3D11 tier's: queue and submit the
+ * GPU-side wait for the old hub's last read on the deposit's context (the next
+ * atlas write is ordered behind it in that stream), move the hub in place under
+ * dp_swap_mutex (the app-thread entry points take it), re-run the create's
+ * wiring, print the placement line. A failed move falls back to the previous
+ * adapter (latched: never asked again), and if that fails too, to the GL
+ * compositor's own legs through the retire.
+ */
+static void
+gl_hub_rehome_locked(struct comp_gl_compositor *c)
+{
+	uint64_t to = 0;
+	if (!c->hub.active || c->hub.split == NULL || c->hub.dep == NULL ||
+	    !comp_hub_d3d11_rehome_wanted(c->hub.split, &to)) {
+		return;
+	}
+	struct comp_hub_d3d11_info si = {};
+	gl_hub_fill_info(c, c->xdev, comp_hub_d3d11_get_render_luid(c->hub.split), &si);
+
+	// Order the next atlas write after the old hub's last read, and submit
+	// that wait while the fence it waits on is alive (as the D3D11 tier).
+	comp_hub_d3d11_pre_render(c->hub.split);
+	comp_gl_deposit_flush(c->hub.dep);
+
+	os_mutex_lock(&c->dp_swap_mutex);
+	enum comp_hub_d3d11_rehome_result r = comp_hub_d3d11_rehome(c->hub.split, &si, to);
+	os_mutex_unlock(&c->dp_swap_mutex);
+	if (r == COMP_HUB_D3D11_REHOME_BUSY || r == COMP_HUB_D3D11_REHOME_DECLINED) {
+		return; // nothing changed
+	}
+	c->repaint.armed = false; // the new chain has no frame to replay yet
+	bool ok = r != COMP_HUB_D3D11_REHOME_LOST && gl_hub_wire(c) == NULL;
+	if (!ok && r == COMP_HUB_D3D11_REHOME_TARGET) {
+		os_mutex_lock(&c->dp_swap_mutex);
+		r = comp_hub_d3d11_rehome_fallback(c->hub.split, &si);
+		os_mutex_unlock(&c->dp_swap_mutex);
+		ok = r == COMP_HUB_D3D11_REHOME_PREVIOUS && gl_hub_wire(c) == NULL;
+	}
+	if (!ok) {
+		gl_hub_retire(c, COMP_HUB_REASON_GL_REHOME_FAILED,
+		              "the D3D11 hub could not move to the window's screen's adapter, nor come back on "
+		              "the one it came from (#3118)");
+		return;
+	}
+	os_mutex_lock(&c->dp_swap_mutex);
+	comp_hub_d3d11_rehome_finish(c->hub.split);
+	os_mutex_unlock(&c->dp_swap_mutex);
+	gl_hub_log_placement(c, c->xdev, c->hub.screen_left, c->hub.screen_top);
 }
 
 //! The atlas pass is about to paint the deposit: order it after the hub's last
@@ -6628,6 +6825,11 @@ gl_repaint_thread(void *ptr)
 		const float win_hz = comp_display_refresh_hz_win(c->hwnd);
 		if (win_hz > 1.0f) {
 			hz = (double)win_hz;
+		}
+		// #3118: under the hub, the period it follows (gated by the adapter).
+		const uint64_t hub_ns = gl_hub_period_ns(c);
+		if (hub_ns != 0) {
+			hz = (double)U_TIME_1S_IN_NS / (double)hub_ns;
 		}
 #endif
 		const uint64_t period_ns = (uint64_t)(U_TIME_1S_IN_NS / hz);
@@ -8069,9 +8271,14 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 	 */
 	if (c->hub.active && (c->local_2d_last_frame || c->zones_frame ||
 	                      (c->active_zone_mask != NULL && c->active_zone_mask->submitted))) {
-		gl_hub_retire(c, COMP_HUB_REASON_PLANES_UNSUPPORTED_GL);
+		gl_hub_retire(c, COMP_HUB_REASON_PLANES_UNSUPPORTED_GL,
+		              "the D3D11 hub cannot carry this session's 2D planes (the GL flatten scratches are not "
+		              "D3D11-shareable)");
 	} else if (c->hub.dp_owed) {
 		gl_hub_retry_dp(c);
+	} else {
+		// #3118: the hub follows the window's screen, at this frame boundary.
+		gl_hub_rehome_locked(c);
 	}
 	// #2342 P2c: the hub is this frame's POST-compose capture site; a
 	// projection-only intent stays with the native projection-done point.
@@ -10786,7 +10993,7 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	struct comp_gl_compositor *c = U_TYPED_CALLOC(struct comp_gl_compositor);
 	c->xdev = xdev;
 	c->transparent_background = transparent_background;
-	(void)dp_factory_d3d11; // #2317 P3: the D3D11 hub's weaver (Windows, DXR_HUB=1 only)
+	(void)dp_factory_d3d11; // #2317 P3: the D3D11 hub's weaver (Windows; unused under DXR_HUB=0)
 
 	// #868: before ANY path that can reach gl_compositor_destroy — it joins the
 	// repaint thread and destroys this mutex, so both must be valid even on the
@@ -10851,7 +11058,7 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	 * half-engaged state to reach: nothing in this compositor consults a scanout
 	 * adapter or creates a second device for the weave.
 	 *
-	 * #2317 P3: the exception is the D3D11 HUB (DXR_HUB=1), which needs no
+	 * #2317 P3: the exception is the D3D11 HUB (the default; DXR_HUB=0 kills it), which needs no
 	 * choice either — it READS the GL adapter, puts a D3D11 deposit there, and
 	 * moves the weave and present to the hub's device on the scanout adapter.
 	 * Stage A1 runs first; while it is up the line below is printed after Stage
@@ -10859,13 +11066,20 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	 */
 #ifdef XRT_GL_HUB
 	struct gl_interop_adapter hub_adapter = {};
-	const char *hub_reason = !gl_hub_requested() ? COMP_HUB_REASON_NOT_REQUESTED
+	const char *hub_reason = gl_hub_policy() == COMP_SPLIT_GATE_SETTING_DISABLED ? COMP_HUB_REASON_DISABLED_BY_ENV
+	                         : !gl_hub_allowed() ? COMP_HUB_REASON_NOT_REQUESTED
 	                         : shared_texture_handle != NULL
 	                             ? COMP_SPLIT_REASON_SHARED_TEXTURE
 	                             : gl_hub_stage_a1(c, xdev, dp_factory_d3d11, transparent_background,
 	                                               display_screen_left, display_screen_top, &hub_adapter);
-	if (hub_reason != NULL) {
-		U_LOG_W("hub placement: hub=0 reason=%s (#2317 P3)", hub_reason);
+	if (hub_reason != NULL && strcmp(hub_reason, COMP_HUB_REASON_DISABLED_BY_ENV) == 0) {
+		U_LOG_W(
+		    "hub placement: hub=0 reason=%s — the DXR_HUB kill switch: the GL compositor's own legs weave "
+		    "(#2317 P3)",
+		    hub_reason);
+	} else if (hub_reason != NULL) {
+		U_LOG_W("hub placement: hub=0 reason=%s — the GL compositor's own legs weave this session (#2317 P3)",
+		        hub_reason);
 	}
 #endif
 	if (!gl_hub_active(c)) {

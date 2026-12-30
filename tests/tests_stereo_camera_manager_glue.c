@@ -1302,6 +1302,20 @@ scm_rectify_counts(uint64_t *out_frame_rectifies, uint64_t *out_refine_measures,
 }
 
 
+bool
+scm_vk_remap_counts(uint64_t *out_frames, uint64_t *out_cpu_frames, uint64_t *out_failures, uint32_t *out_devices)
+{
+	struct ipc_server_stereo_camera_status st;
+	if (!ipc_server_stereo_camera_get_status(&st)) {
+		return false;
+	}
+	*out_frames = st.vk_rectifies;
+	*out_cpu_frames = st.cpu_rectifies;
+	*out_failures = st.vk_failures;
+	*out_devices = st.vk_contexts;
+	return true;
+}
+
 /*
  *
  * Spec v8 fake plug-in (see the header).
@@ -1330,6 +1344,7 @@ static struct
 	// Calibration source (scm_v8_set_calib_source): NOT reset by create.
 	uint32_t calib_source;
 	bool calib_source_legacy; //!< a plug-in built before the field: never writes it
+	bool nv12_noise;          //!< scm_v8_set_nv12_noise; not reset by create
 } g_v8 = {.lock = PTHREAD_MUTEX_INITIALIZER, .calib_source = XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY};
 
 #define V8_MODES 6
@@ -1361,11 +1376,13 @@ v8_enumerate(struct xrt_plugin_instance *inst, uint32_t capacity, struct xrt_plu
 		if (g_v8.service_rect) {
 			out->flags &= ~XRT_PLUGIN_STEREO_CAMERA_NATIVELY_RECTIFIED;
 		}
+		const bool nv12 = g_v8.nv12_noise;
 		pthread_mutex_unlock(&g_v8.lock);
 		out->eye_width = 320;
 		out->eye_height = 240;
 		out->max_frame_rate = 30.0f;
-		out->native_format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8;
+		out->native_format =
+		    nv12 ? XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12 : XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8;
 	}
 	return 1;
 }
@@ -1436,7 +1453,8 @@ v8_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct x
 	os_nanosleep(5 * 1000 * 1000);
 	pthread_mutex_lock(&g_v8.lock);
 	const uint32_t w = g_v8.run_w, h = g_v8.run_h;
-	uint8_t *buf = realloc(g_v8.frame, (size_t)2 * w * h);
+	const bool nv12 = g_v8.nv12_noise;
+	uint8_t *buf = realloc(g_v8.frame, (size_t)3 * w * h);
 	if (buf == NULL) {
 		pthread_mutex_unlock(&g_v8.lock);
 		return XRT_PLUGIN_STEREO_CAMERA_WAIT_ERROR;
@@ -1444,10 +1462,15 @@ v8_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct x
 	g_v8.frame = buf;
 	// Rows encode where they are in the source frame (crop checks): left half
 	// 20 + 100 y / (h - 1), right half 140 + 100 y / (h - 1).
-	for (uint32_t y = 0; y < h; y++) {
+	for (uint32_t y = 0; y < h && !nv12; y++) {
 		const uint8_t v = (uint8_t)(20.0 + 100.0 * y / (double)(h - 1) + 0.5);
 		memset(buf + (size_t)y * 2 * w, v, w);
 		memset(buf + (size_t)y * 2 * w + w, (uint8_t)(v + 120), w);
+	}
+	uint32_t seed = w * 31 + h;
+	for (size_t i = 0; i < (size_t)3 * w * h && nv12; i++) {
+		seed = seed * 1664525u + 1013904223u;
+		buf[i] = (uint8_t)(seed >> 24);
 	}
 	g_v8.seq++;
 	memset(out, 0, sizeof(*out));
@@ -1459,6 +1482,11 @@ v8_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct x
 	out->format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8;
 	out->planes[0] = buf;
 	out->pitches[0] = 2 * w;
+	if (nv12) {
+		out->format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12;
+		out->planes[1] = buf + (size_t)2 * w * h;
+		out->pitches[1] = 2 * w;
+	}
 	pthread_mutex_unlock(&g_v8.lock);
 	return XRT_PLUGIN_STEREO_CAMERA_WAIT_OK;
 }
@@ -1636,6 +1664,14 @@ scm_v8_set_calib_options(bool service_rectified, bool gen_slot)
 	pthread_mutex_lock(&g_v8.lock);
 	g_v8.service_rect = service_rectified;
 	g_v8.gen_slot = gen_slot;
+	pthread_mutex_unlock(&g_v8.lock);
+}
+
+void
+scm_v8_set_nv12_noise(bool on)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	g_v8.nv12_noise = on;
 	pthread_mutex_unlock(&g_v8.lock);
 }
 

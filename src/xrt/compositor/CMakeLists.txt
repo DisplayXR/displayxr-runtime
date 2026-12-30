@@ -85,8 +85,9 @@ if(XRT_HAVE_D3D11 OR XRT_HAVE_D3D12)
 	target_sources(
 		comp_client PRIVATE client/comp_d3d_transparent_present.cpp
 				    client/comp_d3d_transparent_present.h
+				    client/comp_client_present_policy.h
 		)
-	target_link_libraries(comp_client PRIVATE d3d11 dxgi dcomp)
+	target_link_libraries(comp_client PRIVATE d3d11 dxgi dcomp dwmapi)
 endif()
 
 if(XRT_HAVE_D3D11)
@@ -418,6 +419,7 @@ endif()
 
 add_library(
 	comp_multi STATIC multi/comp_multi_compositor.c multi/comp_multi_interface.h
+			  multi/comp_multi_weave_window.c
 			  multi/comp_multi_private.h multi/comp_multi_system.c
 			  multi/comp_multi_workspace.c multi/comp_multi_workspace.h
 			  multi/comp_multi_content_blend.c multi/comp_multi_content_blend.h
@@ -607,6 +609,15 @@ endif()
 #
 if(XRT_HAVE_VULKAN AND (APPLE OR (XRT_HAVE_LINUX AND NOT ANDROID)))
 	add_subdirectory(vk_conv)
+endif()
+
+###
+# Stereo camera rectification in a Vulkan compute pass, on its own device. Linked
+# by the Android service only (ipc_server); built wherever there is Vulkan, so
+# the host tests run it.
+#
+if(XRT_HAVE_VULKAN)
+	add_subdirectory(vk_stereo_remap)
 endif()
 
 ###

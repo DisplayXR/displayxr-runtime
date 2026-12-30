@@ -202,8 +202,15 @@ def check_tracker(log_dir=TRACKER_LOG_DIR, ini=TRACKER_INI):
     log = newest_tracker_log(log_dir)
     if not log:
         return _check(name, None, "no SR Eye Tracker log found - not checked")
-    text = read_tail(log)
-    cam = re.findall(r"Camera name: (\S+)", read_tail(log, 1 << 30) if "Camera name:" not in text else text)
+    try:
+        text = read_tail(log)
+        if not text.strip():
+            return _check(name, None, f"the SR Eye Tracker log is empty ({os.path.basename(log)}) - not checked")
+        cam = re.findall(r"Camera name: (\S+)", read_tail(log, 1 << 30) if "Camera name:" not in text else text)
+    except OSError as e:
+        # the start gate already treats this as no evidence; pre-flight must agree, not crash (#2988)
+        return _check(name, None, f"could not read the SR Eye Tracker log ({e.__class__.__name__}: "
+                                  f"{os.path.basename(log)}) - not checked")
     cam = cam[-1] if cam else "?"
     recent = text.splitlines()[-300:]
     if any("No data arrived" in ln for ln in recent):
@@ -251,6 +258,16 @@ def require(camera, ffmpeg, quick=False, log=print, cli=None):
 
 
 # ------------------------------------------------------------------ the start of a live run
+# why a live run's recording started (StartGate.start), as the console and the run page say it
+START_LABEL = {"in_place": "in place", "flat": "2D, recorded for the sweep to judge",
+               "swapped": "eyes swapped, recorded for the sweep to judge"}
+
+
+def start_label(gate_summary):
+    """The start reason in words; runs from before it was recorded started only when in place."""
+    return START_LABEL.get((gate_summary or {}).get("start") or "in_place", "in place")
+
+
 class StartGate:
     """Holds a live run's recording until the camera is in place, and stops it when it never can be.
 
@@ -282,6 +299,8 @@ class StartGate:
         self.go_t = None
         self.reflect_max = 0.0
         self.reason = "waiting"
+        self.start = None              # why the recording started: in_place / flat / swapped
+        self.tracker = None            # the tracker check the gate ran (2D start): {"problem": ...}
         self.trace = []                # [t, state, x, y, z, reflection] per tick, for the run page
 
     def _hold(self, key, cond, t):
@@ -321,10 +340,11 @@ class StartGate:
             # 2D for this long is a weave failure (a runtime or plug-in regression that keeps the panel
             # 2D must count as one), unless the SR tracker's own camera is down: then it cannot run.
             bad = self.tracker_check()
+            self.tracker = {"problem": bad}
             if bad:
                 raise CannotRun("no3d", f"the weave stayed 2D for {self.NO_3D_S:g} s and {bad}",
                                 "check the tracker switch and the SR tracker (weave_qa.py --check)")
-            self.go_t = t
+            self.go_t, self.start = t, "flat"
             self.reason = f"the weave stayed 2D for {self.NO_3D_S:g} s: recorded, so the sweep judges it"
             return "go"
         if not self.glare_ok and self._hold("glare", screen and reflection >= self.REFLECT_SHARE, t) >= self.GLARE_S:
@@ -338,14 +358,14 @@ class StartGate:
         glare = not self.glare_ok and reflection >= self.REFLECT_SHARE
         good = state in ("ok", "high") and self.in_place(cam) and not glare   # a reflection reads crosstalk LOW
         if self._hold("good", good, t) >= self.HOLD_S:
-            self.go_t = t
+            self.go_t, self.start = t, "in_place"
             self.reason = "in place"
             return "go"
         # Swapped eyes that last past the tracker's settling (seconds, not one) are the weave's answer:
         # recorded so the sweep fails it ("eyes swapped", exit 1), not timed out as could-not-run.
         swapped = state == "swapped" and self.in_place(cam) and not glare
         if self._hold("swapped", swapped, t) >= self.SWAPPED_S:
-            self.go_t = t
+            self.go_t, self.start = t, "swapped"
             self.reason = f"eyes swapped for {self.SWAPPED_S:g} s in place: recorded, so the sweep judges it"
             return "go"
         if el >= self.timeout:
@@ -361,7 +381,10 @@ class StartGate:
         return f"last at x {x:+.0f} y {y:+.0f} mm, {z / 10:.0f} cm, weave {state}"
 
     def summary(self):
+        # start / reason: why the recording started (review on #2988: a 2D or swapped start used to
+        # read "in place" on the run page and the console); tracker: the check the gate ran, if any
         return {"waited_s": None if self.go_t is None else round(self.go_t - (self.t0 or 0), 2),
+                "start": self.start, "reason": self.reason, "tracker": self.tracker,
                 "reflection_max": round(self.reflect_max, 2), "target_mm": self.target, "tol_mm": self.tol,
                 "trace": self.trace[-1200:]}
 

@@ -975,6 +975,7 @@ static void
 client_d3d11_transparent_present(struct client_d3d11_compositor *c)
 {
 	comp_d3d_transparent_presenter_present(c->transparent);
+	comp_d3d_transparent_presenter_send_feedback(c->transparent, &c->xcn->base);
 }
 
 static xrt_result_t
@@ -993,6 +994,8 @@ client_d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_syn
 	// We make the sync object, not st/oxr which is our user.
 	assert(!xrt_graphics_sync_handle_is_valid(sync_handle));
 
+	comp_d3d_transparent_presenter_follow_window(c->transparent, &c->xcn->base); // #3134
+
 	xrt_result_t xret = XRT_SUCCESS;
 	if (c->fence) {
 		c->timeline_semaphore_value++;
@@ -1003,6 +1006,9 @@ client_d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_syn
 			formatMessage(hr, buf);
 			D3D_ERROR(c, "Error signaling fence: %s", buf);
 			OutputDebugStringA("[DisplayXR] xrEndFrame: FENCE SIGNAL FAILED!\n");
+			if (xrt::compositor::client::isDeviceLost(hr, c->fence_device.get())) {
+				return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+			}
 			return xrt_comp_layer_commit(&c->xcn->base, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
 		}
 		OutputDebugStringA("[DisplayXR] xrEndFrame: Fence signaled OK\n");

@@ -101,6 +101,24 @@ comp_d3d_transparent_presenter_create(void *existing_d3d11_device,
                                       xrt_graphics_buffer_handle_t shared_tex,
                                       xrt_graphics_sync_handle_t shared_fence);
 
+struct xrt_compositor;
+
+/*!
+ * #3134: keep the output at the window's client size. A woven picture is never
+ * scaled, so when the window changed size (a resize, maximise, or a DPI change
+ * on a move to another screen) this asks the service for an output of the new
+ * size. @ref comp_d3d_transparent_presenter_present switches to it when its
+ * first frame is finished; until then the last picture stays, unscaled.
+ *
+ * Call right BEFORE the layer-commit RPC, on the same thread, so that commit is
+ * already woven at the new size. One GetClientRect when nothing changed. No-op
+ * if @p p is NULL.
+ *
+ * @param xc The IPC client compositor.
+ */
+void
+comp_d3d_transparent_presenter_follow_window(struct comp_d3d_transparent_presenter *p, struct xrt_compositor *xc);
+
 /*!
  * Per-frame present. Call once after the layer-commit RPC returns (the service has weaved
  * and signaled). Polls the fence, copies the ring slice that fence value names into the
@@ -108,6 +126,15 @@ comp_d3d_transparent_presenter_create(void *existing_d3d11_device,
  */
 void
 comp_d3d_transparent_presenter_present(struct comp_d3d_transparent_presenter *p);
+
+/*!
+ * Send the service the screen times of the frames this presenter has shown
+ * since the last call (XR_DXR_weave present feedback over the session's IPC
+ * connection). Call after @ref comp_d3d_transparent_presenter_present with the
+ * IPC client compositor. No-op when nothing new was resolved.
+ */
+void
+comp_d3d_transparent_presenter_send_feedback(struct comp_d3d_transparent_presenter *p, struct xrt_compositor *xc);
 
 /*!
  * Tear down the presenter and release every owned resource. Sets `*p` to NULL. Safe when

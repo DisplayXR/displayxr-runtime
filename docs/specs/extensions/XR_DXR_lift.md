@@ -136,7 +136,10 @@ candidate is left (§3.2).
 
 **`xrRequestLiftTaskWarmDXR(session, task)`** asks the runtime to warm the selected provider of
 `task` now (for example when a page shows a "3D" control). It returns at once and is
-idempotent; progress arrives through the state and the events.
+idempotent; progress arrives through the state and the events. On a task that reads `FAILED`
+with `retryable` set (a model download the network blocked), it is a retry: the failed
+provider warms again now, not at the runtime's next scheduled retry. A failure that is not
+retryable, a crash loop and `ABSENT` stay as they are; a warm while a retry runs adds nothing.
 
 **Events** (opt-in per session: sent only to a session that has made a spec-4 call, so a
 spec-3 app never receives an event type it does not know):
@@ -946,6 +949,9 @@ What the service does, inside the same `xrWeaveSubmitDXR`:
    is only sparsely lit (< 60 %). Frames without picture (a cut to black) change nothing; a
    rect resize resets the crop. One WARN per stream per crop change. Like the cap, never
    applied to an app's own `xrSubmitLiftFrameDXR` frame.
+   While a crop is in effect, a result's `XrLiftResultViewpointsDXR::rectCenter` / `rectSize`
+   (and the depth-to-display transform built from them) describe the **active** area, not the
+   submitted rect, and its viewpoints are relative to the active area's centre (#3072).
 2. **Weave the latest result at the CURRENT rect.** The stream's newest result (from an earlier
    frame) is stretched into the rect's current position — into its **active** part when the
    letterbox crop was in effect for that result; the bars (subtitles included) are then the 2D

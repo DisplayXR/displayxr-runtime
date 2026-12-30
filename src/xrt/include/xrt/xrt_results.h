@@ -277,7 +277,10 @@ typedef enum xrt_result
 	 * writing the shared input): the submit is simply retried on the next
 	 * frame, and a present-owner that treated it as fatal would tear down a
 	 * perfectly good session. Bind / geometry / flat-region refusals ride the
-	 * same code for the same reason.
+	 * same code for the same reason, and so does the one persistent case: a
+	 * present-owner whose bound window has died is refused on every submit
+	 * until it binds a live one (browser-pvt#378) — a run of these, not a
+	 * dead pipe, is what tells such a client to reconnect.
 	 *
 	 * Do NOT use @ref XRT_ERROR_IPC_FAILURE for this — that one means "the
 	 * transport is gone", and @ref OXR_CHECK_XRET maps it to `has_lost` +
@@ -357,15 +360,17 @@ typedef enum xrt_result
 	XRT_ERROR_STEREO_CAMERA_STREAM_ENDED = -48,
 
 	/*!
-	 * The graphics device an IN-PROCESS native compositor presents on was
-	 * removed or reset (display hotplug, driver reset/TDR) and the compositor
-	 * cannot present any more. The session is gone; the instance is not.
+	 * The graphics device the session depends on was removed or reset (display
+	 * hotplug, driver reset/TDR): the one an IN-PROCESS native compositor
+	 * presents on, or the app's own device under a client compositor. The
+	 * session is gone; the instance is not.
 	 *
-	 * Rides the same channel as @ref XRT_ERROR_COMPOSITOR_WINDOW_CLOSED: only
-	 * @ref xrt_compositor::wait_frame returns it (the in-process native
-	 * compositors have no session event sink), and the state tracker maps it
-	 * to the OpenXR loss sequence — `has_lost` + XR_ERROR_SESSION_LOST from
-	 * that call on, and an XR_SESSION_STATE_LOSS_PENDING state change queued
+	 * The in-process native compositors return it from
+	 * @ref xrt_compositor::wait_frame (they have no session event sink); the
+	 * client compositors from the call that hit it (swapchain create, wait and
+	 * barrier, layer commit). The state tracker maps it in one place
+	 * (`oxr_session_device_lost`) to the OpenXR loss sequence — `has_lost` +
+	 * XR_ERROR_SESSION_LOST from that call on, and an XR_SESSION_STATE_LOSS_PENDING state change queued
 	 * for the next xrPollEvent. Do NOT use @ref XRT_ERROR_IPC_FAILURE for
 	 * this: that reports XR_ERROR_INSTANCE_LOST, and the instance is fine.
 	 */
@@ -383,4 +388,11 @@ typedef enum xrt_result
 	 * ready). Maps to XR_ERROR_CALL_ORDER_INVALID.
 	 */
 	XRT_ERROR_CALL_ORDER_INVALID = -51,
+
+	/*!
+	 * XR_DXR_weave v27 (ADR-067): this session may not create another weave
+	 * window, because it has the maximum or the service has no room. The session
+	 * and its other windows are unaffected. Maps to XR_ERROR_LIMIT_REACHED.
+	 */
+	XRT_ERROR_WEAVE_WINDOW_LIMIT = -52,
 } xrt_result_t;

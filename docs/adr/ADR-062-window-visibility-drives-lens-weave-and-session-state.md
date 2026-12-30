@@ -20,7 +20,7 @@ panel: with client-side weave routing a vendor runtime cannot see those windows 
 runtime already arbitrates 2D/3D across apps. So the runtime owns **one visibility signal per
 3D window per screen**, computed off the hot path (`aux_util/u_window_visibility`), and that one
 signal drives four consumers, each a tier that can ship alone: (1) the lens wish, (2) skipping the
-weave and present, (3) telling the app, through an opt-in extension, (4) on panels that switch locally, a screen-space
+weave and present, (3) telling the app, through an opt-in extension, (4) a screen-space
 mask of the 3D region that is actually visible. The vendor display processor keeps what only it
 knows — how deeply its tracker may sleep given its own restart cost — behind the existing
 `on_pause` / `on_resume` slots.
@@ -145,15 +145,18 @@ switch; an app that chains the opt-in struct with `demoteWhenHidden = XR_FALSE` 
 first-party engine livelock risk above was checked on the Unreal plug-in: FOCUSED returned cleanly
 after each minimize.
 
-### D5 — Tier 4: the visible-3D-region mask for local-switching panels
+### D5 — Tier 4: the visible-3D-region mask
 
-On a DP whose zone caps report a grid larger than 1×1, the runtime publishes per screen the
-**visible part of every 3D region**: a zones app's wish intersected with its window's uncovered
+> **Amended 2026-12-29** ([ADR-027](ADR-027-display-zones.md) Decision 6, amendment): the mask is
+> published to **every** DP that has the zone slots, whatever zone grid it reports. The first version
+> published it only on a grid larger than 1×1, which put a panel-capability decision in the runtime.
+
+The runtime publishes per screen the **visible part of every 3D region**: a zones app's wish intersected with its window's uncovered
 area, and a non-zones 3D app's uncovered client rect (an implicit wish), unioned across the windows
 the vote serves (the service merges its clients). The existing implicit-mask rules still apply and
 are the app's opt-out: Local2D layer rects are subtracted, a sticky `xrSubmitLocal3DZoneDXR` mask
-overrides, and a session in 2D mode publishes an empty wish. On a 1×1-grid panel this collapses to
-D2's boolean, so nothing changes on today's hardware. Verified with unit tests and a sim_display
+overrides, and a session in 2D mode publishes an empty wish. A whole-panel DP reduces the mask to one
+lens state **itself**, which gives the same result as D2's boolean, so today's hardware behaves the same. Verified with unit tests and a sim_display
 mode that reports a zone grid; combining masks across vendor connections is the vendor's concern.
 
 ## Consequences

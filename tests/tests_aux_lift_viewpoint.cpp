@@ -66,6 +66,51 @@ TEST_CASE("lift viewpoint: rebase subtracts the rect centre", "[lift_viewpoint]"
 	CHECK(p[2] == Catch::Approx(0.6f));
 }
 
+TEST_CASE("lift viewpoint: a letterbox crop's active area is the rect", "[lift_viewpoint]")
+{
+	// Pillarbox: 3:2 (columns 150..1770 of 1920) in a 0.344 x 0.1935 m rect.
+	float c[3] = {0.01f, -0.02f, 0.0f};
+	float w = 0.344f, h = 0.1935f;
+	const float pillar[4] = {150.0f / 1920.0f, 0.0f, 1770.0f / 1920.0f, 1.0f};
+	u_lift_rect_active(c, &w, &h, pillar);
+	CHECK(w == Catch::Approx(0.344f * 1620.0f / 1920.0f));
+	CHECK(h == Catch::Approx(0.1935f));
+	CHECK(c[0] == Catch::Approx(0.01f)); // centred crop: the centre stays
+	CHECK(c[1] == Catch::Approx(-0.02f));
+	CHECK(w / h == Catch::Approx(1.5f).epsilon(0.01));
+
+	// Only the top cut: the picture's centre is below the rect's (+y is up).
+	float c2[3] = {0.0f, 0.0f, 0.0f};
+	float w2 = 0.3f, h2 = 0.2f;
+	const float top[4] = {0.0f, 0.2f, 1.0f, 1.0f};
+	u_lift_rect_active(c2, &w2, &h2, top);
+	CHECK(h2 == Catch::Approx(0.16f));
+	CHECK(c2[1] == Catch::Approx(-0.02f));
+	CHECK(c2[0] == Catch::Approx(0.0f).margin(1e-7));
+
+	// Only the left cut: the centre moves right.
+	float c3[3] = {0.0f, 0.0f, 0.0f};
+	float w3 = 0.3f, h3 = 0.2f;
+	const float left[4] = {0.25f, 0.0f, 1.0f, 1.0f};
+	u_lift_rect_active(c3, &w3, &h3, left);
+	CHECK(w3 == Catch::Approx(0.225f));
+	CHECK(c3[0] == Catch::Approx(0.0375f));
+
+	// The whole frame (all 0), an empty area and a bad value change nothing.
+	const float whole[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	const float empty[4] = {0.5f, 0.0f, 0.5f, 1.0f};
+	const float bad[4] = {-0.1f, 0.0f, 1.0f, 1.0f};
+	for (const float *a : {whole, empty, bad}) {
+		float cc[3] = {0.01f, 0.02f, 0.0f};
+		float ww = 0.3f, hh = 0.2f;
+		u_lift_rect_active(cc, &ww, &hh, a);
+		CHECK(ww == 0.3f);
+		CHECK(hh == 0.2f);
+		CHECK(cc[0] == 0.01f);
+		CHECK(cc[1] == 0.02f);
+	}
+}
+
 TEST_CASE("lift viewpoint: sanitize fills defaults", "[lift_viewpoint]")
 {
 	u_lift_view_control vc = {};

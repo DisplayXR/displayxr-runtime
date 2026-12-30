@@ -150,6 +150,21 @@ u_rendering_modes_index_is_3d(const struct xrt_rendering_mode *modes, uint32_t c
 }
 
 /*!
+ * The view count of the table's 3D mode, whichever mode is active; 0 = the display
+ * has no 3D mode.
+ */
+static inline uint32_t
+u_rendering_modes_3d_view_count(const struct xrt_rendering_mode *modes, uint32_t count)
+{
+	for (uint32_t i = 0; i < count && i < XRT_MAX_RENDERING_MODES; i++) {
+		if (u_rendering_modes_index_is_3d(modes, count, i)) {
+			return modes[i].view_count;
+		}
+	}
+	return 0;
+}
+
+/*!
  * The hardware (lens) state run-time mode @p index asks for: 3D for the 3D
  * slot, unless that slot is a passthrough 3D entry, which keeps the lens in 2D
  * (ADR-066 C1.2: the bit does not set the lens).

@@ -522,6 +522,21 @@ conv_policy_budget(const struct conv_policy_budget_in *in, struct conv_policy_bu
 	*out = o;
 }
 
+float
+conv_policy_provider_strength(const struct conv_policy_budget_out *bout,
+                              float app_strength,
+                              uint32_t depth_kind,
+                              bool legacy_units,
+                              uint32_t cap_flags)
+{
+	const bool own_metric =
+	    (cap_flags & XRT_CONV_CAP_OWN_METRIC_BUDGET) != 0 && conv_policy_kind_is_metric(depth_kind);
+	if (legacy_units || own_metric || bout == NULL) {
+		return app_strength > 0.0f && isfinite(app_strength) ? app_strength : 1.0f;
+	}
+	return bout->strength;
+}
+
 
 /*
  *

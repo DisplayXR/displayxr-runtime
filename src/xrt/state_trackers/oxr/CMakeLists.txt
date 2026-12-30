@@ -65,6 +65,8 @@ add_library(
 	oxr_views_change.c
 	oxr_views_change.h
 	oxr_weave.c
+	oxr_weave_window.c
+	oxr_weave_window.h
 	oxr_conv.c
 	oxr_conv_gpu.h
 	oxr_conv_gpu_d3d.c

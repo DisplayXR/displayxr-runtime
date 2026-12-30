@@ -638,6 +638,16 @@ comp_xbridge_bind_plane_resource(struct comp_xbridge *xb,
  * @param x,y,w,h The DIRTY BOX in source pixels. The bridge accumulates it per
  *        slot, so a slot that missed several changes is refreshed with the union
  *        of all of them and never sees a partially-updated image.
+ *
+ * **Pixel-true damage (`DXR_XB_PLANE_DAMAGE`, default on, cross-adapter only).**
+ * A changed @p content_seq is not acted on here: the next submit compares the
+ * source with a producer-local reference of the last accepted generation, tile
+ * by tile, before it records the copy legs. A pixel-identical generation is
+ * RELABELLED (no slot owes anything new, the slots that held the previous
+ * generation now carry @p content_seq); a partly different one makes every slot
+ * owe only the bounding box of the differing tiles. With no usable answer the
+ * change resolves exactly as described above. See
+ * `comp_xbridge_plane_policy.h` for the rules.
  */
 void
 comp_xbridge_stage_plane(
@@ -751,7 +761,9 @@ comp_xbridge_get_egress_rebuilds(struct comp_xbridge *xb);
  *        carries (`comp_xbridge_recipe::plane_seq[plane]`), or 0 to skip
  *        the test. A mismatch means a later submit has rewritten the plane under
  *        this weave and returns NULL rather than mismatched pixels (#918 review
- *        F3).
+ *        F3). A slot RELABELLED by the damage probe (its pixels proven identical
+ *        to a newer generation) also answers to the label it had before the
+ *        relabel, so a recipe read just before it stays valid.
  */
 void *
 comp_xbridge_get_plane_srv(struct comp_xbridge *xb, int32_t slot, uint32_t plane, uint64_t want_seq);
@@ -793,6 +805,27 @@ comp_xbridge_take_plane_stats(struct comp_xbridge *xb,
                               uint64_t *out_skips,
                               bool *out_half_rate);
 
+/*!
+ * Per-plane counters of the pixel-true damage probe (`DXR_XB_PLANE_DAMAGE`),
+ * for the same 10 s `[RENDER] plane=` line and the `#918 DIAG` line. All are a
+ * WINDOW: @ref comp_xbridge_take_plane_damage_stats resets them.
+ */
+struct comp_xbridge_plane_damage_stats
+{
+	uint64_t probes;       //!< probes that returned tile flags
+	uint64_t identical;    //!< of those, pixel-identical generations (relabels)
+	uint64_t timeouts;     //!< probes abandoned at the wait bound (resolved as before)
+	uint64_t wait_us_mean; //!< mean CPU wait per probe (timeouts included)
+	uint64_t wait_us_max;  //!< longest CPU wait per probe
+};
+
+//! Take (and reset) @p plane's damage-probe window. All zero for a NULL bridge,
+//! a bad index or a bridge that never probes.
+void
+comp_xbridge_take_plane_damage_stats(struct comp_xbridge *xb,
+                                     uint32_t plane,
+                                     struct comp_xbridge_plane_damage_stats *out);
+
 //! Atlas bytes copied since the last call — the DIAG line's denominator.
 uint64_t
 comp_xbridge_take_atlas_bytes(struct comp_xbridge *xb);
@@ -803,8 +836,12 @@ const char *
 comp_xbridge_plane_label(uint32_t plane);
 
 /*!
- * Record and execute the three legs for one app frame. Returns immediately —
- * nothing on this thread ever waits.
+ * Record and execute the three legs for one app frame. Returns without waiting
+ * on any copy — with one exception: when a plane's content seq changed on a
+ * cross-adapter bridge, the pixel-true damage probe (`DXR_XB_PLANE_DAMAGE`)
+ * waits on the CPU for its compare pass, bounded at a few milliseconds. That
+ * pass runs after this frame's app work, so the wait covers whatever of it is
+ * still on the GPU. A timeout resolves the change exactly as without the probe.
  *
  * @param seq Monotonic app frame counter; the one sequence every fence uses.
  * @param layout_gen The caller's layout generation — bumped whenever the
@@ -838,6 +875,79 @@ comp_xbridge_submit(struct comp_xbridge *xb,
  */
 int32_t
 comp_xbridge_pick_slot(struct comp_xbridge *xb, uint64_t want_gen);
+
+/*!
+ * #2337: may this bridge's slot be picked again after the weave wait? Only
+ * across adapters (one adapter's staged bridge keeps the pre-wait pick), and
+ * not under `DXR_WEAVE_ON_SCANOUT_DEPTH=1`, which asks for the seq-1 slot.
+ * Fixed for the life of the bridge.
+ */
+bool
+comp_xbridge_late_pick_possible(struct comp_xbridge *xb);
+
+/*!
+ * #2337: walk the slots @ref comp_xbridge_peek_newer_slot can return for the
+ * same arguments until the next submit, oldest first: the next slot of layout
+ * generation @p want_gen newer than @p than_seq, its copy landed or not, or -1.
+ * Their recipes are complete as of the submit. No state change.
+ */
+int32_t
+comp_xbridge_next_late_candidate(struct comp_xbridge *xb, uint64_t want_gen, uint64_t than_seq);
+
+/*!
+ * #2337: the newest LANDED slot of layout generation @p want_gen that is newer
+ * than @p than_seq, or -1. The second look @ref comp_xbridge_pick_slot's caller
+ * takes after its weave wait: the same non-blocking completion check, no
+ * statistics and no state change. A slot it returns needs its own
+ * @ref comp_xbridge_gpu_wait_slot.
+ *
+ * @param[out] out_submitted_seq The newest frame the bridge really copied.
+ * @param[out] out_transition_seq The newest frame whose layout generation,
+ *             content box or egress ring differed from the frame before it; 0 = none.
+ */
+int32_t
+comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
+                             uint64_t want_gen,
+                             uint64_t than_seq,
+                             uint64_t *out_submitted_seq,
+                             uint64_t *out_transition_seq);
+
+struct comp_late_pick_frame;
+struct comp_late_pick_result;
+struct comp_copy_wait_note;
+struct comp_copy_wait_stats;
+
+/*!
+ * #2337: wait for the copy of frame @p seq to land, for at most @p budget_ns.
+ * Blocks on the consumer fence's event and a high-resolution timer; no spinning.
+ * Where that timer does not exist (before Windows 10 1803) it does not wait:
+ * an ordinary one can overrun by a whole scheduler tick.
+ *
+ * @param[out] out_waited_ns How long it took.
+ * @return true when the copy has landed.
+ */
+bool
+comp_xbridge_wait_copy(struct comp_xbridge *xb, uint64_t seq, uint64_t budget_ns, uint64_t *out_waited_ns);
+
+//! #2337: the caller's counters for the `copy wait` log line; the bridge only prints them.
+struct comp_copy_wait_stats *
+comp_xbridge_copy_wait_stats(struct comp_xbridge *xb);
+
+/*!
+ * #2337: record what the second look led to, for the pick lines (the INFO every
+ * 1000 weaves and the end-of-session WARN). For a miss the bridge also times
+ * when the copy did land: a thread-pool wait on the consumer fence takes the
+ * time stamp, so nothing here blocks. One miss is timed at a time.
+ *
+ * @param wait_end_ns When the weave wait ended (os_monotonic).
+ * @param n What the frame did about a missing copy.
+ */
+void
+comp_xbridge_note_late_pick(struct comp_xbridge *xb,
+                            const struct comp_late_pick_frame *f,
+                            const struct comp_late_pick_result *r,
+                            uint64_t wait_end_ns,
+                            const struct comp_copy_wait_note *n);
 
 /*!
  * #918 R1 — the TRANSITION pick. The newest slot carrying @p want_gen content

@@ -1318,6 +1318,8 @@ struct u_stereo_uvc_stream
 	uint64_t seq;
 	bool size_warned;
 	uint64_t remap_gen; //!< of the frame the last OK wait_frame returned
+	void *d3d11_device; //!< of the same frame (u_stereo_uvc_raw_frame::d3d11_*)
+	void *d3d11_planes[2];
 };
 
 static bool
@@ -1684,10 +1686,16 @@ u_stereo_uvc_wait_frame(struct u_stereo_uvc_stream *s, int64_t timeout_ns, struc
 		    "advertised %ux%u per eye",
 		    c->dev.name, raw.width, raw.height, c->mode.width, c->mode.height, c->eye_w, c->eye_h);
 	}
-	if (!u_stereo_uvc_split(&raw, c->entry.swap_eyes, c->eye_w, c->eye_h, s->buf, &s->layout)) {
+	// A GPU-only frame (set_cpu_frames) is remapped, so already the source's size and eye order.
+	const bool gpu_only = raw.planes[0] == NULL && raw.d3d11_device != NULL && raw.remap_generation != 0 &&
+	                      raw.width == 2 * c->eye_w && raw.height == c->eye_h;
+	if (!gpu_only && !u_stereo_uvc_split(&raw, c->entry.swap_eyes, c->eye_w, c->eye_h, s->buf, &s->layout)) {
 		return XRT_PLUGIN_STEREO_CAMERA_WAIT_TIMEOUT; // an unsplittable frame is dropped, not fatal
 	}
 	s->remap_gen = raw.remap_generation;
+	s->d3d11_device = raw.d3d11_device;
+	s->d3d11_planes[0] = raw.d3d11_planes[0];
+	s->d3d11_planes[1] = raw.d3d11_planes[1];
 	memset(out, 0, sizeof(*out));
 	out->sequence = ++s->seq;
 	out->time_ns = raw.time_ns > 0 ? raw.time_ns : os_monotonic_get_ns();
@@ -1695,10 +1703,12 @@ u_stereo_uvc_wait_frame(struct u_stereo_uvc_stream *s, int64_t timeout_ns, struc
 	out->width = 2 * c->eye_w;
 	out->height = c->eye_h;
 	out->format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12;
-	out->planes[0] = s->buf + s->layout.offset[0];
-	out->planes[1] = s->buf + s->layout.offset[1];
-	out->pitches[0] = s->layout.pitch[0];
-	out->pitches[1] = s->layout.pitch[1];
+	if (!gpu_only) {
+		out->planes[0] = s->buf + s->layout.offset[0];
+		out->planes[1] = s->buf + s->layout.offset[1];
+		out->pitches[0] = s->layout.pitch[0];
+		out->pitches[1] = s->layout.pitch[1];
+	}
 	return XRT_PLUGIN_STEREO_CAMERA_WAIT_OK;
 }
 
@@ -1739,6 +1749,26 @@ uint64_t
 u_stereo_uvc_frame_remap_generation(const struct u_stereo_uvc_stream *s)
 {
 	return s->remap_gen;
+}
+
+void
+u_stereo_uvc_set_cpu_frames(struct u_stereo_uvc_stream *s, bool wanted)
+{
+	if (s->uvc->backend.set_cpu_frames != NULL) {
+		s->uvc->backend.set_cpu_frames(s->handle, wanted);
+	}
+}
+
+bool
+u_stereo_uvc_frame_d3d11(const struct u_stereo_uvc_stream *s, void **out_device, void *out_planes[2])
+{
+	if (s->remap_gen == 0 || s->d3d11_device == NULL) {
+		return false;
+	}
+	*out_device = s->d3d11_device;
+	out_planes[0] = s->d3d11_planes[0];
+	out_planes[1] = s->d3d11_planes[1];
+	return true;
 }
 
 void

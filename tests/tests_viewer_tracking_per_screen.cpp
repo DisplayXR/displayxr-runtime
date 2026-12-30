@@ -227,6 +227,47 @@ TEST_CASE("per-screen setting: 3d / always / off per screen, live, over the scri
 	CHECK(a.d.effective_setting == TARGET_VIEWER_SETTING_OFF);
 }
 
+/*!
+ * How far past the newest sample the provider path answers when asked 300 ms
+ * ahead: the newest sample's time is what a stale answer carries. Retried when
+ * a sample arrives between the reads.
+ */
+static int64_t
+carried_300ms_ahead()
+{
+	xrt_viewer_tracking *vt = target_viewer_tracking_get_iface();
+	const int64_t ms = 1000 * 1000;
+	for (int i = 0; i < 200; i++) {
+		xrt_eye_positions before = {}, e = {}, after = {};
+		const int64_t now = (int64_t)os_monotonic_get_ns();
+		if (vt->get_eyes_at(vt, 0xA1, now + 5000 * ms, &before) &&
+		    vt->get_eyes_at(vt, 0xA1, before.timestamp_ns + 300 * ms, &e) &&
+		    vt->get_eyes_at(vt, 0xA1, now + 5000 * ms, &after) && before.timestamp_ns == after.timestamp_ns &&
+		    e.timestamp_ns > before.timestamp_ns) { // equal: the first sample, no motion known yet
+			return e.timestamp_ns - before.timestamp_ns;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	FAIL("no steady answer from the provider");
+	return 0;
+}
+
+TEST_CASE("prediction: the provider path uses the fitted motion", "[viewer_tracking_per_screen][predict_fit]")
+{
+	set_env("TST-A=always");
+	Rig rig;
+	const int64_t carried = carried_300ms_ahead();
+	CHECK(carried < 45 * 1000 * 1000); // already on its way back to the newest sample
+}
+
+TEST_CASE("prediction: DXR_VIEWER_PREDICT_FIT=0 restores the two-sample one",
+          "[viewer_tracking_per_screen][predict_two]")
+{
+	set_env("TST-A=always");
+	Rig rig;
+	CHECK(carried_300ms_ahead() == 50 * 1000 * 1000); // its cap, exactly
+}
+
 //! A head device with a 2D entry (index 0) and one untracked 3D entry (index 1, slot 1);
 //! @p passthrough makes slot 1 "Same as 2D" (one full-resolution view, 2D lens).
 static xrt_device *

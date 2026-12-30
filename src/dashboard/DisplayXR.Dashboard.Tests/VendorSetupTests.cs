@@ -22,14 +22,14 @@ public class VendorSetupTests
         ,"vendor_setup":{"id":"ultraleap-tracking","vendor":"Ultraleap","version":"6.2.0","size":629594088,"after":"Connect the camera once while this PC is online."}
         """;
 
-    private static string List(bool met, string offer = Offer, bool installed = true) => $$"""
+    internal static string List(bool met, string offer = Offer, bool installed = true) => $$"""
         {"schema":2,"items":[{"id":"ultraleap","name":"DXR Ultraleap Hands","class":"input_provider","registered_id":"ultraleap",
           "publisher":"displayxr","installed":{{(installed ? "\"0.2.3\"" : "null")}},"available":"0.2.3","state":"{{(installed ? "current" : "missing")}}","installable":true,"receipt":true,
           "compatible":true,"size":1,"download":0,"prerequisites":[{"name":"Ultraleap tracking software","met":{{(met ? "true" : "false")}},
           "installable":false,"action":"none","info_url":"https://www.ultraleap.com/downloads/"{{offer}}}]}]}
         """;
 
-    private static (CatalogItem Item, CatalogPrereq Prereq) Row(string json)
+    internal static (CatalogItem Item, CatalogPrereq Prereq) Row(string json)
     {
         Assert.True(CatalogList.TryParse(json, out var list));
         var i = Assert.Single(list!.Items);
@@ -301,7 +301,7 @@ public class VendorSetupTests
         Assert.Same(still, o.StillRunning);
     }
 
-    private sealed class Engine : ICatalogEngine
+    internal sealed class Engine : ICatalogEngine
     {
         public int Exit;
         public string After = "";
@@ -342,7 +342,7 @@ public class VendorSetupTests
         }
     }
 
-    private sealed class NoCli : IProcessSource
+    internal sealed class NoCli : IProcessSource
     {
         public IWatchProcess StartWatch(Action<string> onLine, Action<int?> onExit, Action<string> onNote) => throw new NotSupportedException();
         public Task<CliResult> RunAsync(CliArgs args, TimeSpan timeout, CancellationToken cancel = default) => throw new NotSupportedException();

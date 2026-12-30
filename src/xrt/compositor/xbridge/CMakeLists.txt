@@ -21,11 +21,17 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		comp_xbridge STATIC
 		comp_split_gate.c
 		comp_split_gate.h
+		comp_hub_follow.c
+		comp_hub_follow.h
+		comp_service_placement.c
+		comp_service_placement.h
 		comp_xbridge.cpp
 		comp_xbridge.h
 		comp_xbridge_plane_policy.h
 		)
 
+	# d3dcompiler: the plane damage probe compiles its one compute shader at
+	# bridge creation (DXR_XB_PLANE_DAMAGE); the runtime already imports it.
 	target_link_libraries(
 		comp_xbridge
 		PUBLIC xrt-interfaces
@@ -34,11 +40,17 @@ if(WIN32 AND XRT_HAVE_D3D11)
 			aux_os
 			d3d11
 			d3d12
+			d3dcompiler
 			dxgi
 		)
 
 	# Consumers include the bridge headers by their bare names.
-	target_include_directories(comp_xbridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+	# PRIVATE: the header-only compositor/util policies (comp_late_pick.h).
+	target_include_directories(
+		comp_xbridge
+		PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+		PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..
+		)
 endif()
 
 #

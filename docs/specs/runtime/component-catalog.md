@@ -303,6 +303,9 @@ not checked and the client says so.
 | `uninstall` | no | how to remove it. `{ "kind": "registry_command", "path", "args" }` reads a command line from the registry (the class row's `UninstallString`) and runs it with `args`; `{ "kind": "package", "name" }` on Linux: the receipt records `apt-get remove -y <name>`, and the engine runs exactly that as a fixed argv (it accepts no other recorded form). Absent = the client offers no uninstall and says so *(planned, step 3)* Without it the engine can install the item but not remove it: its receipt records no uninstall command, `dxr-get uninstall` refuses with exit 43, and `dxr-get list --json` reports the installed item with `can_uninstall: false` (dxr-get.md § list), so a front end does not offer the removal |
 | `listing` | no | `{ "url": "https://…" }`: a **listing-only** asset. Nothing is downloaded or run; the client shows the link. All Android assets are listing-only (ADR-038), and so are `app` and `sdk` items from third parties |
 
+
+**Mirror (schema 2).** `publish-catalog.yml` runs the generator with `--mirror-base https://dl.displayxr.org/gh`. For every Authenticode-signed asset whose `urls` hold a GitHub release download URL `https://github.com/<o>/<r>/releases/download/<tag>/<file>`, the generator checks `<base>/<o>/<r>/<tag>/<file>` with a HEAD request and, when it answers 200 with exactly the asset's `size`, lists it **first**: `dxr-get` moves to the next URL only when one fails, not when it is slow, and GitHub is very slow on some networks. The client checks `sha256` and the signature whichever URL served the file. A file that is not on the mirror simply keeps its GitHub URLs. Copies are put on the mirror by hand for now (`wrangler r2 object put displayxr-downloads/gh/<o>/<r>/<tag>/<file>`); ed25519 assets are not mirrored, because their `.sig` sits beside each URL.
+
 #### Requires
 
 ```json

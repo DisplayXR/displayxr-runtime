@@ -3,10 +3,10 @@
 | Field | Value |
 |---|---|
 | **Extension Name** | `XR_DXR_weave` |
-| **Spec Version** | 17 |
+| **Spec Version** | 27 |
 | **Extension Type** | Instance extension (service path — Windows/D3D11, macOS/comp_multi-Vulkan #759, Android/comp_multi-Vulkan #1036, desktop Linux/comp_multi-Vulkan dma-buf #1699 when the service carries its engine; the snap and its bulk grid form also work in-process on desktop Linux, §5c / #1588 / #1723) |
 | **Header** | `src/external/openxr_includes/openxr/XR_DXR_weave.h` (canonical; auto-syncs to `displayxr-extensions`) |
-| **Status** | Provisional (`1004999190–198` type block, pending Khronos registry; `199` reserved, see §2c; v9+ additions in a fresh `1004999240–249` decade — 240 v9, 241–245 v10, 246 v11, 247–248 v12) |
+| **Status** | Provisional (`1004999190–198` type block, pending Khronos registry; `199` reserved, see §2c; v9+ additions in a fresh `1004999240–249` decade — 240 v9, 241–245 v10, 246 v11, 247–248 v12; v27: 297–299 and object type `1004999500`) |
 | **Design history** | `docs/roadmap/webxr-step-b-design.md` §13.6–13.9, `docs/roadmap/android-concurrent-multi-app.md` F11/§10.4, issues #625, #774, #1031/#1036, browser#88, browser#103, #1699, #1723, browser-pvt#180 |
 
 ## 1. What it is
@@ -296,6 +296,22 @@ instance-level `xrWeaveExportIpcConnectionDXR` has no session to lose; its error
 | `XR_ERROR_INSTANCE_LOST` | The IPC connection to the service is **gone** (the service exited, crashed, or was restarted under a live client). | **No.** The session is marked lost. |
 | `XR_ERROR_SESSION_LOST` | Any call *after* an `XR_ERROR_INSTANCE_LOST`. | No. |
 
+**A dead bound window refuses until rebound (Windows, browser-pvt#378).** When the window
+bound with `xrWeaveBindWindowDXR` stops being a window (closed, or its handle now names
+another process's window), every later `xrWeaveSubmitDXR` and
+`xrWeaveSetScreenFlatRegionsDXR` on that session returns `XR_ERROR_RUNTIME_FAILURE` — a
+persistent run of the refusal above, not a one-frame miss. The session is still usable:
+binding a live window on it (`xrWeaveBindWindowDXR` again; replacing the bound window on a
+live session is allowed) clears the refusal at once, and so does the reconnect below, which
+binds afresh. A caller that only counts consecutive refusals reaches its reconnect path this
+way, which is the point: before #378 the service kept accepting submits for the dead window
+at the rect's extent, nothing failed, and a caller that never rebinds never recovered. The
+service logs one WARN per binding (`#378 weave: … bound present-owner window … no longer a
+window`). `DXR_WEAVE_REFUSE_DEAD_WINDOW=0` in the **service's** environment restores the old
+accept-and-weave behaviour (the WARN stays). macOS, Linux and Android are unaffected: their
+services never read the window id (geometry arrives explicitly), so there is no dead-window
+state to detect.
+
 The `INSTANCE_LOST` / `SESSION_LOST` behaviour is what every other IPC-backed OpenXR
 call in the runtime (`xrEndFrame`, `xrLocateViews`, `xrSyncActions`, `xrPollEvent`) has
 always done; the weave entry points joined it in browser#103, having previously reported
@@ -546,13 +562,13 @@ the refresh rate, so a constant is wrong in both directions at once.
 | | |
 |---|---|
 | what an entry says | "the frame for which you returned `fenceValue` F was presented at time T" — F from an **earlier** submit on this session, never the one carrying the report |
-| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report). A caller holding another clock does not send it |
+| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report); on Windows (v22) `QueryPerformanceCounter` scaled to nanoseconds (`ticks * 1e9 / QueryPerformanceFrequency`), the clock of `DXGI_FRAME_STATISTICS::SyncQPCTime`; on desktop Linux (v25) `CLOCK_MONOTONIC` (the runtime's `os_monotonic_get_ns`). Report the vertical blank at which the frame's flip was latched, never the time `Present` was called. On desktop Linux that is the time the first pixel left for the panel: Wayland `wp_presentation_feedback.presented` (with the compositor's presentation clock `CLOCK_MONOTONIC`, `wp_presentation.clock_id`), or `VK_EXT_present_timing` `VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT` in the `CLOCK_MONOTONIC` time domain or calibrated to it; never a CPU wake-up, a frame callback or a swap-return time. A caller holding another clock does not send it |
 | which frames | only frames the platform actually reported a present time for. A dropped or replaced frame is never reported; no estimates |
 | how many, how often | 0..4 entries per submit, each frame at most once, any order, any lag (the runtime remembers the last 64 submits). A caller may stop and resume at any time |
 | failure | none. An unusable entry (unknown or already-reported `fenceValue`, a time not after the weave start, an interval above 500 ms) is counted and dropped. Only `entryCount` > 4 is `XR_ERROR_VALIDATION_FAILURE` |
 | who predicts | **the runtime.** The caller hands over raw timestamps; it never sends a latency, a filtered value or a guess |
-| capability | no gate to send (an older runtime skips the unknown struct). `extensionVersion >= 21` says the reports are used |
-| platforms | acted on by the **Android** engine. Windows, macOS and desktop Linux validate `entryCount` and ignore the entries |
+| capability | no gate to send (an older runtime skips the unknown struct). `extensionVersion >= 21` on Android, `>= 22` on Windows, `>= 25` on desktop Linux, says the reports are used |
+| platforms | acted on by the **Android** engine, from v22 the **Windows** D3D11 service, and from v25 the **desktop-Linux** engine (the service's `comp_multi` dma-buf / `OPAQUE_FD` route). macOS validates `entryCount` and ignores the entries |
 
 **What the Android engine does** (`comp_multi_weave_android.c`, pure logic in
 `compositor/util/comp_weave_present_feedback.h`):
@@ -575,6 +591,125 @@ the refresh rate, so a constant is wrong in both directions at once.
   ignored and nothing is published. Logs, all tagged `#206`: one WARN for the switch, one WARN for
   a session's first accepted report, and an INFO summary every 5 s (count, median, min, max,
   rejected).
+
+### 5b-display-time. Predicted display time (v23)
+
+```c
+#define XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR ((XrStructureType)1004999294)
+
+typedef struct XrWeaveOutputDisplayTimeDXR {
+    XrStructureType    type;            // XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR
+    void* XR_MAY_ALIAS next;
+    XrBool32           valid;           // XR_FALSE: no prediction, keep your own horizon
+    XrTime             displayTime;     // predicted scan-out of THIS submit's woven frame
+    XrTime             nextDisplayTime; // predicted scan-out of the session's NEXT submit
+    XrDuration         refreshPeriod;   // the panel period the prediction uses, 0 = unknown
+} XrWeaveOutputDisplayTimeDXR;
+```
+
+**Why.** A present-owner hands its content a time to predict the viewer for: a web page asks
+for eye positions, an engine extrapolates a pose. With no better information that is a fixed
+look-ahead (for example "now + 40 ms"), and a fixed look-ahead is wrong by however much the real
+weave-to-scanout interval differs from it; measured on a browser page, the look-around lagged the
+viewer by 24-27 ms. From v21/v22 the runtime already knows better: it predicts, from the caller's
+own present feedback, the vertical blank each weave will be scanned out at, and aims the display
+processor's lens with it. v23 returns that prediction to the caller in the submit's own reply, so
+the caller can give its content the real display time of the frame it renders next. No extra
+round trip.
+
+**Use.** Chain the struct on `XrWeaveOutputDXR::next` of `xrWeaveSubmitDXR`, with `valid`
+initialised to `XR_FALSE`. After the call:
+
+| field | meaning |
+|---|---|
+| `valid` | `XR_TRUE`: the three values below are this submit's prediction. `XR_FALSE`: no prediction; all three are 0 and the caller keeps its own horizon |
+| `displayTime` | predicted scan-out of THIS submit's woven frame: the same predicted vertical blank the display processor was given for this weave (Windows and desktop Linux: the grid predictor by default; Android: the queue-aware target, else the grid's, else the median) |
+| `nextDisplayTime` | predicted scan-out of the session's NEXT submit: `displayTime + refreshPeriod * k`, where `k` is the session's typical frame interval in refreshes: the median of the last 15 intervals between the starts of its frames, rounded to the nearest whole period, at least 1. The submits of one frame split over several submits (`firstChunk`) count once; an interval above 250 ms is a pause and is not counted. With no period it is `displayTime` plus that median interval (or `displayTime` while there is none) |
+| `refreshPeriod` | the panel period behind the prediction (the vsync grid's, or the queue-aware target's own; on Windows the panel's nominal period when the grid has none yet), 0 = unknown |
+| clock | **XrTime**, the runtime's OpenXR time (the clock of `xrWaitFrame`'s `predictedDisplayTime` and `xrLocateViews`), *not* the present-feedback clock. The service predicts on the platform monotonic clock (the clock the reports are compared on); the runtime converts it to XrTime exactly as it converts every other time it hands out |
+
+**When `valid` is `XR_FALSE`.** Until a present report has been accepted (and again after the
+reports stop for a second); when the prediction is out of the runtime's bounds and so not
+published; with present feedback switched off (`DXR_WEAVE_PRESENT_FEEDBACK=0` on Windows and
+desktop Linux, `debug.dxr.weave_present_feedback=0` on Android); on a refused submit; always on
+the macOS engine, which does not act on present feedback; and on desktop-Linux runtimes before
+v25. The caller then falls back to its own horizon, which is the pre-v23 behaviour.
+
+**Platforms.** Filled by the **Windows** D3D11 service, the **Android** engine (both the
+plain submit and the v20 `sync_file` submit) and, from v25, the **desktop-Linux** engine (the
+dma-buf submit and the `OPAQUE_FD` submit). macOS: `valid = XR_FALSE`.
+
+**Compatibility.** A caller that does not chain the struct sends and receives the same
+information as before. A pre-v23 runtime leaves the unknown output struct untouched, which is
+why the caller initialises `valid` to `XR_FALSE` (or gates on `extensionVersion >= 23`).
+
+### 5b-input-fence. Fenced input ring (v24, Windows)
+
+```c
+#define XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR ((XrStructureType)1004999295)
+#define XR_WEAVE_INPUT_RING_MAX_DXR 3
+
+typedef struct XrWeaveSubmitInputFenceDXR {   // chained on XrWeaveSubmitInfoDXR::next
+    XrStructureType          type;            // XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR
+    const void* XR_MAY_ALIAS next;
+    uint64_t                 inputFenceValue; // > 0: the input is ready when the input fence reaches it
+} XrWeaveSubmitInputFenceDXR;
+
+XrResult xrWeaveGetInputFenceDXR(XrSession session, void** inputFence);
+```
+
+**Why.** With the keyed mutex the caller and the runtime take turns on one input texture: the
+caller's GPU thread waits for key 0 before each frame, and the runtime waits for it again under
+its locks. The fence lets the caller draw the next frame into another texture while the
+previous one is woven, and neither side waits for the other.
+
+**Use.**
+
+1. Once per session, `xrWeaveGetInputFenceDXR` returns a NEW NT handle to a shared fence the
+   runtime created (the same fence on every call). Open it with
+   `ID3D11Device5::OpenSharedFence` and close the handle. The caller signals it; the runtime
+   only reads it.
+2. Create 2 or 3 input textures without a keyed mutex (`D3D11_RESOURCE_MISC_SHARED` or
+   `SHARED_NTHANDLE`). The runtime keeps up to `XR_WEAVE_INPUT_RING_MAX_DXR` of them imported;
+   a further texture evicts the oldest import (a re-open, not an error).
+3. Per submit (each chunk of a split frame its own value): write the input, queue
+   `Signal(inputFence, v)` with `v` strictly increasing and never 0, flush, and submit with `XrWeaveSubmitInputFenceDXR{inputFenceValue = v}` chained.
+   A submit whose `v` is not above the session's last one is refused.
+   An overlay without a keyed mutex is covered by the same value; an overlay with one is still
+   acquired as before.
+4. Reuse a texture once `XrWeaveOutputDXR::fence` reaches the `fenceValue` of the submit it was
+   given in (a GPU wait on the caller's side is enough).
+
+**The runtime never waits for the input fence**, on the CPU or on its GPU queue (#922). It
+checks the fence once, just before it reads the input:
+
+| input fence | result |
+|---|---|
+| reached | the input is woven, as with the keyed mutex |
+| not reached, an output exists at this size | the input is not read; the submit succeeds and the previous woven output stands (present it again, or skip that frame). The submit still gets a new `fenceValue`, and present feedback (v21) and the display time (v23) key on it like on a woven submit |
+| not reached, no output at this size (the first submit, or the first after a resize) | checked again after the output is made and the input imported, just before the input would be read. Reached: woven. Still not reached: the submit is refused (`XR_ERROR_RUNTIME_FAILURE`, non-fatal). The runtime never reads an input whose fence is not reached, so it never weaves an unfinished frame. The caller keeps showing what it has (for example its last woven output, stretched to the new size) until a later submit is woven |
+
+A frame split over several submits is skipped whole once its first submit (`firstChunk`) is:
+its later chunks are skipped too, even when their inputs are ready, so the previous complete frame
+stands. When its first submit is refused (no output at this size), its later chunks are refused too. When its first submit was woven and a later chunk's input is not ready, that chunk is refused
+rather than reusing the output, which is already cleared and partly redrawn; the rest of that
+frame is refused too, and until a frame is woven whole there is no output to stand in, as after a
+resize. On the single-rect path (no atlas layout, no rects) the runtime normally finds the frame
+boundary by the first repeat of an input texture, which rotating inputs break, so a fenced caller
+there sets `firstChunk` on each frame's first submit; a fenced single-rect submit from a session
+that never set it is refused. A submit whose input has a keyed mutex is refused. With `DXR_WEAVE_GPU_TIMING=1` in the
+service's environment the 5-second timing line counts `stale` (inputs not ready, previous output
+reused) and `unready` (inputs not ready with nothing woven at this size, refused; also counted
+in `refused`).
+
+**Platforms.** Windows D3D11 service only. Elsewhere the struct is ignored and
+`xrWeaveGetInputFenceDXR` returns `XR_ERROR_FEATURE_UNSUPPORTED`, as it does for an in-process
+session.
+
+**Compatibility.** A caller that does not chain the struct keeps the keyed-mutex contract,
+unchanged. A runtime older than v24 ignores the struct and acquires key 0, which a texture
+without a keyed mutex does not have, so the caller gates on `extensionVersion >= 24` and on
+`xrWeaveGetInputFenceDXR` succeeding.
 
 ## 5c. Desktop Linux platform mapping — the snap (#1588), and a full weave platform (#1699)
 
@@ -1249,6 +1384,211 @@ cost otherwise is a few `stat` calls. `DXR_ATLAS_CAPTURE_RAW_ALPHA=1` (in the se
 environment) keeps the true alpha. MCP `capture_frame` and `xrCaptureAtlasDXR` do not
 reach this route.
 
+## 5i. Several windows on one session (v27, ADR-067)
+
+```c
+#define XR_WEAVE_MAX_WINDOWS_DXR 8
+XR_DEFINE_HANDLE(XrWeaveWindowDXR)                       // XR_OBJECT_TYPE_WEAVE_WINDOW_DXR
+
+#define XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR  ((XrStructureType)1004999297)
+#define XR_TYPE_WEAVE_WINDOW_SELECT_DXR       ((XrStructureType)1004999298)
+#define XR_TYPE_WEAVE_OUTPUT_WINDOW_STATE_DXR ((XrStructureType)1004999299)
+
+XrResult xrCreateWeaveWindowDXR(XrSession, const XrWeaveWindowCreateInfoDXR*, XrWeaveWindowDXR*);
+XrResult xrDestroyWeaveWindowDXR(XrWeaveWindowDXR);
+XrResult xrWeaveWindowSnapRectDXR(XrWeaveWindowDXR, const XrRect2Di* originRect,
+                                  const XrRect2Di* targetRect, XrRect2Di* snappedRect);
+XrResult xrWeaveWindowSetScreenFlatRegionsDXR(XrWeaveWindowDXR, uint32_t rectCount,
+                                              const XrRect2Di* screenRects);
+```
+
+A present-owner with several top-level windows weaves each of them, all on one session. Every
+window has its own geometry, woven output, fence, declared 3D and 2D areas, and eyes.
+
+**Two kinds of session.** A session weaves either its one *implicit* window (every call before
+v27, bound by `xrWeaveBindWindow[2]DXR`) or window objects. The first call that succeeds as one
+kind decides, for the session's life; a call of the other kind then reports
+`XR_ERROR_VALIDATION_FAILURE`. A snap decides nothing, and neither does a create that fails. A
+session with only an implicit window behaves, and talks to the service, exactly as before v27.
+
+**Starting.** A caller needs all three: `extensionVersion >= 27`, the entry points from
+`xrGetInstanceProcAddr`, and an `xrCreateWeaveWindowDXR` that succeeds.
+`XR_ERROR_FEATURE_UNSUPPORTED` from the create means that this service weaves one window per
+session (in-process session, a platform whose engine has no window support yet, or the feature
+switched off). It is permanent for the session and changes nothing: the caller binds its one window
+as before. While the feature is being brought up it is off by default; `DXR_WEAVE_MULTI_WINDOW=1`
+in the **service's** environment switches it on.
+
+**Naming the window.** `XrWeaveWindowSelectDXR` on the `next` chain says which window a call is
+about:
+
+| Chained on | Call | Meaning |
+|---|---|---|
+| `XrWeaveSubmitInfoDXR` | `xrWeaveSubmitDXR` | Required on every submit of a session with window objects. |
+| `XrWeaveBindWindowInfoDXR` | `xrWeaveBindWindow2DXR` | New geometry for the window. Nothing is bound: `windowHandle` is NULL or the handle the window was created with. |
+| `XrWeaveSnapGridInfoDXR` | `xrWeaveSnapWindowGridDXR` | Snap for that window. |
+| `XrViewLocateInfo` | `xrLocateViews` | Frame the views for that window (below). |
+
+`xrWeaveSnapWindowRectDXR` and `xrWeaveSetScreenFlatRegionsDXR` have no chain; their per-window
+forms take the window itself.
+
+**Views.** With a select, `xrLocateViews` frames its views for that window: the window's rect on its
+screen, from the one viewer's eyes. A chained `XR_DXR_view_rig` descriptor, zone rect, raw block and
+depth budget work as in any locate and are about that window. Moving one window changes its views and
+no other window's. The screen is chosen per window: a window, or the element a zone names, that lies
+wholly on another screen gets that screen's eyes and geometry. A window without a known place yet is
+framed for the whole display, and one that no display processor sees a viewer for, from the nominal
+viewer. A locate does not wait for the weave calls of another thread and does not change which window
+they are about. If the service refuses the locate, it reports `XR_ERROR_RUNTIME_FAILURE`; it never
+returns the views of something else. Without a select the views are the session's, as before v27.
+
+**Always the 3D mode's views.** A locate with a select returns the views of the display's 3D mode,
+whatever mode is active and whatever the lens does. The rendering mode is the content recipe and the
+lens is separate (ADR-028). `XrViewActivityStateDXR` reports the 3D mode's count too. So the app keeps
+rendering and submitting its windows the same way while the user, or a workspace controller, has
+chosen 2D; the service then shows them flat. If a display processor reports one centred eye in 2D, the
+service places the views around it at the nominal eye distance. On a display without a 3D mode the
+views follow the active mode, as in any locate.
+
+**One rendering-mode table per session.** `xrEnumerateDisplayRenderingModesDXR` tells a session with
+several windows the table of its oldest window that is being woven. Submitting for another window does
+not change it.
+
+**The same window from two sessions.** An app may locate from one process and weave from another. The
+service then has to know that both mean the same window. For window objects only `windowHandle` says
+so, never the window's rect: two windows may have the same size and place. So give the window the
+same `windowHandle` in both sessions: the HWND or XID, or on native Wayland the token that the app
+chose for it. Tokens are compared only between processes of one running app (same application name,
+and one process started the other, directly or through a helper). A window created with NULL is never
+matched.
+
+**Submit.** A window has no single-rect layout: its submit chains `XrWeaveSubmitRectsDXR`, whose
+rects are the window's 3D areas. `rectCount` may be 0 here (only here): the window has no 3D area
+this frame, nothing is woven, the input is not read, and its areas leave the mask. The woven output,
+its size, the fence and its values, `firstChunk` and the once-per-allocation handles are per window.
+The eyes are for the screen that the window is on. The v24 input fence stays one per session; its
+values rise across all windows.
+
+**Not woven is a state, not an error.** `XrWeaveOutputWindowStateDXR` on `XrWeaveOutputDXR`:
+
+| State | Meaning |
+|---|---|
+| `WOVEN` | The output holds this submit's weave. |
+| `FLAT_HIDDEN` | Minimised, cloaked or covered. On native Wayland also: the desktop shell does not list the window now (a locked screen, a reloaded shell extension, an unmapped window). It can come back. |
+| `FLAT_NO_SCREEN` | On no screen that has a display processor. |
+| `FLAT_NOT_READY` | The display processor for its screen is coming up. |
+| `FLAT_BUDGET` | The runtime does not weave this window now. |
+| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. Reported only where the system can say so: on Windows (an HWND that is no longer a window). **Never on desktop Linux**: X11 gives the runtime no close signal for another process's window, and on native Wayland a window that leaves the shell's list is `FLAT_HIDDEN` (it may come back). There the app destroys the object itself when it closes the window. |
+| `FLAT_EMPTY` | The submit declared no 3D area. |
+| `FLAT_DISPLAY_2D` | The display is held in 2D by the user or a workspace controller. The areas stay declared; draw one view. 3D comes back by itself. |
+
+**A display the display processor keeps flat for its own reasons is not `FLAT_DISPLAY_2D`.** That
+state is reported only for the runtime's own policy: the 2D mode the user chose (the 2D/3D key) or a
+workspace controller's mode, never a read-back of the panel. When a display processor keeps the
+display 2D for a reason of its own, the runtime still weaves every window, always with both views
+and the true areas; giving a clean flat picture then is the display processor's job.
+
+For every state but `WOVEN` the submit returns `XR_SUCCESS`, hands out no texture and leaves the
+earlier output alone. The caller then shows **one view, flat**: never the side-by-side input and
+never an older woven output. A caller that does not chain the struct gets
+`XR_ERROR_RUNTIME_FAILURE` instead (except for `FLAT_EMPTY`, which is what it asked for).
+`geometryGeneration` changes when the window moved, was resized or changed screen, so a caller knows
+that its views are out of date.
+
+**The mask is the only lens channel.** The runtime passes the union of all windows' 3D areas minus
+their 2D areas to the display processor, which alone decides what the panel does with it
+(ADR-027). A present-owner declares its areas in its own pixels and does not read or round to
+a lens grid (`xrGetLocal3DZoneCapabilitiesDXR`). `xrRequestDisplayModeDXR` and
+`xrRequestDisplayRenderingModeDXR` from a session with window objects are accepted, ignored and
+logged once: one window's request must not switch the panel under the others.
+
+**Hardware state is information.** The session gets `XrEventDataHardwareDisplayStateChangedDXR` like
+any other session: once per change and session, not per window. It says what the panel does now, which
+the display processor decided from all areas on it. It is not a reason to stop submitting, to change
+the declared areas, or to ask for a mode.
+
+**Lifetime.** At most `XR_WEAVE_MAX_WINDOWS_DXR` live windows per session; the service may refuse
+earlier. Both report `XR_ERROR_LIMIT_REACHED` and leave the other windows alone. A destroy takes the
+window's areas out of the mask before it returns; destroying the session destroys its windows.
+A window is never re-bound to another OS window. Handles are never reused within a process, so
+a destroyed window (or another session's) reliably reports `XR_ERROR_HANDLE_INVALID`.
+
+**Errors**, next to §4b: `XR_ERROR_RUNTIME_FAILURE` keeps its meaning (refused this time, retry) and
+now covers only what is not one window's condition. Calls for one session's windows may come from
+several threads; the runtime runs them one at a time.
+
+**What a caller can rely on** (Windows D3D11 service):
+
+- *A new window.* Its display processor is brought up off the session's thread. Until it is there
+  the window's submits report `FLAT_NOT_READY`; the session's other windows go on weaving.
+- *A resize.* The display processor stays with the window, and the output is allocated again
+  inside the submit that brings the new size. That submit is `WOVEN` (it hands out the new
+  handles); a resize is not a `FLAT_NOT_READY`.
+- *A window that is not woven.* The service does not open or read that submit's input and overlay
+  textures. The caller may reuse them at once.
+- *A window that is gone.* The next submit reports `FLAT_GONE`, and so does every later one.
+  `xrDestroyWeaveWindowDXR` is still valid then, and is what ends it.
+- *A display held in 2D.* While the user's 2D choice or a workspace controller's mode holds, every
+  window of the session reports `FLAT_DISPLAY_2D` and nothing of it is read or woven. The caller
+  keeps submitting its areas. The first submit after the hold ends is answered as if it had never
+  been: no new geometry, select or create is needed, and `geometryGeneration` has not moved. (The
+  window's display processor may have been given back meanwhile; then `FLAT_NOT_READY` comes
+  first.) A caller older than this value sees a number it does not know and draws flat.
+- *The input fence* (v24) is one counter for the session. Its values rise across all windows.
+- *A window left without a woven submit for the weave-idle time* (hidden, for example) gives its
+  display processor back. When it is submitted again it reports `FLAT_NOT_READY` until it is back.
+
+**What differs on desktop Linux** (the service weave engine):
+
+- *No 3D area is a declaration too.* While no window object on a screen has a visible 3D area
+  (all `FLAT_EMPTY`, hidden or held), the runtime hands the display processor an **all-zero**
+  mask, with a new generation, and also when the screen starts with zero areas. An empty mask
+  means "no 3D area"; a clear of the mask means "back to the display mode" and is sent only to a
+  display-processor instance that no longer writes the screen's mask (after the new writer has
+  it) and at teardown. What the panel does with an empty mask is the display processor's
+  decision.
+- *A window that is gone* is never reported: no `FLAT_GONE` (see the state table). An X11 window
+  that closes keeps the object; its submits report what the desktop shell says of it, and the app
+  destroys the object.
+- *A display held in 2D.* The hold is the 2D mode the user chose with the runtime's 2D/3D key (V,
+  or 0) or a workspace controller's 2D request, never the panel's read-back. While it holds, every
+  window object's submit stops before the weave, its areas leave the screen's mask, and it reports
+  `FLAT_DISPLAY_2D`. The first submit after the user picks 3D again (or the controller asks for 3D,
+  or goes away) is `WOVEN` and its areas are back in the mask. A session with window objects cannot
+  hold the display in 2D itself: its display-mode requests are ignored.
+- *A new window* is brought up off the session's thread too (by default), from its first submit
+  that could be woven; until it is there its submits report `FLAT_NOT_READY`. A window object that
+  is never submitted gets no display processor.
+- *A session that only locates.* A locate for a window object reads the viewer from a woven window
+  of its own session; when the session weaves none, from another session's woven window object
+  with the same `windowHandle`, else from another session's woven window object on the screen (a
+  screen has one viewer). Only when no window object of any session is woven are the views framed
+  for the nominal viewer.
+- *Present feedback and the display time* (v21, v23, v25) are per window, like the fence values
+  the reports name: a report is about the selected window's frames, and
+  `XrWeaveOutputDisplayTimeDXR` on a window's `WOVEN` submit is that window's.
+
+**Two sessions on one OS window.** An application may hold two sessions that name the same OS
+window, one that submits and one that tracks the window (snap, 2D regions, views). Each decides
+for itself between its implicit window and window objects.
+
+- A window gets its display processor at its first submit. The session that submits therefore
+  holds it and declares the 3D areas. A window object that is never submitted costs a table
+  entry; creating or destroying it changes nothing for the other session's weave.
+- A snap from the session that does not submit is answered by the other session's display
+  processor for that OS window.
+- Sticky 2D regions are for the OS window. A session with window objects takes into its mask the
+  regions that any session set for that OS window, through a window object or through a bound
+  implicit window. (A session that submits through its *implicit* window uses its own regions
+  only, as before v27.)
+- A display-mode request from a session whose implicit window is woven by another session's
+  window objects is accepted and ignored: the declared areas decide for that window.
+
+**Wire.** Each frame costs one message per window, as for one window: the submit carries the
+window's id and the reply its state. A locate for a window carries the window's id too, on a message
+of its own. Other calls name the window only when it differs from the last one. The messages of a
+session without window objects are unchanged.
+
 ## 6. Version history
 
 | Version | Change |
@@ -1285,6 +1625,26 @@ it keeps such an overlay off the wire there instead.
 | 20 | No new structure: v10's `XrWeaveSubmitSyncDXR` (acquire `sync_file`, in) and `XrWeaveOutputSyncDXR` (per-frame release `sync_file`, out) are **accepted on Android**, on the AHardwareBuffer submit with no dma-buf descriptor (§5b-sync). A caller that chains the release struct gets the release fence and the submit returns without the service's CPU wait for the weave; a caller that chains neither keeps the synchronous contract. Before v20 the Android runtime refused `XrWeaveSubmitSyncDXR` (`XR_ERROR_VALIDATION_FAILURE`) and wrote -1 into the release struct. |
 
 | 21 | `XrWeaveSubmitPresentFeedbackDXR` (in, per submit): a present-owner reports when earlier woven frames were presented (`fenceValue` + `CLOCK_MONOTONIC` present time, up to 4 per submit), so the runtime measures the weave-to-scanout interval and feeds its display processor's eye prediction instead of a fixed guess (§5b-feedback). Optional, best effort, never fails a submit. Acted on by the Android engine; accepted and ignored elsewhere. |
+
+| 22 | No new structure: v21's `XrWeaveSubmitPresentFeedbackDXR` is **acted on by the Windows D3D11 service** (`comp_d3d11_service_weave_present_feedback`), with present times on the `QueryPerformanceCounter` clock in nanoseconds. Each submit stamps its weave start against the `fenceValue` it returns; from the reports the service predicts the vertical blank each weave will hit (the grid of the reported present times, else the median residual) and hands it to the D3D11 display processor's `set_predicted_scanout` slot before `process_atlas`. Without fresh reports it states the horizon as unknown. Before v22 the Windows weave route gave its display processor no scan-out time at all. Kill switch `DXR_WEAVE_PRESENT_FEEDBACK=0` in the service's environment. |
+
+| 23 | `XrWeaveOutputDisplayTimeDXR` (out, per submit): the predicted scan-out of this submit's woven frame and of the session's next submit, as XrTime, plus the refresh period behind it (§5b-display-time). It is the prediction already published to the display processor from present feedback, so a caller can give its content the real display time of its next frame instead of a fixed look-ahead. Windows D3D11 service and Android; `valid = XR_FALSE` elsewhere and before any present report is accepted. |
+
+| 24 | `XrWeaveSubmitInputFenceDXR` (in, per submit) and `xrWeaveGetInputFenceDXR`: a fenced input ring on the Windows D3D11 service (§5b-input-fence). The caller rotates 2 or 3 inputs without keyed mutexes and signals a runtime-created shared fence after writing each; the runtime checks it once and never waits, reusing the previous output for an input that is not ready. Windows only. |
+| 25 | No new structure: v21's `XrWeaveSubmitPresentFeedbackDXR` is **acted on by the desktop-Linux engine** (`comp_multi_weave_linux_present_feedback`), with present times on `CLOCK_MONOTONIC` in nanoseconds (the first-pixel time: `wp_presentation` `presented`, or `VK_EXT_present_timing` `IMAGE_FIRST_PIXEL_OUT`). Each submit stamps its weave start against the `fenceValue` it returns; before `process_atlas` the engine hands the Vulkan display processor's `set_predicted_scanout` slot the vertical blank the weave is predicted to hit (the grid by default, `DXR_WEAVE_PF_QUEUE=1` the queue-aware target, `DXR_WEAVE_PF_GRID=0` the median), and v23's `XrWeaveOutputDisplayTimeDXR` is filled on the dma-buf and `OPAQUE_FD` submits. Kill switch `DXR_WEAVE_PRESENT_FEEDBACK=0` in the service's environment. Before v25 the desktop-Linux engine accepted the reports and ignored them, and returned `valid = XR_FALSE`. |
+
+| 26 | Reserved for work in review when v27 was written. A runtime that reports 27 does not promise it: test for its entry points or structures. |
+| 27 | `XrWeaveWindowDXR` (`xrCreateWeaveWindowDXR` / `xrDestroyWeaveWindowDXR`), `XrWeaveWindowSelectDXR`, `XrWeaveOutputWindowStateDXR`, `xrWeaveWindowSnapRectDXR`, `xrWeaveWindowSetScreenFlatRegionsDXR`: several weave windows on one session, each with its own output, areas and eyes (§5i, ADR-067). Off by default in the service while the engines gain it. |
+
+**v27 is a gate to send**, and the create has the last word: an older runtime skips the select and would weave the session's one window. A caller that never makes a window object needs no gate and sees no change.
+
+**v24 is a gate to send**: chain `XrWeaveSubmitInputFenceDXR` only on `extensionVersion >= 24` and after `xrWeaveGetInputFenceDXR` succeeded; an older runtime would try to acquire a keyed mutex the input does not have.
+
+**v25 needs no gate to send**: an older desktop-Linux runtime accepts the struct and ignores it.
+
+**v23 needs no gate to send**: initialise `valid` to `XR_FALSE`; a pre-v23 runtime leaves it so.
+
+**v22 needs no gate to send**: a v21 Windows runtime accepts the struct and ignores it.
 
 **v21 needs no gate to send**: an older runtime skips the struct and predicts as before.
 `extensionVersion >= 21` only tells a caller that collecting the present times is worth it.

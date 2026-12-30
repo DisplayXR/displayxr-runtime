@@ -293,7 +293,7 @@ public sealed class ComponentsPage : Page
         page.Children.Add(FilterBar());
         // An engine run the Dashboard stopped waiting for: say why the buttons are waiting.
         if (Ctx.CatalogBackground is { } bg) page.Children.Add(U.Notice(Level.Info, "Still working in the background", bg.Line));
-        var groups = ComponentRows.Filter(ComponentRows.Join(Sections(), Source(), RuntimeDir), _filter);
+        var groups = ComponentRows.Filter(ComponentRows.Join(Sections(), Source(), RuntimeDir, Ctx.UltraleapLayerBackOn), _filter);
         if (groups.Count == 0)
             page.Children.Add(U.Wrapped(_filter != RowFilter.Updates ? "Nothing to show."
                 : CatalogLive ? "Everything is up to date." : "Updates are listed when DisplayXR can check for them.", "empty"));
@@ -1061,6 +1061,14 @@ public sealed class ComponentsPage : Page
         if (!open && catalog?.Unmet.FirstOrDefault(p => p.VendorSetup is not null) is { } vendor)
             U.AddFlow(actions, row.Missing == vendor ? VendorButton(catalog, vendor, vendor.VendorSetup!)
                 : U.Button($"Get {vendor.Name}…", () => ToggleRow(row.Key), "outline", "sm"), 10, 6);
+        // Ultraleap's installer turned its layer back on: the item's own installer once more (the
+        // button #3022 added). Not twice when the last try's message already carries it.
+        if (row.SetupLeft is { } left && !(Ctx.CatalogResult is { Outcome.Finish: not null } last && last.ItemId == left.Item.Id))
+        {
+            var again = U.Button(left.ButtonText, () => _ = Ctx.FinishVendorSetupAsync(left), "primary", "sm");
+            again.IsEnabled = !Busy;
+            U.AddFlow(actions, again, 10, 6);
+        }
         if (catalog is not null || facts.Length > 0 || notes.Count > 0 || row.RemoveNote is not null || driverId is not null)
         {
             // The accessible name keeps the catalog's name where the row has a catalog detail, as before.

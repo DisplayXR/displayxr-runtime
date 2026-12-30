@@ -705,6 +705,30 @@ u_tiling_clamp_view_to_atlas_cap(uint32_t tiles, uint32_t cap, uint32_t *inout_v
 	return true;
 }
 
+/*!
+ * The largest per-view size an app may be ADVERTISED (#3152): @p cols x
+ * @p rows views of it must fit the worst-case swapchain, whose extent
+ * (@p swapchain_w x @p swapchain_h) is fixed per instance (ADR-010).
+ *
+ * A size derived from a window has no such ceiling by itself: a client area
+ * larger than the display times the view scale is a view the app cannot place
+ * next to its neighbours in the swapchain it was told to create.
+ *
+ * Never touches a size at or below the active mode's own full-display view
+ * size: the worst case is a maximum over the modes, so
+ * cols x view_width_pixels <= swapchain_w holds for each of them.
+ *
+ * @return true when either axis was clamped.
+ */
+static inline bool
+u_tiling_cap_view_to_swapchain(
+    uint32_t cols, uint32_t rows, uint32_t swapchain_w, uint32_t swapchain_h, uint32_t *inout_w, uint32_t *inout_h)
+{
+	const bool cw = u_tiling_clamp_view_to_atlas_cap(cols, swapchain_w, inout_w);
+	const bool ch = u_tiling_clamp_view_to_atlas_cap(rows, swapchain_h, inout_h);
+	return cw || ch;
+}
+
 #ifdef __cplusplus
 }
 #endif

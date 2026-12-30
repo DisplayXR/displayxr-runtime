@@ -64,9 +64,17 @@ struct sim_webcam_config
 	uint64_t collapse_ns; //!< after loss: ease to the nominal viewer over this long (MANAGED)
 	uint64_t revive_ns;   //!< after re-acquisition: ease back to tracked over this long
 
-	//! One-euro filter (Casiez et al. 2012), on every eye coordinate in metres.
-	float euro_min_cutoff_hz;
-	float euro_beta; //!< cutoff increase per m/s of speed
+	/*!
+	 * One-euro filter (Casiez et al. 2012), in metres, on the eyes' MIDPOINT
+	 * and on the vector between them. Depth and the separation get their own,
+	 * lower cutoffs: both come from the distance between two landmarks a few
+	 * dozen pixels apart, so one pixel of error is centimetres of depth, and
+	 * the separation of a viewer's eyes hardly changes at all.
+	 */
+	float euro_min_cutoff_hz;            //!< midpoint x and y
+	float euro_depth_min_cutoff_hz;      //!< midpoint z
+	float euro_separation_min_cutoff_hz; //!< each axis of right eye - left eye
+	float euro_beta;                     //!< cutoff increase per m/s of speed
 	float euro_d_cutoff_hz;
 };
 
@@ -173,7 +181,8 @@ struct sim_webcam_track_state
 	float revive_from;     //!< the blend weight at that moment (continuity)
 	uint64_t acquisitions; //!< runs of faces so far (for the edge count)
 	struct xrt_vec3 eyes[2];
-	struct sim_one_euro filters[6];
+	struct sim_one_euro mid[3]; //!< the midpoint's filters
+	struct sim_one_euro sep[3]; //!< the separation's filters
 };
 
 void

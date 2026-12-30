@@ -155,6 +155,14 @@ void
 comp_gl_deposit_begin(struct comp_gl_deposit *dep, struct comp_hub_d3d11 *hub);
 
 /*!
+ * #3118: submit what is queued on the deposit's D3D11 context (never waits).
+ * A hub re-home queues the old hub's back-fence there
+ * (`comp_hub_d3d11_pre_render`) and submits it while that fence is alive.
+ */
+void
+comp_gl_deposit_flush(struct comp_gl_deposit *dep);
+
+/*!
  * After the LAST GL write into the atlas this frame: publish it. Signals the
  * producer fence (from GL on memory_object, from the D3D11 context after the
  * unlock on interop), flushes (never finishes), and fills @p h's per-frame

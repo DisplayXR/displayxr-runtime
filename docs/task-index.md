@@ -13,6 +13,7 @@ Moved here from `CLAUDE.md`. Add a row when a new document answers a question th
 | Array (layered/SPI) vs tiled swapchains — first-class on all backends | `docs/adr/ADR-032-array-layered-swapchains-first-class.md` → `docs/specs/runtime/swapchain-model.md` |
 | Extension API (display_info, window bindings) | `docs/specs/extensions/XR_DXR_display_info.md` |
 | Why an architectural decision was made | `docs/adr/` |
+| Keep an app or page smooth on a weak device (automatic render scale, floor, what the runtime must do) | `docs/guides/weak-device-rendering.md` |
 | Write / scaffold / lint a DisplayXR app | `docs/guides/displayxr-app-rules.md` (+ `/new-displayxr-app`, `scripts/check_displayxr_app.py`) |
 | Change what the Windows installer offers or downloads (the catalog-driven component page, `/COMPONENTS=`, offline behaviour, the bundle plan) | `docs/roadmap/catalog-driven-bundle.md` -> `installer/Catalog.nsh` (its header is the contract) + `installer/catalog_plan.ps1` |
 | Diagnose a runtime/hardware/environment failure (app hangs at startup, VPN Winsock LSP deadlock, "Failed to initialize OpenXR", Vulkan crash, eye-tracking/camera, Samsung Odyssey stays 2D or wrong colours at 60 Hz (OSD "3D PC selection" + HDMI 2.0), wrong runtime loads) | `docs/getting-started/troubleshooting.md` (triage with `displayxr-cli selftest`) |
@@ -37,6 +38,8 @@ Moved here from `CLAUDE.md`. Add a row when a new document answers a question th
 | Background / capture code **the runtime itself owns** (not plug-in-internal): `comp_bg2d` + `comp_bg2d_capture` (static or socket-fed Local2D backdrops for compose-under, selected by `DXR_BG2D` / `debug.dxr.bg2d`, feeding base DP slot 16 `set_background_2d`) and the WGC **window**-capture module in the D3D11 service (`src/xrt/compositor/d3d11_service/d3d11_capture.{h,cpp}`, captures an HWND as an SRV for the multi-compositor blit). Only the *desktop-behind-the-window* texture on Windows lives in the vendor DP | `src/xrt/compositor/util/comp_bg2d.h`, `src/xrt/compositor/d3d11_service/d3d11_capture.h`, `docs/roadmap/android-transparency-compose-under.md` |
 | Let a transparent app render behind the display plane / rear depth budget (plain-language explainer first) | `docs/architecture/rear-depth-budget.md` → `docs/adr/ADR-040-rear-depth-budget.md` → `docs/specs/extensions/XR_DXR_depth_budget.md` |
 | `PRIMARY_STEREO` vs `PRIMARY_MULTIVIEW_DXR` — which view configuration an app should begin, what each reports at `xrEnumerateViewConfigurationViews` / `xrLocateViews` / `xrEndFrame`, the under-submit contract, and the `DXR_VIEW_CONFIG_LEGACY` switch | `docs/reference/view-configuration-model.md` |
+| Decide what sits on the screen plane and how much depth to use: convergence for objects, worlds, stereo pairs and 2D-to-3D conversion (metric or relative depth) | `docs/guides/depth-and-convergence.md` |
+| Check a depth map, a stereo pair or a model against those rules (what lands on the glass, mm and diopters in front and behind); test vectors for ports of the rules | `src/xrt/targets/depth_check/README.md` |
 | Kooima projection math | `docs/architecture/kooima-projection.md` |
 | Compositor pipeline | `docs/architecture/compositor-pipeline.md` |
 | Swapchain model / canvas | `docs/specs/runtime/swapchain-model.md` |

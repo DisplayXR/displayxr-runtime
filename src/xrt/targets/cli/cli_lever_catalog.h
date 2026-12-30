@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 85 levers: 65 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 94 levers: 73 Tier 1 (next launch), 21 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -38,7 +38,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_ANDROID_PRESENT_TS", 1, "App", "on", "Phase-split present loop with per-phase timestamps"},
 	{"DXR_ANDROID_VSYNC_PACING", 1, "App", "on", "Feeds AChoreographer vsync timestamps into the pacer (closed loop)"},
 	{"DXR_ANDROID_WEAVE_SPLIT", 1, "App", "on", "Kill switch for the self-submitting-DP split submission path"},
-	{"DXR_APP_HWND_LATENCY", 1, "Svc", "2", "Frame-latency depth on the app-HWND present path."},
+	{"DXR_APP_HWND_LATENCY", 1, "Svc", "2 on the split, 1 on the render device", "Frame-latency depth on the app-HWND present path."},
 	{"DXR_ASYNC_HANDOFF", 1, "App", "auto", "Non-blocking in-process xrEndFrame hand-off (#1905 ask 2): the frame returns once committed and the weave thread serves it, at most one frame behind."},
 	{"DXR_BG2D", 1, "App", "disabled", "De-occlusion backdrop: grad, solid:RRGGBB, capture[:socket], ..."},
 	{"DXR_CMD_QUEUE", 1, "Svc", "on", "Command-queue submission path vs. the fair-lock path (A/B)"},
@@ -52,11 +52,14 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_D3D_FORCE_GPU", 1, "Both", "unset", "Supported contract (#845). scanout / igpu / dgpu / index."},
 	{"DXR_DISPLAY_HOTPLUG", 1, "App", "on in-process on macOS, Windows and desktop Linux (#2305); off on Android and in the Windows / desktop-Linux service, which re-probes on its own OS events", "Opt-out (0) / force-on (1) for the in-process display-hotplug sweep (ADR-047 Amendment 8): a monitor or panel plugged, unplugged, moved or re-moded while the app runs re-resolves the per-screen..."},
 	{"DXR_DP_FORWARD_HORIZON", 1, "App", "on (kill switch)", "#206: per-weave FORWARD horizon for the vendor eye predictor, computed from the vsync-locked vblank grid (DXGI frame statistics - measured period, not nominal)."},
+	{"DXR_DP_FORWARD_HORIZON_COMPOSED", 1, "App, Svc", "on (kill switch)", "Adds the composition frame to the forward horizon as a known term: one period while DWM composes the chain, none while it scans out directly, read from the chain on every present."},
 	{"DXR_DP_FORWARD_HORIZON_LOOP", 1, "App", "on (kill switch)", "#1435: learns the pipeline's whole-period offset (composition frame on DComp chains, queued frame at governor depth >= 2) from realised flips - mode of the last 32 resolved weaves, >= 24 agreeing..."},
+	{"DXR_DP_FORWARD_HORIZON_QUEUE", 1, "App, Svc", "on (kill switch)", "On a chain that scans out directly and presents vsynced, the forward horizon is never earlier than the vblank the present queue leaves for this frame (last shown present plus one period per..."},
 	{"DXR_FILL_FENCE_PARK", 1, "App", "on (kill switch)", "#1264 S1: a fill's GPU fence wait releases the compositor lock (re-validated on retake; superseded fills are dropped)."},
 	{"DXR_HIDDEN_DEMOTE_FORCE", 1, "App", "minimize", "ADR-062 D4: a session that did not opt in (or out) through XR_DXR_window_visibility moves to SYNCHRONIZED (shouldRender false) while its window is minimized: minimize (default) / off (kill switch)..."},
 	{"DXR_HIDDEN_SKIP_PRESENT", 1, "App + Svc", "on (kill switch)", "ADR-062 D3 (tier 2): a window hidden on every screen is neither woven nor presented (the weaver, swapchains and target stay alive; the app's pacing is unchanged); 0 keeps weaving and presenting..."},
 	{"DXR_HUB", 1, "App", "on (cross-adapter and single adapter; =0 kills)", "#2317 step 2 (ADR-059 decision 4): the in-process D3D11 leg weaves and presents through the D3D11 hub (comp_hub_d3d11) for every session that passes its create-time checks, on the cross-adapter..."},
+	{"DXR_HUB_FOLLOW_WINDOW_SCREEN", 1, "App", "on (a false spelling kills)", "#3118: the in-process D3D11 hub lives on the adapter that scans out the screen holding most of the window (ADR-047 Amendment 2's majority rule; an exact tie goes to the head panel), at create and..."},
 	{"DXR_L2D_CLIP", 1, "App", "on", "#862 clips the Local2D composite to non-identity pixels"},
 	{"DXR_LATE_WEAVE", 1, "App + Svc", "on", "Weave as late as possible before scanout."},
 	{"DXR_LATE_WEAVE_SCANOUT_WAIT", 1, "App", "auto: stage 2 on only for a chain DXGI reports scanning out directly (OVERLAY/independent flip, 30 consecutive frames), off while COMPOSED or unknown; 0 forces off, 1 forces on", "#2564: the stage-2 scanout wait cannot help a DWM-composed window (the present after scanout always misses DWM's vblank pickup) and was the source of depth-1 30 fps, governor churn and resize-drag..."},
@@ -70,17 +73,22 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_LINUX_DIRECT_SCANOUT", 1, "App", "off", "Opt-in RandR direct-scanout present path on Linux"},
 	{"DXR_MAX_CLIENTS", 1, "Svc", "0 = auto", "#959 admitted-client cap. Read once at service start"},
 	{"DXR_MONO_AUTO_2D", 1, "App", "on (kill switch)", "Kill switch for automatic hardware 2D when a stereo session submits one flat picture (every projection view on the same swapchain, imageArrayIndex and imageRect; projection layers only) for 0.5 s..."},
+	{"DXR_MULTI_MODE_REQUEST_EVENT", 1, "Service", "on (kill switch)", "The Android service answers a service-mode session's xrRequestDisplayRenderingModeDXR: when the mode differs from the session's previous one, the hardware 2D/3D state follows the mode and the..."},
 	{"DXR_MULTI_MODE_WISH_KEEP", 1, "Service", "on (kill switch)", "A session's hardware 2D/3D request that arrives while its render path is down (between xrEndSession and the rebuild after xrBeginSession) is kept as the standing wish, and a reused (cached, #528)..."},
 	{"DXR_PRESENT_OPAQUE", 1, "App", "off", "Opaque flip chain instead of the composed chain."},
+	{"DXR_SERVICE_FOLLOW_WINDOW_SCREEN", 1, "Svc", "on (a false spelling kills)", "#3118: under the output-device split, an app window whose screen the RENDER adapter scans out has its swapchain and weaver on the render device, at create and after a move (500 ms dwell; presenter..."},
 	{"DXR_SPLIT_D3D12_HYBRID_REROUTE", 1, "App", "on on a cross-adapter box (a false spelling kills; DXR_HUB=0 also kills it when this is unset)", "#2375: hybrid d3d12 sessions weave through the D3D11 hub by default, with legs still open (single-dGPU #2371, Unreal, 2D-to-3D and view-count keys, eye-tracking change)."},
 	{"DXR_SPLIT_INGRESS", 1, "App", "adaptive", "adaptive reads a still source in place; staged pins the PR 3-5 per-frame copy."},
 	{"DXR_STEREO_CAMERA", 1, "Svc", "on", "ADR-043 admin/dev kill switch: 0 = the service enumerates zero stereo cameras (indistinguishable from \"none\", on purpose) and every start returns XR_ERROR_STEREO_CAMERA_DISABLED_DXR."},
+	{"DXR_STEREO_CAMERA_D3D11", 1, "Svc", "off", "XR_DXR_stereo_camera spec v10: 1 = a camera advertises XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_BIT_DXR and a D3D11_TEXTURE stream gets its frames in shared D3D11 textures on the client's adapter."},
 	{"DXR_STEREO_CAMERA_GPU_BUFFERS", 1, "Svc", "off", "XR_DXR_stereo_camera spec v9 ?5.10 stage 1 kill switch: 1 = a camera whose plug-in can pass its own frames through as hardware buffers advertises..."},
 	{"DXR_STEREO_CAMERA_UVC", 1, "Svc", "unset (= on when configured)", "ADR-043 Amendment 4: 0 = the service's vendor-neutral UVC side-by-side stereo webcam source claims nothing, whatever stereo-cameras.json says."},
 	{"DXR_STEREO_CAMERA_UVC_ADAPTER", 1, "Svc", "unset (= the capable adapter with the most dedicated memory)", "ADR-043 Amendment 4: description substring of the adapter the hardware MJPEG decode runs on (e.g. Intel for the iGPU)"},
 	{"DXR_STEREO_CAMERA_UVC_CONFIG", 1, "Svc", "%LOCALAPPDATA%\\DisplayXR\\stereo-cameras.json / $XDG_CONFIG_HOME/displayxr/stereo-cameras.json", "ADR-043 Amendment 4: path of the UVC stereo webcam config the service reads at start (the per-user file is the normal channel; the service reads ITS OWN environment, so this only helps a service..."},
 	{"DXR_STEREO_CAMERA_UVC_DECODER", 1, "Svc", "auto", "ADR-043 Amendment 4: MJPEG decode path of the UVC stereo webcam source - auto (hardware MJPEG decoder MFT on a GPU, else software, one WARN), hardware (never fall back: the open fails), software."},
+	{"DXR_STEREO_CAMERA_VK_REMAP", 1, "Svc", "on (Android)", "The service rectifies the NV12 frames of RECTIFIED streams in a Vulkan compute pass on its own low-priority device instead of on the CPU; the output is bit-identical."},
 	{"DXR_ULTRALEAP_SETTLE_MS", 1, "Both", "UL_SETTLE_DEFAULT_MS", "How long to wait for a definitive Leap \"attached\" answer before role arbitration"},
+	{"DXR_VIEWER_PREDICT_FIT", 1, "App + Svc", "on (kill switch)", "A viewer-tracking provider's eyes past its newest sample are predicted from a line fitted over a short window of samples (u_eye_history_get_fit)."},
 	{"DXR_VIEWS_CHANGE_EVENT", 1, "App", "on", "#1488 kill switch. 0 never emits XrEventDataViewConfigurationViewsChangedEXT."},
 	{"DXR_VIEWS_CHANGE_LIVE", 1, "App", "on", "#1488 kill switch. 0 makes xrEnumerateViewConfigurationViews always answer from the frozen xrCreateInstance-time snapshot, i.e. exactly the pre-#1488 behaviour, regardless of enablement - and..."},
 	{"DXR_VIEW_RIG_FOLLOW_NAV", 1, "App + Svc", "on (kill switch)", "ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): an app that chains XrViewRigFollowDXR with the NAVIGATION bit next to its view-rig descriptor has the rig's travel (fly camera or navigating input..."},
@@ -118,6 +126,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_WEAVE_APP_SUBMIT_GUARD", 2, "App", "off", "#1394. Stops a fill weave running between the app's xrBeginFrame and xrEndFrame, i.e. across the app's own vkQueueSubmit calls."},
 	{"DXR_WEAVE_IDLE_MS", 2, "Svc", "5000", "#2582 grace before a connected weave present-owner (the DisplayXR Browser) that has stopped submitting has its display processors released, so the tracking camera turns off between 3D pages; the..."},
 	{"DXR_WEAVE_OUTPUT_LINEAR", 2, "Svc", "off", "Desktop-Linux XR_DXR_weave stage B (#1699): the woven dma-buf output's DRM modifier."},
+	{"DXR_WEAVE_REFUSE_DEAD_WINDOW", 2, "Svc", "1", "browser-pvt#378: refuse a weave present-owner's submits and sticky flat latches once its bound window has died, so a client that never rebinds reconnects and re-resolves its window."},
 };
 // clang-format on
 

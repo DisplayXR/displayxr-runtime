@@ -72,8 +72,9 @@
  * the XrDisplayDXR::displayId of the screen a camera belongs to (0 = not
  * known). A change of it is reported like a displayName change. Nothing in
  * XrStereoCameraPropertiesDXR changes size.
- * 6 - 9: see the comment on XR_DXR_stereo_camera_SPEC_VERSION below (8 = capture
- * modes, controls + capture state, stills; 9 = GPU-buffer frame delivery).
+ * 6 - 10: see the comment on XR_DXR_stereo_camera_SPEC_VERSION below (8 = capture
+ * modes, controls + capture state, stills; 9 = GPU-buffer frame delivery; 10 =
+ * D3D11 texture delivery).
  */
 #ifndef XR_DXR_STEREO_CAMERA_H
 #define XR_DXR_STEREO_CAMERA_H 1
@@ -123,7 +124,14 @@ extern "C" {
 //     nothing. A request the runtime cannot serve falls back to SHARED_MEMORY at start
 //     (XrStereoCameraStreamHardwareBufferInfoDXR says why); a stream that loses the GPU
 //     path mid-run ends with XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR.
-#define XR_DXR_stereo_camera_SPEC_VERSION 9
+// 10 = D3D11 texture delivery on Windows (appended, nothing renumbered, no struct changes
+//     size): a stream created with XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_DXR gets its
+//     frames in three shared D3D11 textures with a ready fence and a release fence
+//     (XrStereoCameraStreamD3D11TexturesDXR on the stream info, XrStereoCameraFrameD3D11TextureDXR
+//     on each frame), on the adapter the client names (XrStereoCameraStreamD3D11InfoDXR).
+//     Offered where supportedTransports has the D3D11_TEXTURE bit; a request the runtime
+//     cannot serve falls back to SHARED_MEMORY at start.
+#define XR_DXR_stereo_camera_SPEC_VERSION 10
 #define XR_DXR_STEREO_CAMERA_EXTENSION_NAME "XR_DXR_stereo_camera"
 
 // Reserved 1004999300..319 (relocated from 290..309 on the post-lift rebase: 290 was taken by XR_DXR_weave v14). Allocation registry: README.md in this directory.
@@ -201,6 +209,13 @@ extern "C" {
 #define XR_TYPE_STEREO_CAMERA_FRAME_HARDWARE_BUFFERS_DXR       ((XrStructureType)1004999473)
 //! Input of xrReleaseStereoCameraFrameDXR.
 #define XR_TYPE_STEREO_CAMERA_FRAME_RELEASE_INFO_DXR           ((XrStructureType)1004999474)
+// Spec v10 (appended, 1004999475-477).
+//! Chain on XrStereoCameraStreamCreateInfoDXR::next: the adapter a D3D11_TEXTURE stream's textures live on.
+#define XR_TYPE_STEREO_CAMERA_STREAM_D3D11_INFO_DXR            ((XrStructureType)1004999475)
+//! Chain on XrStereoCameraStreamInfoDXR::next: a D3D11_TEXTURE stream's textures and fences.
+#define XR_TYPE_STEREO_CAMERA_STREAM_D3D11_TEXTURES_DXR        ((XrStructureType)1004999476)
+//! Chain on XrStereoCameraFrameDXR::next: the ready-fence value of a D3D11_TEXTURE frame.
+#define XR_TYPE_STEREO_CAMERA_FRAME_D3D11_TEXTURE_DXR          ((XrStructureType)1004999477)
 
 //! Size of XrStereoCameraPropertiesDXR::persistentId, NUL included.
 #define XR_STEREO_CAMERA_PERSISTENT_ID_MAX_SIZE_DXR 64
@@ -265,7 +280,9 @@ typedef enum XrStereoCameraFormatDXR {
 typedef enum XrStereoCameraTransportDXR {
     //! Required; every platform.
     XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR = 1,
-    //! Optional (Windows); not implemented by spec v1 runtimes.
+    //! Optional (Windows). Spec v10: three shared D3D11 textures + fences per stream
+    //! (XrStereoCameraStreamD3D11TexturesDXR). Offered exactly where a camera's
+    //! supportedTransports has XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_BIT_DXR.
     XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_DXR = 2,
     //! Optional (Android). Spec v9: one AHardwareBuffer per eye per frame, held until
     //! xrReleaseStereoCameraFrameDXR (spec §5.10). Offered exactly where a camera's
@@ -331,8 +348,9 @@ typedef struct XrStereoCameraPropertiesDXR {
     uint32_t viewCount;
     //! Native per-eye size (e.g. 640x480).
     XrExtent2Di eyeExtent;
-    //! What the source delivers, Hz: measured by the runtime once the source
-    //! has run, else the vendor's value; 0 = not known yet.
+    //! The highest rate the source delivers, Hz: the higher of the vendor's
+    //! value and the rate the runtime measured once the source has run;
+    //! 0 = not known yet.
     float maxFrameRate;
     //! |T| of the pair, millimetres; 0 if uncalibrated.
     float baselineMm;
@@ -986,6 +1004,82 @@ typedef struct XrStereoCameraFrameReleaseInfoDXR {
     uint64_t frameIndex;
     int32_t releaseFenceFd;
 } XrStereoCameraFrameReleaseInfoDXR;
+
+/*
+ * Spec v10: D3D11 texture frame delivery (Windows). The service copies each frame
+ * it publishes to the stream into one of three shared textures on the client's
+ * adapter, so the client samples (or copies into its encoder's input) on its own
+ * GPU without a CPU copy of the frame. Handles are typed uint64_t, like every
+ * other platform handle in this header (cast to HANDLE).
+ */
+
+/*!
+ * Chain on XrStereoCameraStreamCreateInfoDXR::next with transport
+ * XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_DXR. Absent (or adapterLuid 0) = the
+ * runtime's default adapter; the adapter used is reported back in
+ * XrStereoCameraStreamD3D11TexturesDXR. A shared texture opens only on the
+ * adapter it was created on, so pass the LUID of the device that will open it.
+ */
+typedef struct XrStereoCameraStreamD3D11InfoDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_STREAM_D3D11_INFO_DXR
+    const void* XR_MAY_ALIAS next;
+    //! DXGI_ADAPTER_DESC::AdapterLuid as ((uint64_t)HighPart << 32) | LowPart; 0 = default.
+    uint64_t adapterLuid;
+} XrStereoCameraStreamD3D11InfoDXR;
+
+/*!
+ * Chain on XrStereoCameraStreamInfoDXR::next (after start). Filled when the stream's
+ * transport is D3D11_TEXTURE: textureCount (3) shared textures, frame-sized
+ * (XrStereoCameraStreamInfoDXR::extent), DXGI format @c dxgiFormat (NV12 = 103,
+ * B8G8R8A8_UNORM = 87, R8_UNORM = 61 for GRAY8), no keyed mutex, bind flag
+ * SHADER_RESOURCE; and two shared ID3D11Fences. Every handle is a NEW NT handle
+ * the caller closes, created for this START: after a stop and a new start, call
+ * xrGetStereoCameraStreamInfoDXR again. Open the textures with
+ * ID3D11Device1::OpenSharedResource1 and the fences with
+ * ID3D11Device5::OpenSharedFence, on the adapter @c adapterLuid.
+ *
+ * Per frame (XrStereoCameraFrameDXR::slot = the texture index, and
+ * XrStereoCameraFrameD3D11TextureDXR::readyValue):
+ *  - READY. GPU-wait @c readyFence for readyValue before reading the texture
+ *    (ID3D11DeviceContext4::Wait). The runtime signals it after its copy.
+ *  - RELEASE. After queueing the last GPU read of that frame, queue
+ *    Signal(@c releaseFence, readyValue). Values only increase (frames are
+ *    acquired in order). The runtime writes a texture again only once the
+ *    release fence has reached the value of the frame acquired from it; it never
+ *    waits for that, it skips the frame for this stream instead. A client that
+ *    never signals stops receiving frames after the first two acquires.
+ *  - Latest-wins and pinning are the ring's: a frame is the newest published,
+ *    and its texture is not written while it is the stream's latest acquire.
+ *
+ * fallbackReason says why a D3D11_TEXTURE request was started on SHARED_MEMORY
+ * (the XrStereoCameraHardwareBufferFallbackDXR values: DISABLED = the runtime's
+ * kill switch or a non-Windows runtime, SOURCE = no device or textures on that
+ * adapter, OUTPUT = the camera's frames cannot be delivered that way, e.g. an
+ * app share); every handle is then 0.
+ */
+typedef struct XrStereoCameraStreamD3D11TexturesDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_STREAM_D3D11_TEXTURES_DXR
+    void* XR_MAY_ALIAS next;
+    XrStereoCameraHardwareBufferFallbackDXR fallbackReason;
+    uint32_t dxgiFormat;
+    uint64_t adapterLuid;
+    uint32_t textureCount;
+    uint64_t textures[XR_STEREO_CAMERA_RING_SLOTS_DXR];
+    uint64_t readyFence;
+    uint64_t releaseFence;
+} XrStereoCameraStreamD3D11TexturesDXR;
+
+/*!
+ * Chain on XrStereoCameraFrameDXR::next on a D3D11_TEXTURE stream: the value of
+ * the stream's ready fence at which texture XrStereoCameraFrameDXR::slot holds
+ * this frame; also the value to signal the release fence to once read. 0 on a
+ * stream that runs on shared memory. Zero-initialise it.
+ */
+typedef struct XrStereoCameraFrameD3D11TextureDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_FRAME_D3D11_TEXTURE_DXR
+    void* XR_MAY_ALIAS next;
+    uint64_t readyValue;
+} XrStereoCameraFrameD3D11TextureDXR;
 
 typedef XrResult (XRAPI_PTR *PFN_xrEnumerateStereoCamerasDXR)(
     XrInstance instance, XrSystemId systemId, uint32_t capacityInput, uint32_t* countOutput,

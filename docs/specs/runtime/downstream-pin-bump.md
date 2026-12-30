@@ -240,24 +240,44 @@ stale.
 
 **Record where to look, never the version numbers.** The manifest holds file
 paths; the numbers are re-read from the consumer's own headers every run, so
-the manifest cannot drift from them the way the NSIS literal did. The one
-exception is the browser, which vendors no header *file* — it is a
-patch series, so `XR_DXR_weave.h` exists only after the patches apply. Its
-number is written down, and the audit cross-checks it against prose in
-`patches/README.md` (`requires_anchor`), emitting a note when it cannot
-confirm it. Since the 2026-09 repo split its key is **`displayxr-browser-pvt`**:
-the audit reads the patch series and the NSIS floor, and both live in the private
+the manifest cannot drift from them the way the NSIS literal did. The browser
+vendors no header *file* — it is a patch series, so `XR_DXR_weave.h` exists only
+after the patches apply — and the specs it vendors are not its requirements
+either: it checks each feature's spec at run time and degrades, so it carries
+specs no runtime has released yet. Its **hard** requirements are therefore a
+small file in its own repo, `installer/runtime-required-specs.h`, one `#define`
+per spec, which the audit reads as an ordinary `spec_sources` path (browser-pvt#491;
+until then the numbers sat in this manifest as `requires`, and had already missed
+one). Since the 2026-09 repo split its key is **`displayxr-browser-pvt`**:
+the audit reads that file and the NSIS floor, and both live in the private
 source repo (the public `displayxr-browser` keeps only releases and assets). That
 read needs the publish-bot App token `drift-audit.yml` already mints for
 `displayxr-shell-pvt`; on the default `GITHUB_TOKEN` the consumer reads as
 unfetchable and is reported, not silently skipped.
+
+### The same check as a release gate: `drift_audit.py spec-floor`
+
+The audit runs weekly and only reports, so an understated floor can still ship.
+A consumer's own release lane can refuse it instead, with the same derivation
+(`spec_floor_for`), by running the script directly — it is stdlib-only and needs
+only `gh` with a token that can read this public repo:
+
+```bash
+python3 drift_audit.py spec-floor --scan installer/runtime-required-specs.h --declared 2.62.0
+```
+
+It prints the first release shipping each requirement and the floor, and exits
+1 when `--declared` is below the floor or a requirement is in no release (2 when
+it cannot decide: unreadable file, no requirements, tags not listable). A
+declared floor above the spec floor passes — a behaviour floor is legitimate.
+The browser's `publish-browser-releases.yml` runs it before signing (browser-pvt#491).
 
 ### A consumer that vendors nothing points at its pin
 
 The rule above assumes the consumer has a header *file* to scan. The shell has
 none: `external/openxr_extensions/` is `.gitkeep` only, because its build clones
 `DisplayXR/displayxr-extensions`. Writing its requirements out by hand (the
-browser's `requires` escape hatch) would have broken the rule for the largest
+`requires` escape hatch) would have broken the rule for the largest
 `XR_DXR_spatial_workspace` consumer we have.
 
 So a `spec_sources` item may be **either** a string — a path in the consumer's

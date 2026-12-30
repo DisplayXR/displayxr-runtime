@@ -14,6 +14,7 @@
 
 #include "d3d_scanout_helpers.hpp"
 #include "d3d_scanout_helpers.h"
+#include "d3d_scanout_home.h"
 
 #include "util/u_logging.h"
 
@@ -148,6 +149,117 @@ namespace {
 
 } // namespace
 
+namespace {
+
+	/*!
+	 * The shared half of every resolver below: HMONITOR -> GDI device name ->
+	 * the display path's adapter (QueryDisplayConfig), the output walk as the
+	 * fallback. @p what names the monitor in the log lines ("the panel's
+	 * monitor", "the window's monitor").
+	 */
+	wil::com_ptr<IDXGIAdapter>
+	scanout_adapter_for_monitor(HMONITOR monitor, const char *what, u_logging_level log_level)
+	{
+		wil::com_ptr<IDXGIAdapter> ret;
+
+		MONITORINFOEXW mi{};
+		if (!monitor_gdi_name(monitor, &mi)) {
+			U_LOG_IFL_I(log_level, "scanout: GetMonitorInfoW failed for %s.", what);
+			return ret;
+		}
+
+		wil::com_ptr<IDXGIFactory1> factory;
+		if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void())) || factory == nullptr) {
+			U_LOG_IFL_I(log_level, "scanout: DXGI factory unavailable.");
+			return ret;
+		}
+
+		DXGI_ADAPTER_DESC1 desc{};
+
+		LUID path_luid{};
+		if (scanout_luid_from_display_config(mi.szDevice, &path_luid)) {
+			ret = adapter_by_luid(factory.get(), path_luid, &desc);
+			if (ret != nullptr) {
+				U_LOG_IFL_I(log_level,
+				            "scanout: display path '%ls' is driven by adapter '%ls' (LUID %08lx:%08lx).",
+				            mi.szDevice, desc.Description, (unsigned long)desc.AdapterLuid.HighPart,
+				            (unsigned long)desc.AdapterLuid.LowPart);
+				return ret;
+			}
+			U_LOG_IFL_I(log_level,
+			            "scanout: display path '%ls' names LUID %08lx:%08lx, which no DXGI hardware "
+			            "adapter reports — falling back to the output walk.",
+			            mi.szDevice, (unsigned long)path_luid.HighPart, (unsigned long)path_luid.LowPart);
+		} else {
+			U_LOG_IFL_I(log_level,
+			            "scanout: no active display path for '%ls' — falling back to the output walk.",
+			            mi.szDevice);
+		}
+
+		ret = adapter_owning_monitor(factory.get(), monitor, &desc);
+		if (ret != nullptr) {
+			U_LOG_IFL_I(log_level, "scanout: monitor '%ls' is enumerated as an output of adapter '%ls'.",
+			            mi.szDevice, desc.Description);
+			return ret;
+		}
+
+		U_LOG_IFL_I(log_level, "scanout: no hardware adapter claims %s.", what);
+		return ret;
+	}
+
+	//! The head panel's monitor: its rect's centre, nearest monitor (see the
+	//! DPI note on getScanoutAdapter). NULL when the panel has no size.
+	HMONITOR
+	head_panel_monitor(int32_t left, int32_t top, uint32_t width, uint32_t height)
+	{
+		if (width == 0 || height == 0) {
+			return nullptr;
+		}
+		POINT centre{};
+		centre.x = (LONG)left + (LONG)(width / 2);
+		centre.y = (LONG)top + (LONG)(height / 2);
+		return MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST);
+	}
+
+	/*!
+	 * docs/reference/dpi-awareness.md: a DLL answers geometry in its HOST's
+	 * DPI space. The tie test below compares two rects, so both are read
+	 * under a per-thread per-monitor-v2 pin (one space, physical pixels) and
+	 * the host's context is put back. Resolved dynamically (Windows 10 1607+);
+	 * without it both rects are read in the host's space, still one space.
+	 */
+	typedef DPI_AWARENESS_CONTEXT(WINAPI *pfn_set_thread_dpi_ctx)(DPI_AWARENESS_CONTEXT);
+
+	pfn_set_thread_dpi_ctx
+	set_thread_dpi_ctx_fn(void)
+	{
+		static pfn_set_thread_dpi_ctx fn = nullptr;
+		static bool resolved = false;
+		if (!resolved) {
+			HMODULE user32 = GetModuleHandleW(L"user32.dll");
+			fn = user32 != nullptr
+			         ? (pfn_set_thread_dpi_ctx)(void *)GetProcAddress(user32, "SetThreadDpiAwarenessContext")
+			         : nullptr;
+			resolved = true;
+		}
+		return fn;
+	}
+
+	bool
+	monitor_rect(HMONITOR mon, struct d3d_scanout_rect *out)
+	{
+		MONITORINFO mi{};
+		mi.cbSize = sizeof(mi);
+		if (!GetMonitorInfoW(mon, &mi)) {
+			return false;
+		}
+		*out = {(int32_t)mi.rcMonitor.left, (int32_t)mi.rcMonitor.top, (int32_t)mi.rcMonitor.right,
+		        (int32_t)mi.rcMonitor.bottom};
+		return true;
+	}
+
+} // namespace
+
 wil::com_ptr<IDXGIAdapter>
 getScanoutAdapter(int32_t panel_screen_left,
                   int32_t panel_screen_top,
@@ -166,58 +278,107 @@ getScanoutAdapter(int32_t panel_screen_left,
 	}
 
 	// Centre point, not edges: see the DPI note on the header declaration.
-	POINT centre{};
-	centre.x = (LONG)panel_screen_left + (LONG)(panel_pixel_width / 2);
-	centre.y = (LONG)panel_screen_top + (LONG)(panel_pixel_height / 2);
-
-	HMONITOR panel_monitor = MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST);
+	HMONITOR panel_monitor =
+	    head_panel_monitor(panel_screen_left, panel_screen_top, panel_pixel_width, panel_pixel_height);
 	if (panel_monitor == nullptr) {
-		U_LOG_IFL_I(log_level, "scanout: MonitorFromPoint(%ld, %ld) found no monitor.", centre.x, centre.y);
+		U_LOG_IFL_I(log_level, "scanout: MonitorFromPoint(%ld, %ld) found no monitor.",
+		            (long)panel_screen_left + (long)(panel_pixel_width / 2),
+		            (long)panel_screen_top + (long)(panel_pixel_height / 2));
 		return ret;
 	}
 
-	MONITORINFOEXW mi{};
-	if (!monitor_gdi_name(panel_monitor, &mi)) {
-		U_LOG_IFL_I(log_level, "scanout: GetMonitorInfoW failed for the panel's monitor.");
-		return ret;
+	return scanout_adapter_for_monitor(panel_monitor, "the panel's monitor", log_level);
+}
+
+wil::com_ptr<IDXGIAdapter>
+getScanoutAdapterForMonitor(HMONITOR monitor, u_logging_level log_level)
+{
+	if (monitor == nullptr) {
+		return nullptr;
+	}
+	return scanout_adapter_for_monitor(monitor, "the window's monitor", log_level);
+}
+
+HMONITOR
+headPanelMonitor(int32_t panel_screen_left, int32_t panel_screen_top, uint32_t panel_pixel_width, uint32_t panel_pixel_height)
+{
+	return head_panel_monitor(panel_screen_left, panel_screen_top, panel_pixel_width, panel_pixel_height);
+}
+
+HMONITOR
+windowHomeMonitor(HWND hwnd, HMONITOR head_monitor)
+{
+	if (hwnd == nullptr || !IsWindow(hwnd)) {
+		return nullptr;
+	}
+	// The monitor with the largest intersection with the window (the OS's own
+	// majority rule); an HMONITOR, not a coordinate, so no DPI space enters.
+	HMONITOR win_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+	if (win_mon == nullptr || win_mon == head_monitor || head_monitor == nullptr) {
+		return win_mon;
 	}
 
-	wil::com_ptr<IDXGIFactory1> factory;
-	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void())) || factory == nullptr) {
-		U_LOG_IFL_I(log_level, "scanout: DXGI factory unavailable.");
-		return ret;
+	// ADR-047 Amendment 2's tie rule: an exact tie with the head panel goes to
+	// the head panel. MonitorFromWindow does not say how it breaks a tie, so
+	// the two areas are compared here, both read in one DPI space.
+	pfn_set_thread_dpi_ctx set_ctx = set_thread_dpi_ctx_fn();
+	DPI_AWARENESS_CONTEXT prev = nullptr;
+	if (set_ctx != nullptr) {
+		prev = set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	}
+	RECT wr{};
+	struct d3d_scanout_rect win = {}, maj = {}, head = {};
+	const bool have = GetWindowRect(hwnd, &wr) && monitor_rect(win_mon, &maj) && monitor_rect(head_monitor, &head);
+	if (set_ctx != nullptr && prev != nullptr) {
+		set_ctx(prev);
+	}
+	if (!have) {
+		return win_mon;
+	}
+	win = {(int32_t)wr.left, (int32_t)wr.top, (int32_t)wr.right, (int32_t)wr.bottom};
+	return d3d_scanout_home_majority_wins(&win, &maj, &head) ? win_mon : head_monitor;
+}
 
-	DXGI_ADAPTER_DESC1 desc{};
-
-	LUID path_luid{};
-	if (scanout_luid_from_display_config(mi.szDevice, &path_luid)) {
-		ret = adapter_by_luid(factory.get(), path_luid, &desc);
-		if (ret != nullptr) {
-			U_LOG_IFL_I(log_level,
-			            "scanout: display path '%ls' is driven by adapter '%ls' (LUID %08lx:%08lx).",
-			            mi.szDevice, desc.Description, (unsigned long)desc.AdapterLuid.HighPart,
-			            (unsigned long)desc.AdapterLuid.LowPart);
-			return ret;
+wil::com_ptr<IDXGIAdapter>
+getScanoutAdapterForWindow(HWND hwnd,
+                           int32_t panel_screen_left,
+                           int32_t panel_screen_top,
+                           uint32_t panel_pixel_width,
+                           uint32_t panel_pixel_height,
+                           bool follow_window,
+                           u_logging_level log_level,
+                           bool *out_window_screen)
+{
+	if (out_window_screen != nullptr) {
+		*out_window_screen = false;
+	}
+	if (follow_window && hwnd != nullptr) {
+		HMONITOR head = head_panel_monitor(panel_screen_left, panel_screen_top, panel_pixel_width,
+		                                   panel_pixel_height);
+		HMONITOR home = windowHomeMonitor(hwnd, head);
+		if (home != nullptr && home != head) {
+			wil::com_ptr<IDXGIAdapter> a = getScanoutAdapterForMonitor(home, log_level);
+			if (a != nullptr) {
+				if (out_window_screen != nullptr) {
+					*out_window_screen = true;
+				}
+				return a;
+			}
 		}
-		U_LOG_IFL_I(log_level,
-		            "scanout: display path '%ls' names LUID %08lx:%08lx, which no DXGI hardware adapter "
-		            "reports — falling back to the output walk.",
-		            mi.szDevice, (unsigned long)path_luid.HighPart, (unsigned long)path_luid.LowPart);
-	} else {
-		U_LOG_IFL_I(log_level, "scanout: no active display path for '%ls' — falling back to the output walk.",
-		            mi.szDevice);
 	}
+	// The head panel, by exactly the call every session made before #3118.
+	return getScanoutAdapter(panel_screen_left, panel_screen_top, panel_pixel_width, panel_pixel_height,
+	                         log_level);
+}
 
-	ret = adapter_owning_monitor(factory.get(), panel_monitor, &desc);
-	if (ret != nullptr) {
-		U_LOG_IFL_I(log_level, "scanout: monitor '%ls' is enumerated as an output of adapter '%ls'.",
-		            mi.szDevice, desc.Description);
-		return ret;
+uint64_t
+adapterPackedLuid(IDXGIAdapter *adapter)
+{
+	DXGI_ADAPTER_DESC desc{};
+	if (adapter == nullptr || FAILED(adapter->GetDesc(&desc))) {
+		return 0;
 	}
-
-	U_LOG_IFL_I(log_level, "scanout: no hardware adapter claims the panel's monitor.");
-	return ret;
+	return ((uint64_t)(uint32_t)desc.AdapterLuid.HighPart << 32) | (uint64_t)(uint32_t)desc.AdapterLuid.LowPart;
 }
 
 } // namespace xrt::auxiliary::d3d

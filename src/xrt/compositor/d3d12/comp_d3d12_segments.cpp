@@ -119,6 +119,14 @@ struct comp_d3d12_segments
 	bool mode_3d;
 	uint32_t mode_index;
 
+	//! #3118: the segment of @ref table holding the window's vblank grid
+	//! (comp_segments_grid_segment), UINT32_MAX = none; set by every update.
+	uint32_t grid_k;
+	//! #3118: the per-screen timing WARN was written (once per manager).
+	bool timing_logged;
+	//! #3118: the grid's screen at the last log (0 = none), for change-only INFO.
+	uint64_t timing_grid_screen;
+
 	/*!
 	 * ADR-047 Amendment 10: the view size follows the window's screen — the
 	 * covered screens after the dwell, each screen's own table, and the
@@ -349,6 +357,7 @@ comp_d3d12_segments_create(void *d3d12_device, void *d3d12_queue)
 		return nullptr;
 	}
 	segs->device = static_cast<ID3D12Device *>(d3d12_device);
+	segs->grid_k = UINT32_MAX; // #3118: no table yet, no grid screen
 	segs->queue = static_cast<ID3D12CommandQueue *>(d3d12_queue);
 
 	D3D12_DESCRIPTOR_HEAP_DESC hd = {};
@@ -798,6 +807,7 @@ comp_d3d12_segments_update(struct comp_d3d12_segments *segs,
 	}
 
 	comp_segments_compute(window_desktop, canvas, segs->screens, segs->screen_count, &segs->table);
+	segs->grid_k = comp_segments_grid_segment(&segs->table, window_desktop->w, window_desktop->h); // #3118
 	// #2247: advance each screen's lens dead band (the hand-off's dwell).
 	(void)comp_segments_cover_dwell_update(&segs->cover, &segs->table, segs->screens, segs->screen_count,
 	                                       os_monotonic_get_ns());
@@ -850,6 +860,40 @@ comp_d3d12_segments_update(struct comp_d3d12_segments *segs,
 	}
 	segs->logged_split = split;
 	return split;
+}
+
+/*
+ * #3118: say, once per manager, what each woven segment DP is told, and at
+ * INFO whenever the grid's screen changes (a drag across a seam). Never per
+ * frame.
+ */
+static void
+seg_log_timing(struct comp_d3d12_segments *segs, const struct comp_d3d12_segments_frame *f, const bool *weave)
+{
+	if (!f->weave_timing.valid) {
+		return;
+	}
+	const struct comp_segment_table *t = &segs->table;
+	bool any_segment_dp = false;
+	for (uint32_t k = 0; k < t->count; k++) {
+		any_segment_dp = any_segment_dp || (weave[k] && !t->seg[k].is_primary);
+	}
+	if (!any_segment_dp) {
+		return;
+	}
+	const uint64_t grid_screen = segs->grid_k < t->count ? t->seg[segs->grid_k].screen_id : 0;
+	if (segs->timing_logged && grid_screen == segs->timing_grid_screen) {
+		return;
+	}
+	char buf[1024];
+	comp_segments_timing_format(t, segs->grid_k, weave, nullptr, buf, sizeof(buf));
+	if (!segs->timing_logged) {
+		segs->timing_logged = true;
+		U_LOG_W("segments (D3D12): per-screen DPs receive the runtime's weave timing (#3118) -%s", buf);
+	} else {
+		U_LOG_I("segments (D3D12): the window's vblank grid moved (#3118) -%s", buf);
+	}
+	segs->timing_grid_screen = grid_screen;
 }
 
 extern "C" bool
@@ -973,6 +1017,7 @@ comp_d3d12_segments_record(struct comp_d3d12_segments *segs, const struct comp_d
 	 * buffer re-bound and viewport + scissor = the segment.
 	 */
 	ID3D12DescriptorHeap *heaps[] = {segs->srv_heap};
+	seg_log_timing(segs, f, weave);
 	bool any_woven = false;
 	for (uint32_t pass = 0; pass < 2; pass++) {
 		for (uint32_t k = 0; k < t->count; k++) {
@@ -1015,6 +1060,15 @@ comp_d3d12_segments_record(struct comp_d3d12_segments *segs, const struct comp_d
 				if (g->screen_1to1 != COMP_SEG_1TO1_NO) {
 					xrt_display_processor_d3d12_set_present_origin(dp, g->present_origin_x,
 					                                               g->present_origin_y);
+				}
+				// #3118: the chain's residual + forward horizon on the
+				// grid's screen only, 0 on the others.
+				if (f->weave_timing.valid) {
+					const struct comp_segments_weave_timing tm =
+					    comp_segments_weave_timing_for(&f->weave_timing, k == segs->grid_k, 0);
+					xrt_display_processor_d3d12_set_frame_timing(dp, tm.measured_weave_ns,
+					                                             tm.display_period_ns);
+					xrt_display_processor_d3d12_set_predicted_scanout(dp, tm.predicted_scanout_ns);
 				}
 			}
 			const uint64_t srv = write_srv(segs, (uint32_t)screen_of[k], st->crop.texture);

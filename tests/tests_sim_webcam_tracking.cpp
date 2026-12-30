@@ -13,6 +13,8 @@
  *  - the one-euro filter: first sample passes, constant input is a fixed
  *    point, a step is approached monotonically, a larger beta follows faster,
  *    a stale timestamp changes nothing;
+ *  - the smoothing of a measured pair: midpoint and separation apart, depth
+ *    heavier than x and y, by capture time, reset by a new run;
  *  - the timeout + MANAGED blend: tracking up to 300 ms after the last face,
  *    then not; collapse to the nominal viewer; revival from it; the edge
  *    count the per-screen status publishes;
@@ -247,6 +249,132 @@ TEST_CASE("webcam smoothing: one-euro filter", "[sim_webcam]")
 	const float ys = sim_one_euro_filter(&slow, 1.0f, 0.0f, 1.0f, 0.1f, dt);
 	const float yf = sim_one_euro_filter(&fast, 1.0f, 5.0f, 1.0f, 0.1f, dt);
 	CHECK(yf > ys);
+}
+
+//! Uniform in [-1, 1], the same on every platform.
+static float
+jitter(uint32_t &state)
+{
+	state = state * 1664525u + 1013904223u;
+	return (float)(state >> 8) / 8388608.0f - 1.0f;
+}
+
+TEST_CASE("webcam smoothing: midpoint and separation apart, depth heavier", "[sim_webcam]")
+{
+	sim_webcam_config cfg;
+	sim_webcam_config_defaults(&cfg);
+	CHECK(cfg.euro_depth_min_cutoff_hz < cfg.euro_min_cutoff_hz);
+
+	auto mid = [](const xrt_vec3 e[2]) {
+		return xrt_vec3{(e[0].x + e[1].x) / 2, (e[0].y + e[1].y) / 2, (e[0].z + e[1].z) / 2};
+	};
+
+	SECTION("the same step on every axis: x and y follow alike, z later, the separation not at all")
+	{
+		sim_webcam_track_state s;
+		sim_webcam_track_reset(&s);
+		const xrt_vec3 a[2] = {{-0.0315f, 0.f, 0.6f}, {0.0315f, 0.f, 0.6f}};
+		const xrt_vec3 b[2] = {{-0.0315f + 0.03f, 0.03f, 0.63f}, {0.0315f + 0.03f, 0.03f, 0.63f}};
+		uint64_t t = 1000 * kMs;
+		sim_webcam_track_update(&s, &cfg, true, a, t);
+		float px = 0.f, pz = 0.f;
+		for (int i = 0; i < 30; i++) {
+			t += 33 * kMs;
+			sim_webcam_track_update(&s, &cfg, true, b, t);
+			const xrt_vec3 m = mid(s.eyes);
+			const float x = m.x, z = m.z - 0.6f;
+			CHECK(m.y == Approx(x).margin(1e-6));
+			CHECK(z < x);
+			CHECK(x >= px); // monotonic, no overshoot
+			CHECK(z >= pz);
+			CHECK(x <= 0.03f + 1e-6f);
+			CHECK(s.eyes[1].x - s.eyes[0].x == Approx(0.063f).margin(1e-6));
+			CHECK(s.eyes[1].y - s.eyes[0].y == Approx(0.0f).margin(1e-6));
+			CHECK(s.eyes[1].z - s.eyes[0].z == Approx(0.0f).margin(1e-6));
+			px = x;
+			pz = z;
+		}
+		CHECK(pz > 0.8f * 0.03f); // later, not lost
+	}
+
+	SECTION("a noisy pair at rest: depth and separation come out calmer than eye by eye")
+	{
+		sim_webcam_track_state s;
+		sim_webcam_track_reset(&s);
+		sim_one_euro eye[2][3];
+		for (auto &e : eye) {
+			for (auto &f : e) {
+				sim_one_euro_reset(&f);
+			}
+		}
+		uint32_t rng = 1;
+		double z_new = 0, z_old = 0, s_new = 0, s_old = 0;
+		uint64_t t = 1000 * kMs;
+		for (int i = 0; i < 900; i++) {
+			t += (uint64_t)(33 + (i % 3)) * kMs;
+			const float dz = 0.02f * jitter(rng); // the pair's depth is ONE measurement
+			xrt_vec3 e[2] = {{-0.0315f, 0.f, 0.6f + dz}, {0.0315f, 0.f, 0.6f + dz}};
+			for (auto &v : e) {
+				v.x += 0.002f * jitter(rng);
+				v.y += 0.002f * jitter(rng);
+			}
+			sim_webcam_track_update(&s, &cfg, true, e, t);
+			float o[2][3];
+			for (int k = 0; k < 2; k++) {
+				const float in[3] = {e[k].x, e[k].y, e[k].z};
+				for (int c = 0; c < 3; c++) {
+					o[k][c] = sim_one_euro_filter(&eye[k][c], 1.0f, 1.5f, 1.0f, in[c], t);
+				}
+			}
+			if (i < 60) {
+				continue;
+			}
+			z_new += std::pow(mid(s.eyes).z - 0.6f, 2);
+			z_old += std::pow((o[0][2] + o[1][2]) / 2 - 0.6f, 2);
+			for (int c = 0; c < 2; c++) {
+				const float want = c == 0 ? 0.063f : 0.0f;
+				const float now = c == 0 ? s.eyes[1].x - s.eyes[0].x : s.eyes[1].y - s.eyes[0].y;
+				s_new += std::pow(now - want, 2);
+				s_old += std::pow(o[1][c] - o[0][c] - want, 2);
+			}
+		}
+		CHECK(std::sqrt(z_new) < 0.85 * std::sqrt(z_old));
+		CHECK(std::sqrt(s_new) < 0.85 * std::sqrt(s_old));
+	}
+
+	SECTION("dt is the capture time: a dropped frame catches up")
+	{
+		// The same path sampled every 33 ms and with every other frame missing
+		// ends up in nearly the same place; filtering per call would lag by half.
+		auto run = [&](int stride) {
+			sim_webcam_track_state s;
+			sim_webcam_track_reset(&s);
+			for (int i = 0; i <= 60; i += stride) {
+				const float x = 0.1f * (float)i / 60.0f, z = 0.6f + x;
+				const xrt_vec3 e[2] = {{x - 0.0315f, 0.f, z}, {x + 0.0315f, 0.f, z}};
+				sim_webcam_track_update(&s, &cfg, true, e, 1000 * kMs + (uint64_t)i * 33 * kMs);
+			}
+			return mid(s.eyes);
+		};
+		const xrt_vec3 every = run(1), half = run(2);
+		CHECK(half.x == Approx(every.x).margin(0.002));
+		CHECK(half.z == Approx(every.z).margin(0.002));
+	}
+
+	SECTION("a new run starts from its own first measurement")
+	{
+		sim_webcam_track_state s;
+		sim_webcam_track_reset(&s);
+		const xrt_vec3 a[2] = {{-0.03f, 0.f, 0.6f}, {0.03f, 0.f, 0.6f}};
+		const xrt_vec3 b[2] = {{0.1f, 0.05f, 0.9f}, {0.15f, 0.08f, 0.9f}};
+		sim_webcam_track_update(&s, &cfg, true, a, 1000 * kMs);
+		sim_webcam_track_update(&s, &cfg, true, b, 1000 * kMs + cfg.timeout_ns + 1);
+		for (int i = 0; i < 2; i++) {
+			CHECK(s.eyes[i].x == Approx(b[i].x).margin(1e-6));
+			CHECK(s.eyes[i].y == Approx(b[i].y).margin(1e-6));
+			CHECK(s.eyes[i].z == Approx(b[i].z).margin(1e-6));
+		}
+	}
 }
 
 TEST_CASE("webcam tracking: 300 ms timeout, MANAGED collapse + revival, edges", "[sim_webcam]")

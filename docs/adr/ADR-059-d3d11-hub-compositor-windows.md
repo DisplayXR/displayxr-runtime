@@ -23,8 +23,10 @@ flipped per API, each behind the acceptance gates below:
   on it wherever the split engages. The VK tier does not read `DXR_HUB`; its kill switch is the
   split's, `DXR_WEAVE_ON_SCANOUT=0`. On a single adapter its ingress is DIRECT by default since
   #2563 (runtime v2.66.1); `DXR_HUB_INGRESS=xbridge` forces the staged bridge.
-- **OpenGL:** an opt-in shim (P3, PR #2366), exactly `DXR_HUB=1` on every topology; otherwise
-  `hub placement: hub=0 reason=not_requested`.
+- **OpenGL:** the P3 shim (PR #2366) follows the D3D11 tier's policy: the default on a cross-adapter
+  box and on a single adapter, `DXR_HUB=0` the kill switch (`reason=disabled_by_env`). Until this
+  flip it was opt-in, exactly `DXR_HUB=1` (`reason=not_requested` otherwise). The GL hub validation
+  (hybrid-laptop measurement and eye check, one-GPU run) is owed before a release ships it.
 - **Texture-class sessions:** the client-presents strategy (Amendment 3, PR #2380), only with
   `DXR_HUB=1` (`reason=shared_texture_session` for every texture session it does not take).
 
@@ -257,7 +259,8 @@ See #2317 for the checklist. Status per phase:
   through the hub, PR #2335; P2c the hub as the one implementation, PR #2345 and Amendment 2):
   planes through the hub, DIRECT ingress for every shim, one late-weave gate/repaint/presenter/
   placement/mask/capture, colour at the boundary.
-- **P3 — landed** (PR #2366): the GL shim, opt-in (`DXR_HUB=1`).
+- **P3 — landed** (PR #2366): the GL shim, opt-in (`DXR_HUB=1`); since flipped to the D3D11 tier's
+  default.
 - **P4 — partial:** Unity engine repeats ran for the D3D12 flip (#2375); the Unreal check is
   deferred (see the table below).
 - **P5 — in progress:** the hybrid defaults flipped for D3D11 (PR #2363) and D3D12 (#2375,
@@ -292,8 +295,8 @@ report. Track the unblocked defaults here:
 | single-dGPU desktop run (#2371, accepted 2026-11-02) | D3D12 reroute DIRECT ingress on one adapter | #2523 (v2.62.0) |
 | | VK deposit DIRECT ingress on one adapter | #2563 (v2.66.1) |
 | | D3D11 hub on one adapter (`same_adapter_needs_opt_in` off) | Amendment 4 |
-| GL hub validation (open) | GL hub default (today exactly `DXR_HUB=1`) | — |
-| #2337 (GPU-wait the in-flight slot) | cross-adapter DIRECT-equivalent freshness | — |
+| GL hub validation | GL hub default | hardware run on two adapters (by eye) and on one adapter (logs) |
+| #2337 (pick the slot after the weave wait) | cross-adapter DIRECT-equivalent freshness | Amendment 5 (bounded wait for late copies: hardware run open) |
 
 ## Amendment 1 (2026-10-24) — bridge ingress is one frame stale; direct ingress is a frame fresher
 
@@ -424,6 +427,91 @@ staged against 6 % DIRECT — the cost was there, just absorbed. Turning the spl
 switch, a refusal, a texture-class session) is visible in the log instead of only on a GPU counter.
 `scripts/measure_hub_ingress.ps1` measures fps plus the app's GPU 3D and COPY engine load per
 environment arm, with the route lines from the log; use it for any change to these defaults.
+
+## Amendment 5 (2026-12-27) — the bridge slot is picked after the weave wait, when that is steady (#2337)
+
+**Cause, corrected.** Amendment 1 blamed the CPU completion check. The check is only half of it: the
+hub ran it right after the submit and *then* waited up to most of a refresh for its weave moment, so a
+copy that landed during the wait was not looked at. The D3D11 tier's own split has always picked after
+that wait.
+
+**Decision.** `comp_hub_d3d11_weave_and_present` keeps its pick before the wait, which decides whether
+the frame presents at all, and looks again after the wait. It swaps to the newest landed slot of the
+same layout generation if that is newer. The check stays non-blocking, and everything that belongs to a
+slot is read from the final one: SRV, content box and residual crop, tile clip, predicted display time,
+segment partition, plane recipe with its backdrop / Local2D / mask planes, the lazy-transparency probe
+and a capture. The lazy present chain is the exception: it is chosen before the wait, because a rebuild
+after it would drop the acquired back buffer and the frame-latency token and spend the slack. It is
+therefore chosen for every slot the second look can end on (all are submitted by then): the opaque chain
+only if none of them composites a 2D plane that needs the composed one. A repaint keeps the retained slot. GPU-waiting the in-flight slot, the experiment
+Amendment 1 proposed, is not done: a late copy would then delay the present.
+
+**The judder guard** (`util/comp_late_pick.h`). A copy that sometimes misses the end of the wait would
+show one frame twice and skip the next. The late pick therefore engages after 30 consecutive frames
+whose own copy had landed by the end of the wait. An *isolated* miss, one after 600 or more hits, is
+tolerated: that frame repeats, the next one is skipped, and the late pick stays engaged. Any other miss
+disengages it, when that frame is repeated anyway, and it then needs 120 hits in a row, doubled up to
+960 while it keeps failing.
+
+**Transitions are not judged.** A frame whose layout generation, content box or egress ring differs from
+the frame before it, a frame within 500 ms of a resize of the present target, a pre-wait pick taken in
+flight, and the 30 frames after a changed frame say nothing about the steady cost of a copy. The guard
+pauses over them and resumes in the state it had. A pause ends after 300 frames, so an app that changes
+size all the time is still guarded.
+
+**A short wait for a late copy** (`util/comp_copy_wait.h`). Neither staying engaged nor falling back is
+good for an app whose copies miss now and then: with independent misses at 60 Hz, staying engaged costs one
+repeat and one skip per miss (70 pairs a minute at 2 %), and the guard trades those for a steady one-frame
+age. Measured, the copies that miss do so by a hair: in a D3D12 engine app 13 of 16 landed less than 1 ms after
+the end of the wait, with more than 8 ms left before the vblank each time. So when the frame's own copy is
+missing, the hub waits for it and counts it as a hit if it lands.
+
+- *Budget:* the smallest of `DXR_HUB_PICK_WAIT_US` (default 2000, 0 = no wait) and the slack minus a margin.
+  The slack comes from the vblank grid and the measured CPU cost from weave start to the return of the
+  present. It leaves out the weave's GPU time after that return, which is not measured; the margin stands in
+  for it with a quarter of a refresh, at least 2 ms. Slack unknown or not above the margin: no wait.
+- *Brake on expired waits:* after one, the next 16 frames do not wait, doubled up to 960 until a wait pays.
+- *Brake on frame rate:* an app that holds the refresh rate (mean weave interval within 6 % of a refresh)
+  has idle time that absorbs the wait. Any other app may wait for at most 1 % of the elapsed time, saved up
+  to 8 ms.
+- *Brake on missed vblanks:* the margin is an estimate, so each app frame's flip is checked against the
+  vblank it was on course for before the wait. Frames that waited are held against the recent late rate of
+  those that did not, each at the rate of its own time. Over the last 64 waits (at least 16), late flips
+  beyond the expected number by 6 and by four standard deviations stop the waiting for 600 frames, doubled
+  up to 9600 while it recurs. Frames around a resize are no baseline.
+- *Lock:* the wait runs under the compositor lock, right after the weave wait, which holds the same lock
+  for up to 100 ms. The back buffer is acquired and the segment plan made by then, and both are valid only
+  while no resize, re-home or repaint can run. Anything else that takes the lock is held up by at most the
+  wait: `xrWaitFrame` / `xrBeginFrame` of an app that calls them from a second thread, a repaint tick (it
+  then finds a fresh frame), a screen change. A resize and a capture run on the frame path itself.
+
+**Apps below the refresh rate.** The hit criterion stays "this frame's own copy": submit, wait and weave run
+in one `xrEndFrame` under the compositor lock, so each app frame has exactly one weave and the sequence of
+frames shown is as even as the picks, at any rate. What does not hold there is the timing:
+- the on-course vblank assumes the learned queue offset fits. While it is still being learned (about 1000
+  frames), or with a queue depth that changes, frames flip later than computed without having slipped;
+- the slack then underrates the time left when a present is queued ahead, which is safe, and overrates it
+  when the weave's GPU work is slow, which is not;
+- the weave wait has little idle time left, so a wait for the copy can lengthen the app's frame.
+
+Hence the relative vblank brake, and the frame-rate brake, which does not depend on the estimate at all: 48
+frames a second become at worst 47.5. An app whose copies always take longer than a frame never gets a hit
+and stays on the pick before the wait, as before this amendment.
+
+**Scope.** Cross-adapter bridges of the hub only. DIRECT ingress and a same-adapter staged bridge are
+unchanged. Not changed either: the D3D12 tier's own split, which also picks before its wait (it is the
+hub's fallback), and the D3D11 service, which paces *before* it submits, so there is no wait between its
+submit and its pick to move the pick past. `DXR_HUB_PICK_AFTER_WAIT=0` is the kill switch.
+
+**Measured** (hybrid PC, 60 Hz panel, with the first version of the guard: no transition rule, every miss
+disengages). D p50: a Vulkan app 16.7 → 0.0 ms, with 2450 of 2615 frames woven fresh and the present rate
+unchanged at about 58/s; the D3D11 cube 0.0 ms, 2117 of 2146 fresh. A D3D12 engine app through the hybrid
+reroute wove only 715 of 1689 fresh (p50 14.9 ms), and a viewer resized every 3 s only 188 of 2079 (p50
+16.6 ms). With the transition rule the resized viewer wove 1740 of 2094 fresh (p50 0.1 ms) and the D3D12 app
+477 of 1506 (p50 16.0 ms). With the wait, whose first vblank
+brake was an absolute count and tripped wrongly, that app wove 953 of 1679 fresh (p50 1.5 ms) against 311 of
+1434 (18.0 ms) with `DXR_HUB_PICK_WAIT_US=0`; its takes vary a lot, so this is no figure for the gain. All 40
+rescues took under 1 ms. **The relative brake and the frame-rate brake have not run on hardware yet.**
 
 ## References
 

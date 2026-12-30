@@ -135,11 +135,11 @@ implicit_release_image(struct oxr_logger *log, struct oxr_swapchain *sc, const X
 		return oxr_error(log, XR_ERROR_CALL_ORDER_INVALID, "No swapchain images waited on");
 	}
 
-	// Need to do a automatic transition here.
+	// Need to do a automatic transition here. Its result goes to the release,
+	// which has to run either way.
 	xret = xrt_swapchain_barrier_image(xsc, XRT_BARRIER_TO_COMP, index);
-	OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_barrier_image);
 
-	CHECK_OXR_RET(oxr_swapchain_common_release(log, sc));
+	CHECK_OXR_RET(oxr_swapchain_common_release(log, sc, xret));
 
 	return oxr_session_success_result(sc->sess);
 }
@@ -236,11 +236,13 @@ oxr_swapchain_common_wait(struct oxr_logger *log, struct oxr_swapchain *sc, XrDu
 		return XR_TIMEOUT_EXPIRED;
 	}
 
+	// Before the pop: after a failed wait the image is still acquired, and the
+	// app may wait on it again.
+	OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_wait_image);
+
 	if (u_index_fifo_pop(&sc->acquired.fifo, &index) != 0) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "u_index_fifo_pop: failed!");
 	}
-
-	OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_wait_image);
 
 	// The app can only wait on one image.
 	sc->inflight.yes = true;
@@ -250,8 +252,29 @@ oxr_swapchain_common_wait(struct oxr_logger *log, struct oxr_swapchain *sc, XrDu
 	return XR_SUCCESS;
 }
 
+void
+oxr_swapchain_common_rollback_acquire(struct oxr_swapchain *sc, uint32_t index)
+{
+	// Take the image out of the fifo and keep the order of the others.
+	struct u_index_fifo kept = XRT_STRUCT_INIT;
+	uint32_t other = 0;
+	while (u_index_fifo_pop(&sc->acquired.fifo, &other) == 0) {
+		if (other != index) {
+			u_index_fifo_push(&kept, other);
+		}
+	}
+	sc->acquired.fifo = kept;
+	sc->acquired.num--;
+	sc->images[index].state = OXR_IMAGE_STATE_READY;
+
+	// Best effort: the caller reports the failure that got us here. A backend
+	// that counts the image as never waited may refuse.
+	xrt_result_t xret = xrt_swapchain_release_image(sc->swapchain, index);
+	(void)xret;
+}
+
 XrResult
-oxr_swapchain_common_release(struct oxr_logger *log, struct oxr_swapchain *sc)
+oxr_swapchain_common_release(struct oxr_logger *log, struct oxr_swapchain *sc, xrt_result_t barrier_xret)
 {
 	struct xrt_swapchain *xsc = (struct xrt_swapchain *)sc->swapchain;
 
@@ -266,15 +289,21 @@ oxr_swapchain_common_release(struct oxr_logger *log, struct oxr_swapchain *sc)
 	sc->inflight.index = -1;
 
 	xrt_result_t xret = xrt_swapchain_release_image(xsc, index);
-	OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_release_image);
 
-	// Only decerement here.
+	// The app has given the image back whatever happened below us. Keeping it
+	// counted as acquired would leak it: once every image has, each acquire
+	// fails for the rest of the swapchain's life (#3152).
 	sc->acquired.num--;
+	sc->images[index].state = OXR_IMAGE_STATE_READY;
+
+	// But a failed release is not new content: `released` stays, so xrEndFrame
+	// never composites this image.
+	OXR_CHECK_XRET(log, sc->sess, barrier_xret, xrt_swapchain_barrier_image);
+	OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_release_image);
 
 	// Overwrite the old released image, with new.
 	sc->released.yes = true;
 	sc->released.index = index;
-	sc->images[index].state = OXR_IMAGE_STATE_READY;
 
 	return XR_SUCCESS;
 }
@@ -343,6 +372,9 @@ oxr_swapchain_common_create(struct oxr_logger *log,
 	if (xret == XRT_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED) {
 		return oxr_error(log, XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED,
 		                 "Specified swapchain format is not supported");
+	}
+	if (xret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {
+		return oxr_session_device_lost(log, sess);
 	}
 	if (xret != XRT_SUCCESS) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to create swapchain");

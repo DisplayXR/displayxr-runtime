@@ -621,6 +621,10 @@ add_subdirectory(src)
 if(BUILD_TESTING)
 	include(CTest)
 	add_subdirectory(tests)
+	if(APPLE)
+		# Developer tool, never installed (tools/tracking_rig/README.md).
+		add_subdirectory(tools/tracking_rig/mirror_capture)
+	endif()
 endif()
 
 # DisplayXR Windows installer

@@ -1,0 +1,160 @@
+// Copyright 2026, The DisplayXR Project
+// SPDX-License-Identifier: BSL-1.0
+//
+// Stereo rectification of one plane of a side-by-side image, bit-identical to
+// the CPU's coarse-grid path (u_stereo_rectify.c: grid_row_nodes + grid_sample):
+// the source position is interpolated from a grid of exact 16.16 positions, then
+// the source is sampled bilinearly with 8-bit fractions, all in 32-bit integers.
+//
+// One invocation writes one 32-bit word: 4 luma samples, or 2 CbCr pairs. A lane
+// is one output byte. No 8-bit storage, no 64-bit integers.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Interleaved 8-bit channels per sample: 1 (Y) or 2 (CbCr).
+layout(constant_id = 0) const uint CH = 1;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Nodes { ivec2 node[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Valid { uint valid_bits[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform Push
+{
+	uint words;        // 32-bit words per row, source and destination
+	uint rows;         // rows of this plane
+	uint plane_off;    // first word of this plane, source and destination
+	uint eye_w;        // samples per eye
+	uint node_off;     // first grid node of this plane
+	uint gw;           // grid nodes per row, per eye
+	uint gh;           // grid rows per eye
+	uint shift;        // log2(grid step)
+	uint valid_off;    // first word of this plane's validity bits
+	uint valid_stride; // words per row of validity bits
+	uint all_valid;    // 1 = every sample is valid: do not read them
+} p;
+
+// Bytes o (0..11) of three consecutive words.
+uvec4
+pick(uvec3 w, uvec4 o)
+{
+	uvec4 i = o >> 2;
+	uvec4 v = mix(uvec4(w.x), uvec4(w.y), equal(i, uvec4(1)));
+	v = mix(v, uvec4(w.z), equal(i, uvec4(2)));
+	return (v >> ((o & 3u) << 3)) & 255u;
+}
+
+uint
+load_byte(uint row, uint b)
+{
+	return (src[p.plane_off + row * p.words + (b >> 2)] >> ((b & 3u) << 3)) & 255u;
+}
+
+void
+main()
+{
+	uvec2 g = gl_GlobalInvocationID.xy;
+	if (g.x >= p.words || g.y >= p.rows) {
+		return;
+	}
+	const uint N = 4u / CH; // samples per word
+	uint x0 = g.x * N;
+	uint out_at = p.plane_off + g.y * p.words + g.x;
+
+	// Which sample, and which channel of it, each lane is.
+	uvec4 lane_s = CH == 1u ? uvec4(0, 1, 2, 3) : uvec4(0, 0, 1, 1);
+	uvec4 lane_c = CH == 1u ? uvec4(0) : uvec4(0, 1, 0, 1);
+
+	uvec4 ok = uvec4(1);
+	if (p.all_valid == 0u) {
+		// x0 is a multiple of N and N divides 32: the samples share a word.
+		uint bits = valid_bits[p.valid_off + g.y * p.valid_stride + (x0 >> 5)] >> (x0 & 31u);
+		ok = (uvec4(bits) >> lane_s) & 1u;
+		if (ok == uvec4(0)) {
+			dst[out_at] = CH == 2u ? 0x80808080u : 0u;
+			return;
+		}
+	}
+
+	// The eye's width is a multiple of N: a word never straddles the eyes.
+	uint e = x0 >= p.eye_w ? 1u : 0u;
+	uint eye_x0 = e * p.eye_w;
+	uint xl = x0 - eye_x0;
+
+	// The grid cell, interpolated in y, then stepped in x (as the CPU does).
+	uint mask = (1u << p.shift) - 1u;
+	int ty = int(g.y & mask);
+	int sh = int(p.shift);
+	uint n0 = p.node_off + (e * p.gh + (g.y >> p.shift)) * p.gw + (xl >> p.shift);
+	ivec2 a0 = node[n0], b0 = node[n0 + 1u];
+	ivec2 a1 = node[n0 + p.gw], b1 = node[n0 + p.gw + 1u];
+	ivec2 a = a0 + (((a1 - a0) * ty) >> sh);
+	ivec2 b = b0 + (((b1 - b0) * ty) >> sh);
+	ivec2 st = (b - a) >> sh;
+	ivec4 i = ivec4(uvec4(xl & mask) + lane_s);
+
+	// Both taps stay inside the eye: column w - 2 with fraction 255 at the far edge.
+	int xmax = int((p.eye_w - 1u) << 16) - 129;
+	int ymax = int((p.rows - 1u) << 16) - 129;
+	uvec4 qx = uvec4(clamp(ivec4(a.x) + i * st.x, ivec4(0), ivec4(xmax)) + 128) >> 8;
+	uvec4 qy = uvec4(clamp(ivec4(a.y) + i * st.y, ivec4(0), ivec4(ymax)) + 128) >> 8;
+	uvec4 wx = qx & 255u, wy = qy & 255u;
+	uvec4 row = qy >> 8;
+	uvec4 bl = (uvec4(eye_x0) + (qx >> 8)) * CH + lane_c; // left tap's byte in its row
+
+	// The four lanes' taps nearly always lie in at most 3 words of 2 or 3
+	// consecutive rows: load those once. Else every tap on its own.
+	uint r_lo = min(min(row.x, row.y), min(row.z, row.w));
+	uint r_hi = max(max(row.x, row.y), max(row.z, row.w));
+	uint b_lo = min(min(bl.x, bl.y), min(bl.z, bl.w));
+	uint b_hi = max(max(bl.x, bl.y), max(bl.z, bl.w)) + CH;
+	uint w_lo = b_lo >> 2, w_n = (b_hi >> 2) - w_lo;
+	uvec4 tl, tr, dl, dr;
+	if (w_n <= 2u && r_hi - r_lo <= 1u) {
+		uint at = p.plane_off + r_lo * p.words + w_lo;
+		uvec3 r0 = uvec3(src[at], 0u, 0u), r1 = uvec3(src[at + p.words], 0u, 0u);
+		if (w_n >= 1u) {
+			r0.y = src[at + 1u];
+			r1.y = src[at + p.words + 1u];
+		}
+		if (w_n == 2u) {
+			r0.z = src[at + 2u];
+			r1.z = src[at + p.words + 2u];
+		}
+		uvec4 o = bl - (w_lo << 2);
+		tl = pick(r0, o);
+		tr = pick(r0, o + CH);
+		dl = pick(r1, o);
+		dr = pick(r1, o + CH);
+		if (r_hi != r_lo) {
+			// Lanes one row further down take rows 1 / 2 instead of 0 / 1.
+			uint at2 = at + 2u * p.words;
+			uvec3 r2 = uvec3(src[at2], 0u, 0u);
+			if (w_n >= 1u) {
+				r2.y = src[at2 + 1u];
+			}
+			if (w_n == 2u) {
+				r2.z = src[at2 + 2u];
+			}
+			bvec4 down = notEqual(row, uvec4(r_lo));
+			tl = mix(tl, dl, down);
+			tr = mix(tr, dr, down);
+			dl = mix(dl, pick(r2, o), down);
+			dr = mix(dr, pick(r2, o + CH), down);
+		}
+	} else {
+		for (int k = 0; k < 4; k++) {
+			tl[k] = load_byte(row[k], bl[k]);
+			tr[k] = load_byte(row[k], bl[k] + CH);
+			dl[k] = load_byte(row[k] + 1u, bl[k]);
+			dr[k] = load_byte(row[k] + 1u, bl[k] + CH);
+		}
+	}
+
+	uvec4 top = tl * (256u - wx) + tr * wx;
+	uvec4 bot = dl * (256u - wx) + dr * wx;
+	uvec4 v = (top * (256u - wy) + bot * wy + 32768u) >> 16;
+	v = mix(v, uvec4(CH == 2u ? 128u : 0u), equal(ok, uvec4(0)));
+	dst[out_at] = v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
+}

@@ -51,6 +51,10 @@
  * sync_file ON THE GPU, then checked against that frame's parity.
  * --no-release-wait skips that wait: the negative control, which must FAIL.
  * --linear forces LINEAR inputs.
+ * --hw2d-at=N / --hw3d-at=N request the 2D / 3D hardware state at frame N of
+ * the long run (run several copies to test that one window's 2D request leaves
+ * the lens on for the others). "timing:" lines report window creation time and
+ * the submit turnaround.
  *
  * --span2d (#1654 on the service path): the off-panel part of the window must
  * come back FLAT 2D (one view of the input, in register with the window), the
@@ -66,6 +70,25 @@
  * (screen-absolute, one rect partly outside the window to exercise the clip);
  * both composed; the latch cleared (all woven again); and a v6 N-view submit
  * whose flat half comes back as the centre view.
+ *
+ * --windows (XR_DXR_weave spec v27, ADR-067: several weave windows of one
+ * session): two XrWeaveWindowDXR of different sizes are woven in turn with
+ * opposite patterns that flip every round, and each must come back in its own
+ * output, by size and by pixels. Then the rules: a bind and a submit that name
+ * no window are refused, a submit of no rect reports FLAT_EMPTY, the window
+ * after XR_WEAVE_MAX_WINDOWS_DXR is refused, a destroyed window's handle is
+ * dead while the other window keeps weaving. Run the SERVICE with
+ * DXR_WEAVE_MULTI_WINDOW=1; its log names the window that writes the screen's
+ * 3D-area mask ("writes the screen's 3D-area mask").
+ *
+ * --windows-locate[=SECONDS] (spec v27: the session that locates need not be
+ * the one that weaves): the same two window objects, by the same handles, are
+ * created and never submitted; the probe locates views for each of them for
+ * SECONDS (default 6). Run it FIRST and a `--windows` copy while it runs: the
+ * service log must then say, for this client's windows, "the viewer for its
+ * locates is read from another session's window" while the other copy weaves
+ * and "answered by its own session again" after it left. The probe itself only
+ * checks that every locate succeeds and keeps its window's frame.
  *
  * --lift (XR_DXR_lift §6, ADR-053 P5 step C; the twin of the macOS probe's
  * --lift): after the stage-A checks above, rect A holds a 2D frame (left half
@@ -191,8 +214,28 @@ static const XrRect2Di kRectB = {{700, 400}, {400, 200}};
 static const XrRect2Di kOverlayBar = {{200, 30}, {800, 40}};
 // A fake on-screen origin for the bound window (fed to the DP phase slot).
 static XrOffset2Di kWinOrigin = {64, 48}; // --bind-origin=X,Y overrides it
+// --hw2d-at=N / --hw3d-at=N: call xrRequestDisplayModeDXR(2D / 3D) before frame N of the
+// long run. With several probe copies this is the per-window lens-vote test: one copy asks
+// for 2D while the others still want 3D, and the lens must stay on (#3059 R0).
+static int g_hw2d_at = -1;
+static int g_hw3d_at = -1;
+
+//! Wall clock in milliseconds (CLOCK_REALTIME), so lines from several probe copies line up.
+static double
+probe_now_ms(void)
+{
+	struct timespec ts;
+	timespec_get(&ts, TIME_UTC);
+	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
 // --bind-logical=LX,LY,SCALE: chain an XrWeaveWindowLogicalOriginDXR (v12) on the first bind.
 static bool g_bind_logical = false;
+// Exact pixel checks (a rect's centre is one view's colour) hold only for the
+// reference display processor, sim-display. A real interlacing weave mixes the
+// subpixels of every view into each output pixel, so on any other display the
+// colour checks are skipped with a log line (the dumps are still written).
+static bool g_exact_pixels = true;
 static XrOffset2Di g_bind_logical_origin = {0, 0};
 static float g_bind_logical_scale = 0.0f;
 // --move-to=X,Y,LX,LY,SCALE (repeatable, up to 4; #2218 item 6): re-bind the window
@@ -2349,6 +2392,645 @@ run_cursor(Vk &vk,
 	return ok;
 }
 
+/*
+ *
+ * --windows (XR_DXR_weave v27, ADR-067): several weave windows of one session.
+ *
+ */
+
+//! One window object of the --windows leg.
+struct ProbeWindow
+{
+	XrWeaveWindowDXR handle = XR_NULL_HANDLE;
+	uint32_t w = 0, h = 0;
+	XrRect2Di rect = {};
+	Image input[2]; //!< [0] weaves red in the rect, [1] cyan
+	Image output;
+	int outputs_received = 0;
+};
+
+//! Submit window @p pw with input @p which; reads the state, imports a new
+//! output.
+static bool
+windows_submit(Vk &vk,
+               XrSession session,
+               PFN_xrWeaveSubmitDXR pfn_submit,
+               ProbeWindow &pw,
+               int which,
+               uint32_t rect_count,
+               XrWeaveWindowStateDXR *out_state)
+{
+	XrWeaveWindowSelectDXR select = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+	select.window = pw.handle;
+	XrWeaveSubmitRectsDXR batch = {(XrStructureType)XR_TYPE_WEAVE_SUBMIT_RECTS_DXR};
+	batch.next = &select;
+	batch.rectCount = rect_count;
+	batch.rects = &pw.rect;
+	XrWeaveSubmitInfoDXR submit = {(XrStructureType)XR_TYPE_WEAVE_SUBMIT_INFO_DXR};
+	submit.next = &batch;
+	submit.firstChunk = XR_TRUE;
+	submit.inputTexture = (void *)(intptr_t)pw.input[which].fd;
+	XrWeaveOutputWindowStateDXR state = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_WINDOW_STATE_DXR};
+	XrWeaveOutputDXR out = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_DXR};
+	out.next = &state;
+	XrResult r = pfn_submit(session, &submit, &out);
+	if (XR_FAILED(r)) {
+		LOG("FAIL: xrWeaveSubmitDXR for a window -> %d", (int)r);
+		return false;
+	}
+	*out_state = state.state;
+	if (state.state != XR_WEAVE_WINDOW_STATE_WOVEN_DXR) {
+		if (out.weavedTexture != nullptr || out.width != 0 || out.height != 0) {
+			LOG("FAIL: a submit that did not weave handed back an output");
+			return false;
+		}
+		return true;
+	}
+	if (out.width != pw.w || out.height != pw.h) {
+		LOG("FAIL: woven %ux%u for a %ux%u window (another window's output?)", out.width, out.height, pw.w,
+		    pw.h);
+		return false;
+	}
+	if (out.weavedTexture != nullptr) {
+		if (pw.output.image != VK_NULL_HANDLE) {
+			destroy_image(vk, pw.output);
+		}
+		if (!import_output_image(vk, (int)(intptr_t)out.weavedTexture, out.width, out.height, pw.output)) {
+			LOG("FAIL: import of a window's woven output");
+			return false;
+		}
+		pw.outputs_received++;
+	}
+	return true;
+}
+
+//! Is the centre of the window's rect red (else cyan) in its OWN output?
+static bool
+windows_check(Vk &vk, ProbeWindow &pw, bool want_red, const char *what, const std::string &dump)
+{
+	std::vector<uint8_t> px;
+	if (pw.output.image == VK_NULL_HANDLE || !readback(vk, pw.output, px)) {
+		LOG("FAIL: %s: no output to read back", what);
+		return false;
+	}
+	if (!dump.empty()) {
+		dump_ppm(px, pw.w, pw.h, dump);
+	}
+	if (!g_exact_pixels) {
+		LOG("%s: colour check skipped (the display processor is not sim-display)", what);
+		return true;
+	}
+	uint8_t r, g, b, a;
+	sample(px, pw.w, pw.rect.offset.x + pw.rect.extent.width / 2, pw.rect.offset.y + pw.rect.extent.height / 2, &r,
+	       &g, &b, &a);
+	const bool ok = want_red ? (r > 150 && g < 80 && b < 80) : (r < 80 && g > 150 && b > 150);
+	LOG("%s: rect centre = (%u,%u,%u) want %s -> %s", what, r, g, b, want_red ? "red" : "cyan",
+	    ok ? "OK" : "WRONG");
+	return ok;
+}
+
+/*!
+ * Two window objects of different sizes, woven in turn with opposite patterns:
+ * each must come back in its OWN output (size and pixels), whatever the other
+ * one was last given. Then the rules: a call that names no window is refused, a
+ * submit of no rect reports FLAT_EMPTY, the ninth window is refused, a
+ * destroyed window's handle is dead. Run the SERVICE with
+ * DXR_WEAVE_MULTI_WINDOW=1.
+ */
+static bool
+run_windows(Vk &vk,
+            XrInstance instance,
+            XrSession session,
+            PFN_xrWeaveBindWindow2DXR pfn_bind2,
+            PFN_xrWeaveSubmitDXR pfn_submit,
+            int frames,
+            const std::string &dump_dir)
+{
+	PFN_xrCreateWeaveWindowDXR pfn_create = nullptr;
+	PFN_xrDestroyWeaveWindowDXR pfn_destroy = nullptr;
+	xrGetInstanceProcAddr(instance, "xrCreateWeaveWindowDXR", (PFN_xrVoidFunction *)&pfn_create);
+	xrGetInstanceProcAddr(instance, "xrDestroyWeaveWindowDXR", (PFN_xrVoidFunction *)&pfn_destroy);
+	if (pfn_create == nullptr || pfn_destroy == nullptr) {
+		LOG("FAIL: xrCreateWeaveWindowDXR / xrDestroyWeaveWindowDXR did not "
+		    "resolve (runtime before spec v27)");
+		return false;
+	}
+
+	ProbeWindow win[2];
+	win[0].w = kWinW;
+	win[0].h = kWinH;
+	win[0].rect = kRectA;
+	win[1].w = 800;
+	win[1].h = 600;
+	win[1].rect = {{200, 150}, {400, 300}};
+	const XrOffset2Di origin[2] = {kWinOrigin, {kWinOrigin.x + 300, kWinOrigin.y + 200}};
+	bool pass = true;
+
+	for (int i = 0; i < 2; i++) {
+		XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+		geom.windowOriginOnScreen = origin[i];
+		geom.clientSize = {(int32_t)win[i].w, (int32_t)win[i].h};
+		geom.displayId = -1;
+		XrWeaveWindowCreateInfoDXR ci = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR};
+		ci.next = &geom;
+		// On Wayland this integer is the token the app put on its window.
+		ci.windowHandle = (void *)(uintptr_t)(0x11 + i);
+		XrResult r = pfn_create(session, &ci, &win[i].handle);
+		if (XR_FAILED(r)) {
+			LOG("FAIL: xrCreateWeaveWindowDXR #%d -> %d%s", i, (int)r,
+			    r == XR_ERROR_FEATURE_UNSUPPORTED ? " (start the service with DXR_WEAVE_MULTI_WINDOW=1)"
+			                                      : "");
+			return false;
+		}
+		for (int p = 0; p < 2; p++) {
+			std::vector<uint8_t> px((size_t)win[i].w * win[i].h * 4);
+			for (uint32_t y = 0; y < win[i].h; y++) {
+				for (uint32_t x = 0; x < win[i].w; x++) {
+					put_px(px, win[i].w, (int)x, (int)y, 32, 32, 32);
+				}
+			}
+			fill_sbs_rect(px, win[i].w, win[i].rect, p == 0 ? 0xFF : 0x00, p == 0 ? 0x00 : 0xFF);
+			if (!create_exported_image(vk, win[i].w, win[i].h, win[i].input[p]) ||
+			    !upload_and_release(vk, win[i].input[p], px)) {
+				LOG("FAIL: input image setup for window %d", i);
+				return false;
+			}
+		}
+	}
+	LOG("windows: created 2 window objects (%ux%u and %ux%u)", win[0].w, win[0].h, win[1].w, win[1].h);
+
+	// A session with window objects has no implicit window: a bind and a submit
+	// that name none are refused.
+	{
+		XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+		geom.windowOriginOnScreen = kWinOrigin;
+		geom.clientSize = {(int32_t)kWinW, (int32_t)kWinH};
+		geom.displayId = -1;
+		XrWeaveBindWindowInfoDXR bind = {(XrStructureType)XR_TYPE_WEAVE_BIND_WINDOW_INFO_DXR};
+		bind.next = &geom;
+		bind.windowHandle = (void *)(uintptr_t)0x1;
+		XrResult r = pfn_bind2(session, &bind);
+		LOG("windows: a bind without a window -> %d (%s)", (int)r, XR_FAILED(r) ? "refused, OK" : "ACCEPTED");
+		pass = pass && XR_FAILED(r);
+
+		XrWeaveSubmitRectsDXR batch = {(XrStructureType)XR_TYPE_WEAVE_SUBMIT_RECTS_DXR};
+		batch.rectCount = 1;
+		batch.rects = &win[0].rect;
+		XrWeaveSubmitInfoDXR submit = {(XrStructureType)XR_TYPE_WEAVE_SUBMIT_INFO_DXR};
+		submit.next = &batch;
+		submit.firstChunk = XR_TRUE;
+		submit.inputTexture = (void *)(intptr_t)win[0].input[0].fd;
+		XrWeaveOutputDXR out = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_DXR};
+		r = pfn_submit(session, &submit, &out);
+		LOG("windows: a submit without a window -> %d (%s)", (int)r, XR_FAILED(r) ? "refused, OK" : "ACCEPTED");
+		pass = pass && XR_FAILED(r);
+	}
+
+	// A window's display processor is created off the submit path: until it is
+	// ready a submit answers FLAT_NOT_READY at once (and hands back no output).
+	// Wait for both, at most 10 s.
+	{
+		int not_ready[2] = {0, 0};
+		bool woven[2] = {false, false};
+		for (int tries = 0; tries < 1000 && !(woven[0] && woven[1]); tries++) {
+			for (int i = 0; i < 2; i++) {
+				XrWeaveWindowStateDXR st = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+				if (woven[i]) {
+					continue;
+				}
+				if (!windows_submit(vk, session, pfn_submit, win[i], 0, 1, &st)) {
+					return false;
+				}
+				if (st == XR_WEAVE_WINDOW_STATE_WOVEN_DXR) {
+					woven[i] = true;
+				} else if (st == XR_WEAVE_WINDOW_STATE_FLAT_NOT_READY_DXR) {
+					not_ready[i]++;
+				} else {
+					LOG("FAIL: window %d: state %d while its engine comes up, want "
+					    "FLAT_NOT_READY or WOVEN",
+					    i, (int)st);
+					return false;
+				}
+			}
+			if (!(woven[0] && woven[1])) {
+				usleep(10 * 1000);
+			}
+		}
+		LOG("windows: both woven after %d / %d submits answered FLAT_NOT_READY "
+		    "(0 = the engine was up before the first submit, or "
+		    "DXR_WEAVE_WINDOW_ASYNC_DP=0)",
+		    not_ready[0], not_ready[1]);
+		if (!(woven[0] && woven[1])) {
+			LOG("FAIL: a window was still FLAT_NOT_READY after 10 s");
+			return false;
+		}
+	}
+
+	// In turn, with opposite patterns that flip every round: window 0 weaves
+	// red when window 1 weaves cyan, and the next round the other way.
+	if (frames > 60) {
+		frames = 60;
+	}
+	for (int frame = 0; frame < frames && pass; frame++) {
+		const int which0 = frame & 1;
+		const int which1 = 1 - which0;
+		XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR, s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		if (!windows_submit(vk, session, pfn_submit, win[0], which0, 1, &s0) ||
+		    !windows_submit(vk, session, pfn_submit, win[1], which1, 1, &s1)) {
+			return false;
+		}
+		if (s0 != XR_WEAVE_WINDOW_STATE_WOVEN_DXR || s1 != XR_WEAVE_WINDOW_STATE_WOVEN_DXR) {
+			LOG("FAIL: frame %d: window states %d / %d, want WOVEN", frame, (int)s0, (int)s1);
+			return false;
+		}
+		// Every round at first, then a sample: both outputs AFTER both submits,
+		// so one window's weave landing in the other's output shows. Not the
+		// first round: the first weave of a fresh engine comes back as one view
+		// on this setup, for the implicit window too (run with --frames=1).
+		if ((frame >= 1 && frame < 5) || frame == frames - 1) {
+			char what[64];
+			snprintf(what, sizeof(what), "frame %d window 0", frame);
+			pass =
+			    windows_check(vk, win[0], which0 == 0, what,
+			                  frame == 1 ? dump_dir + "/weave_probe_linux_window0.ppm" : std::string()) &&
+			    pass;
+			snprintf(what, sizeof(what), "frame %d window 1", frame);
+			pass =
+			    windows_check(vk, win[1], which1 == 0, what,
+			                  frame == 1 ? dump_dir + "/weave_probe_linux_window1.ppm" : std::string()) &&
+			    pass;
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		if (win[i].outputs_received != 1) {
+			LOG("FAIL: window %d was handed %d outputs, want exactly 1 (its own, "
+			    "once)",
+			    i, win[i].outputs_received);
+			pass = false;
+		}
+	}
+
+	// A submit of no rect: the window declares no 3D area.
+	{
+		XrWeaveWindowStateDXR s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		const bool ok = windows_submit(vk, session, pfn_submit, win[1], 0, 0, &s) &&
+		                s == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR;
+		LOG("windows: a submit of no rect -> state %d (%s)", (int)s, ok ? "FLAT_EMPTY, OK" : "WRONG");
+		pass = pass && ok;
+		// ... and it weaves again afterwards, window 0 untouched meanwhile.
+		XrWeaveWindowStateDXR s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		pass = windows_submit(vk, session, pfn_submit, win[1], 0, 1, &s1) &&
+		       s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+		       windows_check(vk, win[1], true, "after empty, window 1", "") && pass;
+	}
+
+	// A window wholly off the screen the engine weaves on (a second monitor):
+	// FLAT_NO_SCREEN, no output; back on the screen it weaves again. A window
+	// object's geometry is given with a bind that selects it.
+	{
+		auto place = [&](XrOffset2Di at) {
+			XrWeaveWindowSelectDXR select = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+			select.window = win[1].handle;
+			XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+			geom.next = &select;
+			geom.windowOriginOnScreen = at;
+			geom.clientSize = {(int32_t)win[1].w, (int32_t)win[1].h};
+			geom.displayId = -1;
+			XrWeaveBindWindowInfoDXR bind = {(XrStructureType)XR_TYPE_WEAVE_BIND_WINDOW_INFO_DXR};
+			bind.next = &geom;
+			bind.windowHandle = (void *)(uintptr_t)0x12;
+			return pfn_bind2(session, &bind);
+		};
+		XrResult r = place({100000, 100000});
+		XrWeaveWindowStateDXR s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		bool ok = XR_SUCCEEDED(r) && windows_submit(vk, session, pfn_submit, win[1], 0, 1, &s) &&
+		          s == XR_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN_DXR;
+		LOG("windows: window 1 moved off the screen (bind %d) -> state %d (%s)", (int)r, (int)s,
+		    ok ? "FLAT_NO_SCREEN, OK" : "WRONG");
+		pass = pass && ok;
+		// ... window 0 is untouched by it ...
+		XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		pass = windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+		       s0 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+		       windows_check(vk, win[0], true, "window 1 off screen, window 0", "") && pass;
+		// ... and window 1 weaves again where it was.
+		r = place(origin[1]);
+		s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		ok = XR_SUCCEEDED(r) && windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s) &&
+		     s == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+		     windows_check(vk, win[1], false, "back on the screen, window 1", "");
+		LOG("windows: window 1 back on the screen (bind %d) -> state %d (%s)", (int)r, (int)s,
+		    ok ? "WOVEN, OK" : "WRONG");
+		pass = pass && ok;
+	}
+
+	// Views per window (ADR-067 section 6.4): a locate that selects a window is
+	// framed for THAT window's rect, whichever window was submitted last.
+	{
+		XrReferenceSpaceCreateInfo rsci = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+		rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+		rsci.poseInReferenceSpace.orientation.w = 1.0f;
+		XrSpace local = XR_NULL_HANDLE;
+		bool ok = XR_SUCCEEDED(xrCreateReferenceSpace(session, &rsci, &local));
+		XrFovf fov[2] = {};
+		for (int i = 0; ok && i < 2; i++) {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			XrWeaveWindowSelectDXR select = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+			select.window = win[i].handle;
+			XrViewLocateInfo vli = {XR_TYPE_VIEW_LOCATE_INFO};
+			vli.next = &select;
+			vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+			vli.displayTime = (XrTime)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+			vli.space = local;
+			XrViewDisplayRawDXR raw = {(XrStructureType)XR_TYPE_VIEW_DISPLAY_RAW_DXR};
+			XrViewState vs = {XR_TYPE_VIEW_STATE};
+			vs.next = &raw;
+			XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+			uint32_t n = 0;
+			XrResult r = xrLocateViews(session, &vli, &vs, 2, &n, views);
+			// The raw block is filled only with XR_DXR_view_rig; without it the
+			// field of view still tells the windows apart.
+			const bool have_raw = raw.canvasRectPx.extent.width != 0;
+			const bool px_ok = !have_raw || (raw.canvasRectPx.extent.width == (int32_t)win[i].w &&
+			                                 raw.canvasRectPx.extent.height == (int32_t)win[i].h);
+			ok = XR_SUCCEEDED(r) && n == 2 && px_ok;
+			fov[i] = views[0].fov;
+			LOG("windows: locate for window %d -> %d, canvas %dx%d px%s, left view "
+			    "fov L=%.2f R=%.2f U=%.2f D=%.2f deg (%s)",
+			    i, (int)r, raw.canvasRectPx.extent.width, raw.canvasRectPx.extent.height,
+			    have_raw ? "" : " (no raw block)", (double)views[0].fov.angleLeft * 57.2958,
+			    (double)views[0].fov.angleRight * 57.2958, (double)views[0].fov.angleUp * 57.2958,
+			    (double)views[0].fov.angleDown * 57.2958, ok ? "its own rect, OK" : "WRONG");
+		}
+		if (ok) {
+			const bool differ = fov[0].angleLeft != fov[1].angleLeft ||
+			                    fov[0].angleRight != fov[1].angleRight || fov[0].angleUp != fov[1].angleUp;
+			LOG("windows: the two windows' views %s", differ ? "differ, OK" : "are the SAME (WRONG)");
+			ok = differ;
+		}
+		if (local != XR_NULL_HANDLE) {
+			xrDestroySpace(local);
+		}
+		pass = pass && ok;
+	}
+
+	// The hardware 2D/3D event: once per SESSION, not per window. With no 3D
+	// area left on the screen (both windows empty) the session is told 2D once;
+	// with both weaving again, 3D once. (No other weaving client may run.)
+	{
+		auto drain = [&](int *last_3d) {
+			int n = 0;
+			for (;;) {
+				XrEventDataBuffer ev = {XR_TYPE_EVENT_DATA_BUFFER};
+				if (xrPollEvent(instance, &ev) != XR_SUCCESS) {
+					break;
+				}
+				if (ev.type == XR_TYPE_EVENT_DATA_HARDWARE_DISPLAY_STATE_CHANGED_DXR) {
+					n++;
+					*last_3d =
+					    ((const XrEventDataHardwareDisplayStateChangedDXR *)&ev)->hardwareDisplay3D
+					        ? 1
+					        : 0;
+				}
+			}
+			return n;
+		};
+		// A real display processor reports what the panel does a few times a
+		// second, so the event comes some time after the submits. Keep both
+		// windows submitting (pattern w0/w1, rect_count) and polling for up to
+		// 2 s until an event for want_3d arrives, then 0.5 s more: no second
+		// event may follow. Returns the number of hardware-state events seen.
+		auto wait_event = [&](int want_3d, int w0, int w1, int *last_3d) {
+			const uint32_t rects = want_3d ? 1u : 0u;
+			int n = 0;
+			struct timespec t0, ts;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			long settle_ms = -1;
+			for (;;) {
+				XrWeaveWindowStateDXR st;
+				(void)windows_submit(vk, session, pfn_submit, win[0], w0, rects, &st);
+				(void)windows_submit(vk, session, pfn_submit, win[1], w1, rects, &st);
+				n += drain(last_3d);
+				clock_gettime(CLOCK_MONOTONIC, &ts);
+				const long ms = (ts.tv_sec - t0.tv_sec) * 1000 + (ts.tv_nsec - t0.tv_nsec) / 1000000;
+				if (settle_ms < 0 && n > 0 && *last_3d == want_3d) {
+					settle_ms = ms;
+					LOG("windows: hardware-state event (%s) after %ld ms", want_3d ? "3D" : "2D", ms);
+				}
+				if ((settle_ms >= 0 && ms - settle_ms >= 500) || (settle_ms < 0 && ms >= 2000)) {
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+			}
+			return n;
+		};
+		int last = -1;
+		(void)drain(&last); // whatever came before this leg
+		XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR, s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		bool ok = windows_submit(vk, session, pfn_submit, win[0], 0, 0, &s0) &&
+		          windows_submit(vk, session, pfn_submit, win[1], 0, 0, &s1) &&
+		          s0 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR && s1 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR;
+		last = -1;
+		int n = wait_event(0, 0, 0, &last);
+		ok = ok && n == 1 && last == 0;
+		LOG("windows: both windows empty -> %d hardware-state event(s), last %s "
+		    "(%s)",
+		    n, last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
+		    ok ? "one 2D event for the session, OK"
+		       : "WRONG; on a real display processor this needs the display processor to act on the mask "
+		         "content, an all-zero mask = no 3D area (plug-in PR pending)");
+		pass = pass && ok;
+		ok = windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+		     windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s1) &&
+		     windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+		     s0 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR && s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR;
+		last = -1;
+		n = wait_event(1, 0, 1, &last);
+		ok = ok && n == 1 && last == 1;
+		LOG("windows: both weaving again -> %d hardware-state event(s), last %s "
+		    "(%s)",
+		    n, last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
+		    ok ? "one 3D event for the session, OK" : "WRONG");
+		pass = pass && ok;
+	}
+
+	// The limit: XR_WEAVE_MAX_WINDOWS_DXR live windows, the next one is refused.
+	{
+		XrWeaveWindowDXR extra[XR_WEAVE_MAX_WINDOWS_DXR] = {};
+		uint32_t made = 0;
+		XrResult last = XR_SUCCESS;
+		for (uint32_t i = 0; i < XR_WEAVE_MAX_WINDOWS_DXR; i++) {
+			XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+			geom.windowOriginOnScreen = kWinOrigin;
+			geom.clientSize = {320, 240};
+			geom.displayId = -1;
+			XrWeaveWindowCreateInfoDXR ci = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR};
+			ci.next = &geom;
+			ci.windowHandle = (void *)(uintptr_t)(0x20 + i);
+			last = pfn_create(session, &ci, &extra[made]);
+			if (XR_FAILED(last)) {
+				break;
+			}
+			made++;
+		}
+		const bool ok = made == XR_WEAVE_MAX_WINDOWS_DXR - 2 && last == XR_ERROR_LIMIT_REACHED;
+		LOG("windows: %u more windows created, then %d (%s)", made, (int)last,
+		    ok ? "XR_ERROR_LIMIT_REACHED at the limit, OK" : "WRONG");
+		pass = pass && ok;
+		for (uint32_t i = 0; i < made; i++) {
+			pass = XR_SUCCEEDED(pfn_destroy(extra[i])) && pass;
+		}
+	}
+
+	// Destroy window 0: window 1 keeps weaving, window 0's handle is dead.
+	{
+		XrWeaveWindowDXR dead = win[0].handle;
+		pass = XR_SUCCEEDED(pfn_destroy(dead)) && pass;
+		XrWeaveWindowStateDXR s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+		pass = windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s) &&
+		       s == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+		       windows_check(vk, win[1], false, "after destroying window 0, window 1", "") && pass;
+		XrResult r = pfn_destroy(dead);
+		LOG("windows: destroying a destroyed window -> %d (%s)", (int)r,
+		    XR_FAILED(r) ? "refused, OK" : "ACCEPTED");
+		pass = pass && XR_FAILED(r);
+		pass = XR_SUCCEEDED(pfn_destroy(win[1].handle)) && pass;
+	}
+
+	for (auto &pw : win) {
+		for (auto &img : pw.input) {
+			destroy_image(vk, img);
+		}
+		if (pw.output.image != VK_NULL_HANDLE) {
+			destroy_image(vk, pw.output);
+		}
+	}
+	return pass;
+}
+
+/*!
+ * --windows-locate: a session that only LOCATES for its window objects. They
+ * carry the handles and geometry of run_windows' two, so a `--windows` copy
+ * running at the same time is "the session that weaves the same windows". A
+ * window object that is never submitted has no display processor; its views
+ * must follow the viewer of the session that weaves (the service log says
+ * whose display processor answered, once per change).
+ */
+static bool
+run_windows_locate(XrInstance instance, XrSession session, int seconds)
+{
+	PFN_xrCreateWeaveWindowDXR pfn_create = nullptr;
+	PFN_xrDestroyWeaveWindowDXR pfn_destroy = nullptr;
+	xrGetInstanceProcAddr(instance, "xrCreateWeaveWindowDXR", (PFN_xrVoidFunction *)&pfn_create);
+	xrGetInstanceProcAddr(instance, "xrDestroyWeaveWindowDXR", (PFN_xrVoidFunction *)&pfn_destroy);
+	if (pfn_create == nullptr || pfn_destroy == nullptr) {
+		LOG("FAIL: xrCreateWeaveWindowDXR / xrDestroyWeaveWindowDXR did not resolve (runtime before spec v27)");
+		return false;
+	}
+	const uint32_t size[2][2] = {{kWinW, kWinH}, {800, 600}};
+	const XrOffset2Di origin[2] = {kWinOrigin, {kWinOrigin.x + 300, kWinOrigin.y + 200}};
+	XrWeaveWindowDXR win[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+	for (int i = 0; i < 2; i++) {
+		XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+		geom.windowOriginOnScreen = origin[i];
+		geom.clientSize = {(int32_t)size[i][0], (int32_t)size[i][1]};
+		geom.displayId = -1;
+		XrWeaveWindowCreateInfoDXR ci = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR};
+		ci.next = &geom;
+		ci.windowHandle = (void *)(uintptr_t)(0x11 + i); // run_windows' handles
+		XrResult r = pfn_create(session, &ci, &win[i]);
+		if (XR_FAILED(r)) {
+			LOG("FAIL: xrCreateWeaveWindowDXR #%d -> %d%s", i, (int)r,
+			    r == XR_ERROR_FEATURE_UNSUPPORTED ? " (start the service with DXR_WEAVE_MULTI_WINDOW=1)"
+			                                      : "");
+			return false;
+		}
+	}
+	XrReferenceSpaceCreateInfo rsci = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+	rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+	rsci.poseInReferenceSpace.orientation.w = 1.0f;
+	XrSpace local = XR_NULL_HANDLE;
+	if (XR_FAILED(xrCreateReferenceSpace(session, &rsci, &local))) {
+		LOG("FAIL: xrCreateReferenceSpace");
+		return false;
+	}
+	LOG("windows-locate: 2 window objects created, never submitted; locating for %d s", seconds);
+
+	bool pass = true;
+	int locates = 0, failed = 0, wrong_canvas = 0;
+	XrFovf first[2] = {};
+	XrFovf last[2] = {};
+	long last_tick_s = -1;
+	struct timespec t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		if ((ts.tv_sec - t0.tv_sec) * 1000 + (ts.tv_nsec - t0.tv_nsec) / 1000000 >= (long)seconds * 1000) {
+			break;
+		}
+		for (int i = 0; i < 2; i++) {
+			XrWeaveWindowSelectDXR select = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+			select.window = win[i];
+			XrViewLocateInfo vli = {XR_TYPE_VIEW_LOCATE_INFO};
+			vli.next = &select;
+			vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+			vli.displayTime = (XrTime)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+			vli.space = local;
+			XrViewDisplayRawDXR raw = {(XrStructureType)XR_TYPE_VIEW_DISPLAY_RAW_DXR};
+			XrViewState vs = {XR_TYPE_VIEW_STATE};
+			vs.next = &raw;
+			XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+			uint32_t n = 0;
+			const XrResult r = xrLocateViews(session, &vli, &vs, 2, &n, views);
+			locates++;
+			if (XR_FAILED(r) || n != 2) {
+				if (failed++ == 0) {
+					LOG("windows-locate: locate for window %d -> %d (%u views)", i, (int)r, n);
+				}
+				continue;
+			}
+			// The raw block is filled only with XR_DXR_view_rig.
+			if (raw.canvasRectPx.extent.width != 0 &&
+			    (raw.canvasRectPx.extent.width != (int32_t)size[i][0] ||
+			     raw.canvasRectPx.extent.height != (int32_t)size[i][1])) {
+				wrong_canvas++;
+			}
+			if (locates <= 2) {
+				first[i] = views[0].fov;
+			}
+			last[i] = views[0].fov;
+			// Once a second, window 0's view: shows whether the views follow a
+			// moving viewer over the run, not only at its two ends.
+			const long el_ms = (ts.tv_sec - t0.tv_sec) * 1000 + (ts.tv_nsec - t0.tv_nsec) / 1000000;
+			if (i == 0 && el_ms / 1000 != last_tick_s) {
+				last_tick_s = el_ms / 1000;
+				LOG("windows-locate: t=%2lds window 0 left view fov L=%.2f R=%.2f deg", last_tick_s,
+				    (double)views[0].fov.angleLeft * 57.2958, (double)views[0].fov.angleRight * 57.2958);
+			}
+		}
+		usleep(5 * 1000);
+	}
+	for (int i = 0; i < 2; i++) {
+		LOG("windows-locate: window %d left view fov L=%.2f R=%.2f deg at the start, L=%.2f R=%.2f deg at the "
+		    "end",
+		    i, (double)first[i].angleLeft * 57.2958, (double)first[i].angleRight * 57.2958,
+		    (double)last[i].angleLeft * 57.2958, (double)last[i].angleRight * 57.2958);
+	}
+	const bool differ = last[0].angleLeft != last[1].angleLeft || last[0].angleRight != last[1].angleRight ||
+	                    last[0].angleUp != last[1].angleUp;
+	LOG("windows-locate: %d locates, %d failed, %d framed for another size; the two windows' views %s", locates,
+	    failed, wrong_canvas, differ ? "differ, OK" : "are the SAME (WRONG)");
+	pass = locates > 0 && failed == 0 && wrong_canvas == 0 && differ;
+	xrDestroySpace(local);
+	for (int i = 0; i < 2; i++) {
+		pass = XR_SUCCEEDED(pfn_destroy(win[i])) && pass;
+	}
+	return pass;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -2358,6 +3040,8 @@ main(int argc, char **argv)
 	long service_pid = 0;
 	bool dmabuf = false, release_wait = true, force_linear = false, span2d = false, flat_regions = false;
 	bool do_lift = false;           // --lift (XR_DXR_lift weave rects, ADR-053 P5 step C)
+	bool do_windows = false;        // --windows (XR_DXR_weave v27: several windows per session)
+	int windows_locate_s = 0;       // --windows-locate[=SECONDS]: locate for window objects, never submit
 	const char *lift_log = nullptr; // --service-log=PATH: grep its "lift rect: stream" lines
 	std::string dump_dir = "/tmp";
 	if (const char *t = getenv("TMPDIR")) {
@@ -2366,6 +3050,10 @@ main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--frames=", 9) == 0) {
 			frames = atoi(argv[i] + 9);
+		} else if (strncmp(argv[i], "--hw2d-at=", 10) == 0) {
+			g_hw2d_at = atoi(argv[i] + 10);
+		} else if (strncmp(argv[i], "--hw3d-at=", 10) == 0) {
+			g_hw3d_at = atoi(argv[i] + 10);
 		} else if (strncmp(argv[i], "--service-pid=", 14) == 0) {
 			service_pid = atol(argv[i] + 14);
 		} else if (strncmp(argv[i], "--dump-dir=", 11) == 0) {
@@ -2387,6 +3075,12 @@ main(int argc, char **argv)
 			cursor_dmabuf = true;
 		} else if (strcmp(argv[i], "--lift") == 0) {
 			do_lift = true;
+		} else if (strcmp(argv[i], "--windows") == 0) {
+			do_windows = true;
+		} else if (strcmp(argv[i], "--windows-locate") == 0) {
+			windows_locate_s = 6;
+		} else if (strncmp(argv[i], "--windows-locate=", 17) == 0 && atoi(argv[i] + 17) > 0) {
+			windows_locate_s = atoi(argv[i] + 17);
 		} else if (strncmp(argv[i], "--service-log=", 14) == 0) {
 			lift_log = argv[i] + 14;
 		} else if (strncmp(argv[i], "--bind-origin=", 14) == 0 &&
@@ -2407,10 +3101,10 @@ main(int argc, char **argv)
 		} else {
 			LOG("usage: %s [--frames=N] [--service-pid=PID] "
 			    "[--dump-dir=DIR] [--dmabuf [--no-release-wait] "
-			    "[--linear]] [--span2d] [--flat-regions] [--lift "
+			    "[--linear]] [--span2d] [--flat-regions] [--windows] [--windows-locate[=SECONDS]] [--lift "
 			    "[--service-log=PATH]] [--bind-origin=X,Y] "
 			    "[--bind-logical=LX,LY,SCALE] "
-			    "[--move-to=X,Y,LX,LY,SCALE]...",
+			    "[--move-to=X,Y,LX,LY,SCALE]... [--hw2d-at=N] [--hw3d-at=N]",
 			    argv[0]);
 			return 2;
 		}
@@ -2511,12 +3205,24 @@ main(int argc, char **argv)
 	ici.enabledExtensionCount = (uint32_t)enabled.size();
 	ici.enabledExtensionNames = enabled.data();
 	XrInstance instance = XR_NULL_HANDLE;
+	// Timing lines ("timing: ...") give window creation time: this stamp to the first woven frame.
+	LOG("timing: xrCreateInstance start %.3f ms", probe_now_ms());
 	XR_CHECK(xrCreateInstance(&ici, &instance));
 
 	XrSystemGetInfo sgi = {XR_TYPE_SYSTEM_GET_INFO};
 	sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
 	XrSystemId system_id = XR_NULL_SYSTEM_ID;
 	XR_CHECK(xrGetSystem(instance, &sgi, &system_id));
+	{
+		XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
+		if (XR_SUCCEEDED(xrGetSystemProperties(instance, system_id, &sp))) {
+			g_exact_pixels = strstr(sp.systemName, "Sim 3D Display") != nullptr;
+			LOG("system '%s': %s", sp.systemName,
+			    g_exact_pixels ? "sim-display, exact pixel checks on"
+			                   : "not sim-display, colour checks on woven pixels are skipped (a real weave "
+			                     "mixes the views in every pixel)");
+		}
+	}
 
 	PanelRect panel;
 	// Metres per panel pixel, the square pitch the runtime derives the weave
@@ -2707,6 +3413,33 @@ main(int argc, char **argv)
 		return 1;
 	}
 
+	if (windows_locate_s > 0) {
+		// Before any bind, as --windows: this session has window objects only.
+		const bool pass = run_windows_locate(instance, session, windows_locate_s);
+		xrDestroySession(session);
+		xrDestroyInstance(instance);
+		vkDestroyFence(vk.device, vk.fence, nullptr);
+		vkDestroyCommandPool(vk.device, vk.pool, nullptr);
+		vkDestroyDevice(vk.device, nullptr);
+		vkDestroyInstance(vk.instance, nullptr);
+		LOG("windows-locate: %s", pass ? "PASS" : "FAIL");
+		return pass ? 0 : 1;
+	}
+
+	if (do_windows) {
+		// Before any bind: a session weaves its implicit window or window
+		// objects, never both.
+		bool pass = run_windows(vk, instance, session, pfn_bind2, pfn_submit, frames, dump_dir);
+		xrDestroySession(session);
+		xrDestroyInstance(instance);
+		vkDestroyFence(vk.device, vk.fence, nullptr);
+		vkDestroyCommandPool(vk.device, vk.pool, nullptr);
+		vkDestroyDevice(vk.device, nullptr);
+		vkDestroyInstance(vk.instance, nullptr);
+		LOG("windows: %s", pass ? "PASS" : "FAIL");
+		return pass ? 0 : 1;
+	}
+
 	// Bind a fake window id (recorded only) + the geometry stage A needs.
 	XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
 	geom.windowOriginOnScreen = kWinOrigin;
@@ -2820,7 +3553,18 @@ main(int argc, char **argv)
 	uint64_t last_fv = 0;
 	int probe_fds_early = -1, svc_fds_early = -1;
 	bool pass = true;
+	double submit_sum_ms = 0.0, submit_max_ms = 0.0;
+	int submit_n = 0;
+	PFN_xrRequestDisplayModeDXR pfn_hwmode = nullptr;
+	xrGetInstanceProcAddr(instance, "xrRequestDisplayModeDXR", (PFN_xrVoidFunction *)&pfn_hwmode);
 	for (int frame = 0; frame < frames; frame++) {
+		if ((frame == g_hw2d_at || frame == g_hw3d_at) && pfn_hwmode != nullptr) {
+			const XrDisplayModeDXR m = frame == g_hw2d_at ? XR_DISPLAY_MODE_2D_DXR : XR_DISPLAY_MODE_3D_DXR;
+			const double t = probe_now_ms();
+			const XrResult hr = pfn_hwmode(session, m);
+			LOG("frame %d: xrRequestDisplayModeDXR(%s) -> %d at %.3f ms", frame,
+			    m == XR_DISPLAY_MODE_2D_DXR ? "2D" : "3D", (int)hr, t);
+		}
 		// Alternate the two inputs: a rotating pool must hit the cache, not re-import.
 		submit.inputTexture = (void *)(intptr_t)input[frame & 1].fd;
 		// --move-to: the window moves between frames, as a dragged window does.
@@ -2847,7 +3591,25 @@ main(int argc, char **argv)
 			    g_moves[m].origin.y, g_moves[m].logical.x, g_moves[m].logical.y, (double)g_moves[m].scale);
 		}
 		XrWeaveOutputDXR out = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_DXR};
+		const double submit_t0 = probe_now_ms();
 		XrResult r = pfn_submit(session, &submit, &out);
+		const double submit_ms = probe_now_ms() - submit_t0;
+		// The submit is synchronous (it returns the woven output), so its wall time is the
+		// service's weave turnaround for this window, GPU queueing included. One line per
+		// 2000 frames: average and worst.
+		if (frame == 0) {
+			LOG("timing: first woven frame at %.3f ms (submit %.2f ms)", submit_t0 + submit_ms, submit_ms);
+		} else {
+			submit_sum_ms += submit_ms;
+			submit_max_ms = submit_ms > submit_max_ms ? submit_ms : submit_max_ms;
+			submit_n++;
+		}
+		if (submit_n > 0 && (submit_n == 2000 || frame == frames - 1)) {
+			LOG("timing: submit avg %.3f ms, max %.2f ms over %d frames", submit_sum_ms / submit_n,
+			    submit_max_ms, submit_n);
+			submit_sum_ms = submit_max_ms = 0.0;
+			submit_n = 0;
+		}
 		if (XR_FAILED(r)) {
 			LOG("FAIL: xrWeaveSubmitDXR frame %d -> %d", frame, (int)r);
 			return 1;

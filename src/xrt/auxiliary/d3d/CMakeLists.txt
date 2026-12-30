@@ -12,6 +12,7 @@ add_library(
 	d3d_scanout_helpers.cpp
 	d3d_scanout_helpers.h
 	d3d_scanout_helpers.hpp
+	d3d_scanout_home.h
 	d3d_weave_placement.cpp
 	d3d_weave_placement.h
 	)

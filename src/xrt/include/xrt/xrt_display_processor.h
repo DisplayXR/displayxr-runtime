@@ -142,6 +142,11 @@ struct xrt_dp_background_preview
 	 * coordinates: (0,0) = canvas top-left, (1,1) = canvas bottom-right.
 	 * Normally 0,0,1,1 (the desktop region directly under the app canvas);
 	 * a DP that includes a margin says so here.
+	 *
+	 * A DP made with the app's window measures against that window's client
+	 * area, also while it weaves only a part of it (a window spanning
+	 * screens): a preview cut at its screen's edge covers less than 0,0,1,1.
+	 * A windowless DP measures against the canvas process_atlas() gave it.
 	 */
 	float canvas_u0, canvas_v0, canvas_u1, canvas_v1;
 	//! XRT_DP_BG_PREVIEW_* bits.
@@ -181,6 +186,26 @@ xrt_dp_background_preview_init(struct xrt_dp_background_preview *preview)
  * - Passed to the compositor at init time
  * - Compositor calls process_atlas() each frame
  * - Compositor calls xrt_display_processor_destroy() at shutdown
+ *
+ * Threads (every per-API variant of this interface, all platforms):
+ * - The runtime makes ONE call at a time into one display processor instance.
+ * - Successive calls into the same instance may come from DIFFERENT threads.
+ *   An instance may be created on one thread, weave on a second, be given a
+ *   display-mode request or a zone mask from a third between two weaves, and
+ *   be destroyed on a fourth. (The D3D11 service creates an instance on the
+ *   client's thread and releases it on its render thread; the desktop-Linux
+ *   service engine creates a window object's instance on a bring-up thread,
+ *   weaves on the client's connection thread, and brings an instance's zone
+ *   mask up to date from the thread of whichever client changed the screen.)
+ * - Calls into DIFFERENT instances may run at the same time, creation and
+ *   destruction of one included while another weaves. State an implementation
+ *   shares between its instances (a vendor SDK context, a lens, a tracker) is
+ *   the implementation's to guard.
+ * - An implementation whose backend has thread affinity (a context bound to
+ *   its creating thread, a vendor SDK that must be driven from one thread)
+ *   hands the work over internally. It must not rely on the caller's thread.
+ * Slots that document a narrower rule ("on the frame thread, before the next
+ * process_atlas") say WHEN a call is made, not WHICH OS thread makes it.
  *
  * @ingroup xrt_iface
  */
@@ -637,6 +662,33 @@ struct xrt_display_processor
 	 * (conformant) quantization of the wish. The runtime republishes every
 	 * frame while a mask is active; vendors coalesce per max_update_hz.
 	 *
+	 * A PER-SCREEN mask (several weave windows on one screen, XR_DXR_weave
+	 * v27 / ADR-067 §6.3: the union of the visible 3D areas of every window
+	 * on the screen, written by one instance per screen): the anchor is then
+	 * the SCREEN's rect in that screen's physical pixels, in the coordinate
+	 * space the caller uses for its window geometry, and the mask's pixel
+	 * space covers the whole screen (mask_width/height are the screen size
+	 * divided by the runtime's cell size, not a window size). On desktop
+	 * Linux that is the screen's top-left in the window-placement space the
+	 * present origin is derived from (@ref set_present_origin), with the
+	 * screen's device-pixel size; the service engine publishes on a content
+	 * change (a new @p seq), not every frame. While it writes the screen's
+	 * mask it publishes every generation, an ALL-ZERO one too: an all-zero
+	 * mask means "no 3D area on this screen" (every window declares nothing,
+	 * or none of its 3D areas can be seen), also for a screen that starts
+	 * with zero areas. What the panel then does is the display processor's
+	 * decision alone. It calls @ref clear_local_zone_mask only on an instance
+	 * that is no longer the screen's writer (after the new writer has the
+	 * mask) and at teardown. An instance cannot tell the two kinds of mask
+	 * apart by the call and does not need to: the mask says where on the
+	 * panel 3D is wished, whoever owns the pixels there.
+	 *
+	 * The DP may record and submit work that reads @p mask_view on the
+	 * runtime's queue (the bundle's main queue, under its queue lock) within
+	 * this call; the runtime keeps the image alive until that queue has
+	 * drained, but the DP must not use the view after the call returns
+	 * outside work already submitted.
+	 *
 	 * Optional — absent slot or NULL ⟹ not supported (see
 	 * @ref get_local_zone_caps). Appended per ADR-020.
 	 *
@@ -662,11 +714,19 @@ struct xrt_display_processor
 	                                uint64_t seq);
 
 	/*!
-	 * Withdraw this client's zone contribution (#224 Phase 0) — equivalent
-	 * to (and cheaper than) publishing an all-zero mask. Called when the
+	 * Withdraw this client's zone contribution (#224 Phase 0): this
+	 * instance no longer speaks for the panel, so the panel goes back to its
+	 * display mode as far as this instance is concerned. Called when the
 	 * active mask is destroyed or the session ends; the client's
 	 * contribution disappears from the vendor's union on the next
 	 * arbitration pass.
+	 *
+	 * NOT the same as an all-zero mask. An all-zero publish says "no 3D
+	 * area here" and is a declaration the display processor acts on; a
+	 * clear says "no declaration from me any more". The desktop-Linux weave
+	 * engine (XR_DXR_weave v27, ADR-067 §6.3) publishes an all-zero mask
+	 * when no 3D area is left on the screen, and clears only an instance
+	 * that stopped writing the screen's mask, and at teardown.
 	 *
 	 * Optional — absent slot or NULL ⟹ not supported. Appended per ADR-020.
 	 *

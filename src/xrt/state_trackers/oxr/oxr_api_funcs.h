@@ -1092,6 +1092,10 @@ oxr_xrWeaveBindWindow2DXR(XrSession session, const XrWeaveBindWindowInfoDXR *bin
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, XrWeaveOutputDXR *output);
 
+//! OpenXR API function @ep{xrWeaveGetInputFenceDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrWeaveGetInputFenceDXR(XrSession session, void **inputFence);
+
 //! OpenXR API function @ep{xrWeaveSnapWindowRectDXR}
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrWeaveSnapWindowRectDXR(XrSession session,
@@ -1115,6 +1119,25 @@ oxr_xrWeaveSetScreenFlatRegionsDXR(XrSession session, uint32_t rectCount, const 
 //! OpenXR API function @ep{xrWeaveExportIpcConnectionDXR}
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrWeaveExportIpcConnectionDXR(XrInstance instance, XrWeaveIpcConnectionDXR *connection);
+
+//! OpenXR API function @ep{xrCreateWeaveWindowDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrCreateWeaveWindowDXR(XrSession session, const XrWeaveWindowCreateInfoDXR *createInfo, XrWeaveWindowDXR *window);
+
+//! OpenXR API function @ep{xrDestroyWeaveWindowDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrDestroyWeaveWindowDXR(XrWeaveWindowDXR window);
+
+//! OpenXR API function @ep{xrWeaveWindowSnapRectDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrWeaveWindowSnapRectDXR(XrWeaveWindowDXR window,
+                             const XrRect2Di *originRect,
+                             const XrRect2Di *targetRect,
+                             XrRect2Di *snappedRect);
+
+//! OpenXR API function @ep{xrWeaveWindowSetScreenFlatRegionsDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrWeaveWindowSetScreenFlatRegionsDXR(XrWeaveWindowDXR window, uint32_t rectCount, const XrRect2Di *screenRects);
 #endif
 
 #ifdef OXR_HAVE_DXR_lift

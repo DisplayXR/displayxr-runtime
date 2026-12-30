@@ -89,6 +89,7 @@ TEST_CASE("cli_lever_catalog: the managed Tier 1 levers are listed (they get a R
 	CHECK_FALSE(u_setting_is_managed("DXR_COMMIT_PACE"));
 	// DXR_LATE_WEAVE became settable in Phase 2B (the first developer lever).
 	CHECK(u_setting_is_managed("DXR_LATE_WEAVE"));
+	CHECK(u_setting_is_managed("DXR_VIEWER_PREDICT_FIT"));
 	CHECK(cli_lever_find("DXR_LATE_WEAVE") != nullptr);
 }
 

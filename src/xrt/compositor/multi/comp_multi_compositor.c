@@ -164,6 +164,13 @@ DEBUG_GET_ONCE_LOG_OPTION(app_frame_lag_level, "XRT_APP_FRAME_LAG_LOG_AS_LEVEL",
 // before the service starts.
 DEBUG_GET_ONCE_BOOL_OPTION(multi_mode_wish_keep, "DXR_MULTI_MODE_WISH_KEEP", true)
 
+// A client's rendering-mode request is answered by the service: the hardware
+// follows the mode and the client hears XRT_SESSION_EVENT_RENDERING_MODE_CHANGE
+// (multi_compositor_client_request_rendering_mode). Kill switch, default on. 0
+// restores the old rule: the mode is recorded and the client is told nothing.
+// On Android: setprop debug.xrt.DXR_MULTI_MODE_REQUEST_EVENT 0
+DEBUG_GET_ONCE_BOOL_OPTION(multi_mode_request_event, "DXR_MULTI_MODE_REQUEST_EVENT", true)
+
 // Global bridge-relay flag: true when a headless+display_info session is
 // connected. Read by d3d11_service compositor to switch legacy sessions
 // to mode-native tile layout instead of compromise rescaling.
@@ -2269,9 +2276,9 @@ multi_compositor_get_predicted_eye_positions(struct multi_compositor *mc, struct
 	// path falls back to the nominal viewer and rig locates lose parallax while
 	// the weave itself visibly tracks the head. Same lock-free read trade as
 	// the weave-geometry metrics branch above.
-	if (mc->weave.dp != NULL) {
-		return EYES_PUBLISHED(mc->weave.dp,
-		                      xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, out_eye_pos));
+	if (MULTI_WEAVE(mc)->dp != NULL) {
+		return EYES_PUBLISHED(MULTI_WEAVE(mc)->dp, xrt_display_processor_get_predicted_eye_positions(
+		                                               MULTI_WEAVE(mc)->dp, out_eye_pos));
 	}
 #if defined(XRT_OS_MACOS) && defined(COMP_MULTI_WEAVE_HAVE_METAL)
 	// The macOS weave's Metal backend keeps its DP apart: `weave.dp` only ever
@@ -2324,8 +2331,8 @@ multi_compositor_get_eye_positions_at(struct multi_compositor *mc,
 		dp = mc->session_render.display_processor;
 	}
 #ifdef COMP_MULTI_HAVE_WEAVE
-	if (dp == NULL && mc->weave.dp != NULL) {
-		dp = mc->weave.dp;
+	if (dp == NULL && MULTI_WEAVE(mc)->dp != NULL) {
+		dp = MULTI_WEAVE(mc)->dp;
 	}
 #endif
 #ifdef COMP_MULTI_SHARED_SURFACE
@@ -2537,12 +2544,13 @@ multi_compositor_get_window_metrics(struct multi_compositor *mc, struct xrt_wind
 	// make. A torn read during a drag costs one frame of a stale rect, which the
 	// next locate corrects; taking the submit lock on the per-frame locate path
 	// would not.
-	if (mc->weave.have_geometry && mc->weave.win_w > 0 && mc->weave.win_h > 0 && mc->msc != NULL) {
+	if (MULTI_WEAVE(mc)->have_geometry && MULTI_WEAVE(mc)->win_w > 0 && MULTI_WEAVE(mc)->win_h > 0 &&
+	    mc->msc != NULL) {
 		const struct xrt_system_compositor_info *info = &mc->msc->base.info;
-		const int32_t win_x = mc->weave.win_x;
-		const int32_t win_y = mc->weave.win_y;
-		const uint32_t win_w = mc->weave.win_w;
-		const uint32_t win_h = mc->weave.win_h;
+		const int32_t win_x = MULTI_WEAVE(mc)->win_x;
+		const int32_t win_y = MULTI_WEAVE(mc)->win_y;
+		const uint32_t win_w = MULTI_WEAVE(mc)->win_w;
+		const uint32_t win_h = MULTI_WEAVE(mc)->win_h;
 
 		U_ZERO(out_metrics);
 
@@ -2615,8 +2623,8 @@ multi_compositor_get_window_metrics(struct multi_compositor *mc, struct xrt_wind
 		// Lifecycle only: one line the first time a weave session sources its
 		// metrics this way. The rect itself is re-published every frame, and
 		// comp_multi_weave_*::set_window_geometry already logs the changes.
-		if (!mc->weave.metrics_logged) {
-			mc->weave.metrics_logged = true;
+		if (!MULTI_WEAVE(mc)->metrics_logged) {
+			MULTI_WEAVE(mc)->metrics_logged = true;
 			U_LOG_W(
 			    "weave(#1116): window metrics from bound geometry %d,%d %ux%u "
 			    "(panel %ux%u, %.4fx%.4fm)",
@@ -2702,7 +2710,9 @@ multi_compositor_request_display_mode(struct multi_compositor *mc, bool enable_3
 	// is a weave client. Any other request is recorded below as the wish the
 	// shared surface converges on (the weave engine reads the same wish at its
 	// bring-up, so a pre-bind request from a present-owner is not lost).
-	if (mc != NULL && !mc->session_render.initialized && mc->weave.window_bound) {
+	// A client that weaves window objects (XR_DXR_weave v27) is a weave client
+	// too; the engine ignores its request (its windows' 3D areas are its say).
+	if (mc != NULL && !mc->session_render.initialized && (mc->weave.window_bound || mc->weave_windows != NULL)) {
 		return comp_multi_weave_linux_request_display_mode(mc, enable_3d);
 	}
 #endif
@@ -2816,6 +2826,43 @@ multi_compositor_set_rendering_mode(struct multi_compositor *mc,
 	mc->mode_tile_columns = tile_columns > 0 ? tile_columns : 1;
 	mc->mode_tile_rows = tile_rows > 0 ? tile_rows : 1;
 	mc->active_mode_valid = true;
+}
+
+void
+multi_compositor_client_request_rendering_mode(
+    struct multi_compositor *mc, uint32_t mode_index, uint32_t tile_columns, uint32_t tile_rows, bool hardware_3d)
+{
+	if (mc == NULL) {
+		return;
+	}
+
+	// The first request of a client is the seed xrBeginSession sends: there is
+	// no earlier mode to report a change from, and the client sent its own
+	// hardware request with it.
+	const bool had_mode = mc->active_mode_valid;
+	const uint32_t prev_index = mc->active_mode_index;
+
+	multi_compositor_set_rendering_mode(mc, mode_index, tile_columns, tile_rows);
+
+	if (!had_mode || prev_index == mode_index || !debug_get_bool_option_multi_mode_request_event()) {
+		return;
+	}
+
+	// The hardware follows the mode, as on the Windows service: the client
+	// takes its hardware state from the mode named in the event, so the two
+	// must not be left to disagree. The request is the client's standing wish
+	// either way (it is recorded even while the render path is down).
+	(void)multi_compositor_request_display_mode(mc, hardware_3d);
+
+	union xrt_session_event xse = XRT_STRUCT_INIT;
+	xse.rendering_mode_change.type = XRT_SESSION_EVENT_RENDERING_MODE_CHANGE;
+	xse.rendering_mode_change.previous_mode_index = prev_index;
+	xse.rendering_mode_change.current_mode_index = mode_index;
+	const xrt_result_t xret = multi_compositor_push_event(mc, &xse);
+
+	// A person's 2D/3D switch: one line per change.
+	U_LOG_W("client rendering mode %u -> %u (hardware %s): mode-changed event %s", prev_index, mode_index,
+	        hardware_3d ? "3D" : "2D", xret == XRT_SUCCESS ? "sent" : "NOT sent (push failed)");
 }
 
 //! @copydoc xrt_compositor::request_display_mode

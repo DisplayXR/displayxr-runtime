@@ -315,6 +315,8 @@ struct xrt_stereo_camera_stream_request
 	//! Spec v8: the stream's mode (per-eye size of a STREAM mode); 0 x 0 = the default mode.
 	uint32_t eye_width;
 	uint32_t eye_height;
+	//! Spec v10: a D3D11_TEXTURE stream's adapter (XrStereoCameraStreamD3D11InfoDXR); 0 = default.
+	uint64_t adapter_luid;
 };
 
 /*
@@ -501,6 +503,22 @@ struct xrt_stereo_camera_frame_info
 	uint32_t output;
 	uint32_t calibration_generation;
 	uint32_t reserved;
+	//! Spec v10: a D3D11_TEXTURE stream's ready-fence value for this frame; 0 otherwise.
+	uint64_t d3d11_ready_value;
+};
+
+/*!
+ * Spec v10: a D3D11_TEXTURE stream's ring (stereo_camera_stream_get_d3d11). The
+ * handles ride the reply when @ref granted: [0..2] textures, [3] ready fence,
+ * [4] release fence.
+ */
+struct xrt_stereo_camera_d3d11_info
+{
+	uint32_t granted;
+	uint32_t fallback; //!< enum xrt_stereo_camera_hwbuf_fallback; NONE when granted
+	uint64_t adapter_luid;
+	uint32_t dxgi_format;
+	uint32_t texture_count;
 };
 
 //! State of the service's online vertical-alignment refinement (R2).
@@ -698,6 +716,16 @@ struct xrt_stereo_camera_client
 	                            uint64_t stream_id,
 	                            uint64_t frame_index,
 	                            int32_t release_fence);
+
+	/*!
+	 * Spec v10: a started D3D11_TEXTURE stream's ring. @p out_handles (5: three
+	 * textures, the ready and the release fence) are NEW handles owned by the
+	 * caller when @p out_info->granted; NULL otherwise.
+	 */
+	xrt_result_t (*stream_get_d3d11)(struct xrt_stereo_camera_client *c,
+	                                 uint64_t stream_id,
+	                                 struct xrt_stereo_camera_d3d11_info *out_info,
+	                                 xrt_graphics_buffer_handle_t out_handles[5]);
 };
 
 #ifdef __cplusplus

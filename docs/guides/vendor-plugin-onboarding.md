@@ -315,6 +315,12 @@ If it doesn't, the user installs your vendor platform software separately — **
 
 Declare both bits if your SDK supports both modes; declare just one if not. A typical hardware DP is `MANAGED`-only. Declare `0` if your display has no eye tracker at all — sim-display does this (its positions are nominal, not tracked). The `default_eye_tracking_mode` field picks which mode the runtime uses for sessions that don't explicitly opt in.
 
+### If you weave, you track: do not tie tracking to your own lens request
+
+A display processor that is asked to weave is asked to weave for a viewer. It must report that viewer's eyes even if it never makes a lens request and never publishes a mask. Do not start your tracker at your first 3D lens request, and do not rest it only because your own lens is off: the runtime does not promise that the display processor that weaves is the one that switches the lens. With several 3D windows on one screen, each window has its own display processor, the screen's one mask is written through one of them, and the others get no lens call at all, yet each of them weaves and each needs the viewer.
+
+If your SDK does tie tracking to the lens (to let the camera rest for a surface that is 2D), implement the optional D3D11 slot `set_keep_tracking(xdp, keep)`: while the runtime has passed true, follow the viewer whatever your own lens request is; after false, your own rules apply again, so the camera can rest. The runtime sends it on change only, as the OR of its reasons (the display processor weaves a window; a 3D screen share is fed from the session), and takes it back when a window is hidden, covered, flat, silent or closed. If you apply the request at your next eye read, that is fine: the runtime reads your eyes once after every change. A display processor whose tracking never depends on its own lens leaves the slot NULL. Reference: [`xrt_plugin_iface.md`](../reference/xrt_plugin_iface.md) § *A DP that weaves tracks its viewer*.
+
 ### Eyes at a target time (`get_eye_positions_at`, optional)
 
 Every DP vtable carries an optional appended slot `get_eye_positions_at(xdp, target_ns, out)`
@@ -352,7 +358,7 @@ slot 1 is the entry your `get_property(CONFIGURED_3D_MODE)` answers from your cu
 (sim-display's `OUTPUT`). Which entry slot 1 maps to reaches you through `set_property(OUTPUT_MODE)`
 in your own numbering; mark an entry that needs a restart with `XRT_RENDERING_MODE_FLAG_START_UP_ONLY`
 and put it last. A weaver variant that changes no geometry belongs in the list too when the user
-should pick it per screen: the Leia plug-in's "LeiaSR multi-viewer" entry is one (ADR-066
+should pick it per screen: the Leia plug-in's "Multi-viewer" entry is one (ADR-066
 Amendment 1). A setting that is not a mode (a tuning value) stays a setting. A kind with more
 than two views is an *inspection* kind: stereo apps cannot fill it and fall back to 2D.
 
@@ -449,7 +455,9 @@ That is the whole implementation, and it needs no other new mechanism:
   region granularity;
 - `publish_local_zone_mask` → the runtime hands you a per-pixel wish mask
   **already anchored in panel pixels** (`screen_x/y/w/h`); quantise to your
-  cells and push the region over your sideband channel;
+  cells and push the region over your sideband channel. You get the same mask whatever grid you
+  report, and **you alone** decide what the hardware does with it: a whole-panel lens reduces it to
+  one state here, never the runtime or the app (ADR-027 Decision 6, amendment of 2026-12-29);
 - `process_atlas` → write the packed frame into the canvas, which is already at
   window resolution with your declared tile geometry;
 - `snap_window_rect` → return the nearest placement your lens phase / cell grid
@@ -537,7 +545,8 @@ Leave it NULL and the dashboard shows "no vendor status".
 - `xrtPluginNegotiate` is called exactly once per process, at first `xrCreateInstance`.
 - `probe()` is called on the `xrCreateInstance` hot path — keep it sub-millisecond. If your hardware probe takes longer, cache the result statically.
 - `create_device`, `get_display_info`, and `set_pose_source` are called on the runtime's main thread.
-- The DP factories (`create_dp_<api>`) are called on the compositor's session-create thread.
+- The DP factories (`create_dp_<api>`) are called on whichever runtime thread brings the weave up: the compositor's session-create thread, a service client's connection thread, or a bring-up thread of the service. Several instances may exist in one process (one per woven window in the service).
+- **One call at a time per display processor, from any thread.** The runtime never makes two calls into the same DP instance at once, but successive calls may come from different threads (created on one, weaving on another, a display-mode request or a zone mask from a third, destroyed on a fourth), and calls into *different* instances run concurrently. Guard what your instances share (SDK context, lens, tracker), and if your backend has thread affinity, hand the work over inside the plug-in. The normative text is the *Threads* block on `struct xrt_display_processor` in [`xrt_display_processor.h`](../../src/xrt/include/xrt/xrt_display_processor.h).
 - `destroy()` is called on the runtime's main thread at instance teardown.
 
 ## 7. Testing your plug-in

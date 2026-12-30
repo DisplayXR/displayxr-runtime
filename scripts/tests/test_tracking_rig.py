@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import subprocess
 import socket
 import sys
 import tempfile
@@ -371,6 +372,15 @@ class TestProviderHostLayout(unittest.TestCase):
             n += 1
         # every mirrored field is pinned
         self.assertEqual(n, sum(len(c._fields_) for c in cls.values()) + len(cls) - 1)
+
+
+class TestMirrorMarkers(unittest.TestCase):
+    """The generated marker table is what the generator writes."""
+
+    def test_table_is_up_to_date(self):
+        run = subprocess.run([sys.executable, os.path.join(REPO, "tools", "tracking_rig", "gen_mirror_markers.py"),
+                              "--check"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":

@@ -67,14 +67,24 @@ the mode writers correct as written.
 |---|---|---|---|---|
 | `SERVICE_WINDOW` | hosted (NULL HWND), WebXR/Chrome, workspace | `mc->swap_chain` on `mc->hwnd` (fullscreen, native res) | pipeline start | render thread |
 | `APP_HWND` | `_handle` forced-IPC (real HWND) | per-client `CreateSwapChainForHwnd(app_hwnd)` sized to the client area | the client's IPC thread (DXGI/WM-deadlock rule) | render thread |
-| `CLIENT_TEXTURE` | ADR-029 client-presents (`transparent + HWND`) | the client's shared NT texture + fence, no swap chain | the client's IPC thread | render thread weaves + signals; app presents |
+| `CLIENT_TEXTURE` | ADR-029 client-presents (`transparent + HWND`) | the client's shared NT texture + fence, no swap chain | the client's IPC thread | the client's IPC thread weaves + signals (#1017); app presents |
 | `SELF` | present-owner (`XR_DXR_weave`, displayxr-browser) | none — the client weaves synchronously through the panel DP and presents itself | `weave_bind_window` | nobody; counts as *presenting* from its first weave so it can hold focus/lease |
+
+**A window on another 3D screen.** `APP_HWND` and `CLIENT_TEXTURE` both show an app-owned window,
+which can sit on any screen or across a seam. Once the client has enabled segments, each weave of
+either goes through the client's segment manager (`pipeline_segments_weave`, ADR-047 Amendments 3
+and 11): the DP of each screen the window is on weaves its part and drives that screen's lens, and
+the client frames its views from that screen's eyes. The DPs of the primary screen (the panel DP,
+and the own weave DP of a `CLIENT_TEXTURE` client or a present-owner) ask for 2D and get no zone wish
+while the window is wholly elsewhere (`pipeline_primary_lens_tick`, `comp_primary_lens_policy.h`,
+#3134, #2579).
 
 `PRESENT_OWNER` (#625) keeps its own synchronous submit path (#965); the pipeline only binds the
 panel DP to its window while it is focused.
 
 **Never block the render thread on a foreign window.** `APP_HWND` swap chains are created with
-`FRAME_LATENCY_WAITABLE_OBJECT` + per-chain `SetMaximumFrameLatency(1)` (`DXR_APP_HWND_LATENCY`;
+`FRAME_LATENCY_WAITABLE_OBJECT` + a per-chain `SetMaximumFrameLatency` (2 on the output-device split, 1 on the render device;
+`DXR_APP_HWND_LATENCY` overrides both;
 never the device-wide call) and are presented only after a zero-timeout probe of the waitable (the
 #924 token model; the loop paces on the active presenter's waitable). Measured: `Present(1)` on an
 occluded cross-process flip chain throttles to DWM's drain rate for that window — 138–626 ms per
@@ -177,7 +187,12 @@ client (foreground override: panel + lease follow it; workspace state untouched,
 deactivate); foregrounding the workspace window resumes the compose. The workspace empty
 state keys on *placed* slots. Window metrics/Kooima: a PLACED slot uses its slot rect; every
 unplaced client uses its presenter's rect (the browser under a shell previously got a phantom
-centered sentinel box — wrong point of view).
+centered sentinel box — wrong point of view). A weave present-owner holding the override also
+publishes its per-region 3D wish to its own display processor, withdrawn when it loses the
+override (#3100, `comp_override_wish_policy.h`). While that present-owner is flat, with or
+without a shell, the panel DP asks for 2D: the vendor keeps the lens on as long as any live DP
+asks for 3D, so its standing request would hold the lens over a flat page (#3105,
+`comp_panel_vote_policy.h`). The session's recorded 3D state does not change.
 
 ## 3. What changes, by site (grep by name — lines drift)
 
