@@ -51,8 +51,12 @@ struct comp_panel_vote_state
 	bool wish_standing;
 	//! The standing wish certainly asks for no 3D (@ref comp_panel_vote_wish_is_flat).
 	bool wish_flat;
-	//! Its last weave submit, 0 = never.
+	//! Its last weave submit, 0 = never. With window objects: the latest of its windows.
 	int64_t last_submit_ns;
+	//! It weaves window objects (XR_DXR_weave v27), each on a display processor of
+	//! its own. It never weaves on the panel's, so having none of its own now means
+	//! that they were given back (weave-idle), or that the next is being made.
+	bool window_objects;
 };
 
 /*!
@@ -95,10 +99,18 @@ comp_panel_vote_wish_is_flat(const struct xrt_rect *rects,
 static inline bool
 comp_panel_vote_must_yield(const struct comp_panel_vote_state *s, int64_t now_ns)
 {
-	if (s == 0 || !s->has_own_dp || !s->own_dp_takes_wish) {
+	if (s == 0) {
 		return false;
 	}
-	if (s->wish_standing) {
+	if (!s->has_own_dp) {
+		// A window's own display processor is given back a moment before the
+		// panel's. Asking for 3D in between switches the lens on over a flat page.
+		if (!s->window_objects || s->wish_standing) {
+			return false;
+		}
+	} else if (!s->own_dp_takes_wish) {
+		return false;
+	} else if (s->wish_standing) {
 		return s->wish_flat;
 	}
 	// No wish: it lost the panel and got it back while its page is flat, so it
