@@ -951,7 +951,7 @@ struct comp_vk_native_target
 	bool lw_grid_optin_logged;
 
 	/*!
-	 * #2068 feedback pacing (opt-in, DXR_LATE_WEAVE_LINUX_PACE=1): the
+	 * #2068 feedback pacing (default on, DXR_LATE_WEAVE_LINUX_PACE=0 off): the
 	 * present_wait latency-1 behaviour for enable1 apps, paced on the
 	 * wp_presentation feedback the feeder already receives.
 	 */
@@ -959,6 +959,9 @@ struct comp_vk_native_target
 	bool fb_pace_inited;
 	bool fb_pace_logged;
 	bool fb_pace_unavailable_logged;
+	//! When the last paced APP frame's wait returned (the doubled-frame test).
+	uint64_t fb_pace_last_ns;
+	uint32_t fb_pace_suspend_logs;
 	//! The swapchain's real image count has been logged (queue depth).
 	bool swapchain_depth_logged;
 
@@ -4466,7 +4469,7 @@ target_feed_present_feedback(struct comp_vk_native_target *target)
  * measured at the panel rate on and off (59.2-60.0 vs 59.4-60.0).
  */
 /*!
- * #2068 feedback pacing knobs. DXR_LATE_WEAVE_LINUX_PACE=1 opts in;
+ * #2068 feedback pacing knobs. Default on; DXR_LATE_WEAVE_LINUX_PACE=0 opts out;
  * DXR_LATE_WEAVE_LINUX_PACE_MAX_LATENCY (1..4, default 1) mirrors
  * DXR_LATE_WEAVE_MAX_LATENCY; DXR_LATE_WEAVE_AUTOBACKOFF=0 holds the latency.
  */
@@ -4475,10 +4478,25 @@ dxr_late_weave_linux_pace()
 {
 	static int v = -1;
 	if (v < 0) {
+		// Default ON since the full-screen measurement (see the pacing block
+		// in acquire); "0" turns it off.
 		const char *e = getenv("DXR_LATE_WEAVE_LINUX_PACE");
-		v = (e != nullptr && e[0] == '1') ? 1 : 0;
+		v = (e != nullptr && e[0] == '0') ? 0 : 1;
+		if (v == 0) {
+			U_LOG_W(
+			    "#902: DXR_LATE_WEAVE_LINUX_PACE=0 — feedback pacing off; enable1 weaves run unpaced "
+			    "into the FIFO queue");
+		}
 	}
 	return v == 1;
+}
+
+//! DXR_LATE_WEAVE_LINUX_PACE was set to 1 (for the log wording only).
+static bool
+dxr_late_weave_linux_pace_explicit()
+{
+	const char *e = getenv("DXR_LATE_WEAVE_LINUX_PACE");
+	return e != nullptr && e[0] == '1';
 }
 
 static int
@@ -5485,22 +5503,38 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 	bool have_fb_pacing = false;
 #ifdef XRT_OS_LINUX_DESKTOP
 	/*
-	 * #2068 FEEDBACK PACING (opt-in): before weaving frame N, wait — bounded
-	 * at 1.5 periods — until the wp_presentation feedback for commit
-	 * N-latency has arrived, i.e. that frame is on glass (or was discarded).
-	 * The present_wait latency-1 behaviour for apps whose device has no
+	 * #2068 FEEDBACK PACING: before weaving frame N, wait — bounded at 1.5
+	 * periods — until the wp_presentation feedback for commit N-latency has
+	 * arrived, i.e. that frame is on glass (or was discarded). The
+	 * present_wait latency-1 behaviour for apps whose device has no
 	 * present_wait (enable1): nothing queues in FIFO, so a commit is shown at
 	 * the compositor's next cycle instead of behind the queue. Same blocking
 	 * point as the present_wait tier (acquire, inside xrEndFrame's commit).
 	 * Where present_wait exists it stays the pacer; the grid gate stands down
 	 * for either.
+	 *
+	 * Default ON where the surface has wp_presentation feedback (Wayland);
+	 * DXR_LATE_WEAVE_LINUX_PACE=0 (or DXR_LATE_WEAVE=0) turns it off. It was
+	 * opt-in because latency 1 cost ~8% of presents on a windowed session
+	 * with no timeout to show it; a vsync-doubled paced frame now counts as a
+	 * slip (comp_fb_pace_on_frame), so that case escalates to latency 2,
+	 * which cost nothing there. Measured full screen on a 60 Hz 4K panel
+	 * under GNOME: weave->scanout 55 -> 17 ms at latency 1, no weaves lost.
 	 */
 	if (dxr_late_weave_enabled() && dxr_late_weave_linux_pace() && target_present_wait_fn(target) == nullptr) {
 		if (!comp_vk_native_present_feedback_can_pace(target->present_fb)) {
 			if (!target->fb_pace_unavailable_logged) {
 				target->fb_pace_unavailable_logged = true;
-				U_LOG_W("#902: DXR_LATE_WEAVE_LINUX_PACE=1 but this surface has no wp_presentation feedback "
-				        "(X11, or the compositor lacks it) — feedback pacing not available");
+				if (dxr_late_weave_linux_pace_explicit()) {
+					U_LOG_W(
+					    "#902: DXR_LATE_WEAVE_LINUX_PACE=1 but this surface has no wp_presentation "
+					    "feedback (X11, or the compositor lacks it) — feedback pacing not "
+					    "available");
+				} else {
+					U_LOG_I(
+					    "#902: feedback pacing not available on this surface (no wp_presentation "
+					    "feedback: X11, or the compositor lacks it)");
+				}
 			}
 		} else {
 			if (!target->fb_pace_inited) {
@@ -5511,20 +5545,63 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 			const uint64_t wait_seq = comp_fb_pace_wait_target(&target->fb_pace, target->pf_seq);
 			have_fb_pacing = !target->fb_pace.off;
 			if (wait_seq != 0) {
+				const uint64_t period_ns = target->vblank_grid.period_ns;
+				// A surface that stopped being presented (hidden, minimised)
+				// is polled, not waited on: it must never cost a hidden window
+				// 1.5 periods per frame.
+				const bool blocking = comp_fb_pace_blocking(&target->fb_pace);
 				const uint64_t t0 = os_monotonic_get_ns();
 				const bool ok = comp_vk_native_present_feedback_wait(
-				    target->present_fb, wait_seq, comp_fb_pace_timeout_ns(target->vblank_grid.period_ns));
+				    target->present_fb, wait_seq,
+				    blocking ? comp_fb_pace_timeout_ns(period_ns) : 200ULL * 1000);
 				const uint64_t t1 = os_monotonic_get_ns();
 				const int from = target->fb_pace.depth;
-				const enum comp_fb_pace_event e = comp_fb_pace_on_wait(&target->fb_pace, ok, t1 - t0, t1);
+				enum comp_fb_pace_event e = COMP_FB_PACE_NONE;
+				if (blocking || ok) {
+					// The interval between paced APP frames is the doubled-frame
+					// test; a repaint is not judged on it.
+					const uint64_t interval = (!is_repaint && target->fb_pace_last_ns != 0)
+					                              ? t1 - target->fb_pace_last_ns
+					                              : 0;
+					e = comp_fb_pace_on_frame(&target->fb_pace, ok, interval, period_ns, t1 - t0,
+					                          t1);
+				}
+				if (!is_repaint) {
+					target->fb_pace_last_ns = t1;
+				}
+				const bool now_blocking = comp_fb_pace_blocking(&target->fb_pace);
+				if (now_blocking != blocking && target->fb_pace_suspend_logs < 6) {
+					target->fb_pace_suspend_logs++;
+					if (now_blocking) {
+						U_LOG_W(
+						    "#902: feedback pacing resumed — this surface's feedback is "
+						    "arriving again");
+					} else {
+						U_LOG_W(
+						    "#902: feedback pacing suspended — %u waits in a row timed out "
+						    "after feedback "
+						    "had arrived (surface hidden or not presented); polling, not "
+						    "waiting, until it "
+						    "returns",
+						    (unsigned)COMP_FB_PACE_STALLED);
+					}
+				}
 				if (ok && !target->fb_pace_logged) {
 					target->fb_pace_logged = true;
-					U_LOG_W("#902: pacing enable1 weaves on wp_presentation feedback (latency %d)",
-					        target->fb_pace.depth);
+					U_LOG_W(
+					    "#902: pacing enable1 weaves on wp_presentation feedback (latency %d)%s",
+					    target->fb_pace.depth,
+					    dxr_late_weave_linux_pace_explicit()
+					        ? ""
+					        : " — default on desktop Linux; DXR_LATE_WEAVE_LINUX_PACE=0 turns it "
+					          "off");
 				}
 				if (e == COMP_FB_PACE_DEEPER || e == COMP_FB_PACE_SHALLOWER) {
-					U_LOG_W("#902: feedback pacing latency %d -> %d (%s)", from, target->fb_pace.depth,
-					        e == COMP_FB_PACE_DEEPER ? "slip-rate escalation" : "return probe");
+					U_LOG_W("#902: feedback pacing latency %d -> %d (%s)", from,
+					        target->fb_pace.depth,
+					        e == COMP_FB_PACE_DEEPER
+					            ? "slip-rate escalation: timeouts or vsync-doubled frames"
+					            : "return probe");
 				} else if (e == COMP_FB_PACE_OFF) {
 					U_LOG_W("#902: feedback pacing OFF for this session — no wp_presentation feedback "
 					        "arrived within 1.5 periods, 3 times in a row, before any did");
@@ -6246,6 +6323,7 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 		target->present_id_counter = 0; // present ids are per-swapchain (#2060)
 		target->last_present_id = 0;
 		target->pw_last_frame_ns = 0; // #2119: no interval across a recreate
+		target->fb_pace_last_ns = 0;  // nor for feedback pacing
 #endif
 
 		{

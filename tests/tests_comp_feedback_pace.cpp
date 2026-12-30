@@ -139,3 +139,91 @@ TEST_CASE("fb pace: trace totals are taken and reset")
 	comp_fb_pace_take_stats(&p, &w, &s, &sum);
 	CHECK(w == 0);
 }
+
+TEST_CASE("fb pace: a vsync-doubled paced frame is judged at 1.55 periods")
+{
+	CHECK_FALSE(comp_fb_pace_interval_doubled(P60, P60));
+	CHECK_FALSE(comp_fb_pace_interval_doubled(25 * MS, P60)); // 1.5 periods: jitter, not doubled
+	CHECK(comp_fb_pace_interval_doubled(2 * P60, P60));
+	CHECK_FALSE(comp_fb_pace_interval_doubled(0, P60));
+	CHECK_FALSE(comp_fb_pace_interval_doubled(2 * P60, 0));
+	CHECK_FALSE(comp_fb_pace_interval_doubled(300 * MS, P60)); // a stall is not judged
+}
+
+TEST_CASE("fb pace: latency 1 that costs presents with no timeout escalates to 2")
+{
+	// The windowed case that kept pacing opt-in: every wait returns in time,
+	// but ~10% of the paced frames take two vblanks.
+	comp_fb_pace p;
+	comp_fb_pace_init(&p, 1, true);
+	uint64_t now = 10 * S;
+	comp_fb_pace_event last = COMP_FB_PACE_NONE;
+	for (int i = 0; i < COMP_FB_PACE_WINDOW; i++) {
+		const uint64_t interval = (i % 10 == 0) ? 2 * P60 : P60;
+		now += interval;
+		const comp_fb_pace_event e = comp_fb_pace_on_frame(&p, true, interval, P60, 1 * MS, now);
+		if (e != COMP_FB_PACE_NONE) {
+			last = e;
+		}
+	}
+	CHECK(last == COMP_FB_PACE_DEEPER);
+	CHECK(comp_fb_pace_effective(&p) == 2);
+	CHECK_FALSE(p.off);
+	CHECK(comp_fb_pace_blocking(&p));
+}
+
+TEST_CASE("fb pace: a full-rate paced session stays at latency 1")
+{
+	comp_fb_pace p;
+	comp_fb_pace_init(&p, 1, true);
+	uint64_t now = 10 * S;
+	for (int i = 0; i < 4 * COMP_FB_PACE_WINDOW; i++) {
+		now += P60;
+		// One doubled frame per window: well under the ~8% limit.
+		const uint64_t interval = (i % COMP_FB_PACE_WINDOW == 7) ? 2 * P60 : P60;
+		CHECK(comp_fb_pace_on_frame(&p, true, interval, P60, 1 * MS, now) == COMP_FB_PACE_NONE);
+	}
+	CHECK(comp_fb_pace_effective(&p) == 1);
+}
+
+TEST_CASE("fb pace: doubled frames with arriving feedback never count as 'never resolved'")
+{
+	comp_fb_pace p;
+	comp_fb_pace_init(&p, 1, true);
+	uint64_t now = 10 * S;
+	for (int i = 0; i < 5; i++) {
+		now += 2 * P60;
+		CHECK(comp_fb_pace_on_frame(&p, true, 2 * P60, P60, 1 * MS, now) != COMP_FB_PACE_OFF);
+	}
+	CHECK_FALSE(p.off);
+	CHECK(p.ever_ok);
+}
+
+TEST_CASE("fb pace: a surface that stops being presented is polled, not waited on")
+{
+	comp_fb_pace p;
+	comp_fb_pace_init(&p, 1, true);
+	uint64_t now = 10 * S;
+	now += P60;
+	comp_fb_pace_on_frame(&p, true, P60, P60, 1 * MS, now);
+	CHECK(comp_fb_pace_blocking(&p));
+	// Hidden: each wait runs to its 1.5-period bound...
+	for (int i = 0; i < COMP_FB_PACE_STALLED; i++) {
+		CHECK(comp_fb_pace_blocking(&p));
+		now += comp_fb_pace_timeout_ns(P60);
+		comp_fb_pace_on_frame(&p, false, comp_fb_pace_timeout_ns(P60), P60, comp_fb_pace_timeout_ns(P60), now);
+	}
+	// ...and after three of them it stops blocking, without turning pacing off.
+	CHECK_FALSE(comp_fb_pace_blocking(&p));
+	CHECK_FALSE(p.off);
+	// Feedback arrives again: blocking resumes.
+	comp_fb_pace_on_frame(&p, true, 0, P60, 0, now + P60);
+	CHECK(comp_fb_pace_blocking(&p));
+	// Before any feedback ever arrived, the existing rule applies instead: off.
+	comp_fb_pace q;
+	comp_fb_pace_init(&q, 1, true);
+	comp_fb_pace_on_frame(&q, false, 0, P60, 25 * MS, now);
+	comp_fb_pace_on_frame(&q, false, 0, P60, 25 * MS, now);
+	CHECK(comp_fb_pace_on_frame(&q, false, 0, P60, 25 * MS, now) == COMP_FB_PACE_OFF);
+	CHECK_FALSE(comp_fb_pace_blocking(&q));
+}

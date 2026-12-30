@@ -64,6 +64,10 @@ extern "C" {
 #define COMP_FB_PACE_DWELL_NS (30ULL * 1000ULL * 1000ULL * 1000ULL)
 #define COMP_FB_PACE_DWELL_MAX_NS (300ULL * 1000ULL * 1000ULL * 1000ULL)
 #define COMP_FB_PACE_NEVER_RESOLVED 3
+//! Timeouts in a row, after feedback HAS arrived, that suspend blocking.
+#define COMP_FB_PACE_STALLED 3
+//! A paced frame interval above this many periods is a vsync-doubled frame.
+#define COMP_FB_PACE_DOUBLED_PERIODS 1.55
 
 enum comp_fb_pace_event
 {
@@ -92,6 +96,10 @@ struct comp_fb_pace
 	bool off;
 	bool ever_ok;
 	uint32_t slips_in_row;
+	//! Feedback timeouts in a row (any time, unlike slips_in_row): at
+	//! @ref COMP_FB_PACE_STALLED after feedback has arrived once, the caller
+	//! stops blocking until feedback arrives again (@ref comp_fb_pace_blocking).
+	uint32_t timeouts_in_row;
 
 	uint32_t win_waits;
 	uint32_t win_slips;
@@ -249,6 +257,65 @@ comp_fb_pace_on_wait(struct comp_fb_pace *p, bool ok, uint64_t wait_ns, uint64_t
 		return COMP_FB_PACE_SHALLOWER;
 	}
 	return COMP_FB_PACE_NONE;
+}
+
+/*!
+ * Is a paced frame interval a vsync-doubled frame? The present_wait tier's
+ * slip test (comp_lw_lag_is_slip): over 1.55 periods. A 0 interval or period,
+ * or an interval of 250 ms or more (a stall, a hidden window), is not judged.
+ */
+static inline bool
+comp_fb_pace_interval_doubled(uint64_t interval_ns, uint64_t period_ns)
+{
+	if (period_ns == 0 || interval_ns == 0 || interval_ns >= 250ULL * 1000ULL * 1000ULL) {
+		return false;
+	}
+	return (double)interval_ns > (double)period_ns * COMP_FB_PACE_DOUBLED_PERIODS;
+}
+
+/*!
+ * Feed one paced frame: whether the feedback arrived in time, and the interval
+ * since the previous paced frame (0 = not judged, e.g. a repaint).
+ *
+ * A frame is clean only when the feedback arrived AND the interval was not
+ * vsync-doubled. The second test is what a timeout alone cannot see: a paced
+ * frame whose wait returned in time can still have cost a vblank (measured on
+ * a windowed 60 Hz session: latency 1 lost ~8% of presents with 0 timeouts),
+ * and a doubled-frame rate of ~8% is what escalates to latency 2. Feedback
+ * that arrived counts as "resolved" for the never-resolved rule even when the
+ * frame was doubled.
+ */
+static inline enum comp_fb_pace_event
+comp_fb_pace_on_frame(struct comp_fb_pace *p,
+                      bool feedback_ok,
+                      uint64_t interval_ns,
+                      uint64_t period_ns,
+                      uint64_t wait_ns,
+                      uint64_t now_ns)
+{
+	if (p == NULL || p->off) {
+		return COMP_FB_PACE_NONE;
+	}
+	p->timeouts_in_row = feedback_ok ? 0 : p->timeouts_in_row + 1;
+	if (feedback_ok) {
+		p->ever_ok = true;
+	}
+	const bool doubled = comp_fb_pace_interval_doubled(interval_ns, period_ns);
+	return comp_fb_pace_on_wait(p, feedback_ok && !doubled, wait_ns, now_ns);
+}
+
+/*!
+ * Should the next pacing decision block (up to the timeout)? False once
+ * @ref COMP_FB_PACE_STALLED waits in a row timed out after feedback had
+ * arrived: the surface stopped being presented (hidden, minimised, on no
+ * output), and blocking 1.5 periods per frame would only slow a window nobody
+ * sees. The caller then polls without blocking and feeds only a poll that found
+ * the feedback, which resumes blocking.
+ */
+static inline bool
+comp_fb_pace_blocking(const struct comp_fb_pace *p)
+{
+	return p != NULL && !p->off && !(p->ever_ok && p->timeouts_in_row >= COMP_FB_PACE_STALLED);
 }
 
 //! Take and reset the trace totals.
