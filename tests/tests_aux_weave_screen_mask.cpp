@@ -570,6 +570,65 @@ TEST_CASE("mask sync: replay of two windows, empty start, last area gone, carrie
 	u_wsm_screen_fini(&s);
 }
 
+TEST_CASE("hardware state: a lens change is told only when two reads 250 ms apart agree")
+{
+	const int64_t ms = 1000 * 1000;
+	const int64_t q = U_WEAVE_HW_CONFIRM_NS;
+	REQUIRE(q == 250 * ms);
+
+	// What weave_mask_report does with each read: told = the session's state.
+	uint8_t told = 0; // nothing told yet: assumed 3D
+	uint8_t pending = 0;
+	int64_t pending_ns = 0;
+	int events = 0;
+	auto read = [&](bool is_3d, int64_t t) {
+		if (u_weave_hw_confirm(told, &pending, &pending_ns, is_3d, t, q)) {
+			told = is_3d ? 2 : 1;
+			events++;
+		}
+	};
+
+	// Bring-up: the lens reads off, then on (the weaver brought it up): no event.
+	read(false, 0);
+	read(true, 280 * ms);
+	REQUIRE(events == 0);
+	REQUIRE(told == 0);
+	read(true, 560 * ms);
+	REQUIRE(events == 0);
+
+	// A panel that really is 2D: off then off, 250 ms apart = one event.
+	told = 0;
+	pending = 0;
+	events = 0;
+	read(false, 0);
+	REQUIRE(events == 0);
+	read(false, 251 * ms);
+	REQUIRE(events == 1);
+	REQUIRE(told == 1);
+	read(false, 502 * ms); // stays 2D: nothing more
+	REQUIRE(events == 1);
+
+	// A second read of the same candidate too soon (a read on a mask change)
+	// does not count; the next one 250 ms after the first does.
+	read(true, 600 * ms);
+	read(true, 700 * ms);
+	REQUIRE(events == 1);
+	read(true, 851 * ms);
+	REQUIRE(events == 2);
+	REQUIRE(told == 2);
+
+	// A later real change = one event, and a flicker in between is never told.
+	read(false, 2000 * ms);
+	read(true, 2251 * ms); // flicker back: the candidate is dropped
+	read(false, 2502 * ms);
+	REQUIRE(events == 2);
+	read(false, 2753 * ms);
+	REQUIRE(events == 3);
+	REQUIRE(told == 1);
+	read(false, 3004 * ms);
+	REQUIRE(events == 3);
+}
+
 TEST_CASE("weave session: its implicit window or window objects, never both")
 {
 	const auto none = U_WEAVE_SESSION_KIND_NONE;

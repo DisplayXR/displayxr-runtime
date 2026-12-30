@@ -1659,6 +1659,11 @@ struct multi_weave_linux_windows
 	bool hw_read_mask_3d;
 	bool hw_read_valid;
 	bool hw_read_3d;
+	//! A read that differs from what the session was told, waiting for the
+	//! next read to agree (u_weave_hw_confirm): 0 = none, 1 = 2D, 2 = 3D,
+	//! and when it was first read.
+	uint8_t hw_pending;
+	int64_t hw_pending_ns;
 	struct multi_weave_linux_window win[XRT_WEAVE_MAX_WINDOWS];
 };
 

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "xrt/xrt_display_metrics.h"
 
@@ -69,6 +70,54 @@ u_weave_window_gate(bool no_screen, bool hidden, bool display_2d, bool not_ready
 		return XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY;
 	}
 	return XRT_WEAVE_WINDOW_STATE_NONE;
+}
+
+/*
+ *
+ * What the panel does, told to a window-object session (desktop-Linux engine).
+ *
+ */
+
+//! How far apart two reads of the panel's state must be to confirm a change.
+#define U_WEAVE_HW_CONFIRM_NS (250 * 1000 * 1000LL)
+
+/*!
+ * One read of the display processor's "is the panel 3D now": is it a change
+ * to tell the session? Only when two reads in a row, at least @p confirm_ns
+ * apart, agree on a state other than the one the session was last told.
+ *
+ * A session starts assumed 3D. At bring-up a lens can read off for a moment
+ * before the display processor brings it up (its weaver turns it on a few
+ * frames later), which used to send a 3D -> 2D -> 3D pair. A panel that really
+ * is 2D (a person chose 2D) reads 2D twice and is told a quarter of a second
+ * later. Never a silent baseline: the first read is a candidate like any other.
+ *
+ * @param told       what the session was last told: 0 = nothing (assumed 3D),
+ *                   1 = 2D, 2 = 3D.
+ * @param pending    in/out: the candidate (0 = none, 1 = 2D, 2 = 3D).
+ * @param pending_ns in/out: when the candidate was first read.
+ * @return true = tell the session @p read_3d now.
+ */
+static inline bool
+u_weave_hw_confirm(
+    uint8_t told, uint8_t *pending, int64_t *pending_ns, bool read_3d, int64_t now_ns, int64_t confirm_ns)
+{
+	const uint8_t before = told == 0 ? 2 : told;
+	const uint8_t now = read_3d ? 2 : 1;
+	if (now == before) {
+		*pending = 0; // back to what the session knows: nothing to tell
+		return false;
+	}
+	if (*pending != now) {
+		*pending = now; // a new candidate: wait for the next read
+		*pending_ns = now_ns;
+		return false;
+	}
+	if (now_ns - *pending_ns < confirm_ns) {
+		return false; // the same candidate, read again too soon to count
+	}
+	*pending = 0;
+	return true;
 }
 
 #ifdef __cplusplus

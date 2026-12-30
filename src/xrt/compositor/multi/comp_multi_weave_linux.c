@@ -4796,7 +4796,8 @@ weave_mask_sync_locked(struct vk_bundle *vk, struct multi_weave_linux *w, const 
  * who chose 2D). So this is what the display processor says the panel does
  * now (weave_mask_report reads it, a few times a second), and only for one
  * that cannot say, what the screen's mask asks for. Every session starts from
- * 3D. (The other sender, weave_apply_display_mode_locked, answers a session's
+ * 3D. A read is told only once the next read agrees (u_weave_hw_confirm).
+ * (The other sender, weave_apply_display_mode_locked, answers a session's
  * own mode request; a window-object session makes none, so the two never both
  * speak to one session.) On the client's own thread.
  */
@@ -4920,22 +4921,31 @@ weave_mask_report(struct vk_bundle *vk,
 		// What the panel does: the display processor's own answer when it has
 		// one (this window's instance; the lens is the screen's), read at most
 		// every 250 ms and on every change of the mask's "any". Else the mask.
+		// A read is told only when the next read, a quarter of a second or
+		// more later, agrees (u_weave_hw_confirm): no 3D -> 2D -> 3D pair at
+		// bring-up while the lens is still coming up, and a real 2D is told
+		// 250 ms later. Without a read, the mask is the runtime's own fact and
+		// is told at once.
 		struct multi_weave_linux_windows *ww = mc->weave_windows;
 		bool panel_3d = mask_3d;
 		if (w->dp != NULL && w->engine_initialized &&
-		    (now_ns - ww->hw_read_ns > 250 * 1000 * 1000 || ww->hw_read_mask_3d != mask_3d ||
+		    (now_ns - ww->hw_read_ns > U_WEAVE_HW_CONFIRM_NS || ww->hw_read_mask_3d != mask_3d ||
 		     ww->hw_read_ns == 0)) {
 			ww->hw_read_ns = now_ns;
 			ww->hw_read_mask_3d = mask_3d;
 			ww->hw_read_valid = xrt_display_processor_get_hardware_3d_state(w->dp, &panel_3d);
 			ww->hw_read_3d = panel_3d;
+			if (ww->hw_read_valid) {
+				if (u_weave_hw_confirm(ww->hw_event_state, &ww->hw_pending, &ww->hw_pending_ns,
+				                       panel_3d, now_ns, U_WEAVE_HW_CONFIRM_NS)) {
+					weave_windows_hw_event(mc, panel_3d);
+				}
+			}
 		}
-		if (ww->hw_read_valid) {
-			panel_3d = ww->hw_read_3d;
-		} else {
-			panel_3d = mask_3d;
+		if (!ww->hw_read_valid) {
+			ww->hw_pending = 0;
+			weave_windows_hw_event(mc, mask_3d);
 		}
-		weave_windows_hw_event(mc, panel_3d);
 	}
 }
 
