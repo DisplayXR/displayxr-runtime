@@ -16,6 +16,7 @@
 #include "comp_eye_mode_policy.h"
 #include "comp_override_wish_policy.h"
 #include "comp_wish_replay_policy.h"
+#include "comp_mode_request_policy.h"
 #include "comp_panel_vote_policy.h"
 #include "comp_primary_lens_policy.h"
 #include "comp_present_owner_policy.h"
@@ -1975,6 +1976,13 @@ struct d3d11_service_compositor
 	//! Set by service_apply_pending_mode (any thread). The render thread clears
 	//! it once the panel DP is bound again and replays the standing wish (#964).
 	std::atomic<bool> mode_denied_no_dp{false};
+	//! A mode request from this client was denied NOT_FOCUSED and none was
+	//! applied since. The lease check reads `state_focused`, which arrives
+	//! after the render thread's focus decision, so the denial may be wrong.
+	//! Set by service_apply_pending_mode (any thread); the render thread
+	//! replays the standing wish once its slot table names this client
+	//! (pipeline_replay_denied_request, comp_mode_request_policy.h).
+	std::atomic<bool> mode_denied_not_focused{false};
 
 	//! #964: pacing state for this client's presenter when it is an APP_HWND —
 	//! a foreign, frequently occluded window the render thread must never
@@ -16639,6 +16647,8 @@ pipeline_rearm_wish(struct d3d11_service_compositor *nc, int32_t slot, const cha
 	// This replay covers any request denied for lack of a DP. If the DP is
 	// still missing, the apply below denies again and sets the flag again.
 	nc->mode_denied_no_dp.store(false, std::memory_order_release);
+	// ...and any request denied NOT_FOCUSED: this is the replay for it.
+	nc->mode_denied_not_focused.store(false, std::memory_order_release);
 	int32_t wish_mode = nc->wish_content_mode.load(std::memory_order_acquire);
 	int wish_hw = nc->wish_hw_3d.load(std::memory_order_acquire);
 	if (wish_mode < 0 && wish_hw < 0) {
@@ -16770,6 +16780,46 @@ pipeline_apply_deferred_rearm(struct d3d11_service_system *sys, struct d3d11_mul
 		                     : "the client's 3D re-ask did not land; re-asserting it");
 		pipeline_rearm_apply_now(nc, s, "held-back replay");
 	}
+}
+
+/*!
+ * Replay a mode request that was denied NOT_FOCUSED although this render thread
+ * had already given its client the panel. Every tick on the render thread
+ * (under render_mutex), once the presenter slot is resolved.
+ *
+ * The lease check on the client's thread reads `state_focused`, which the IPC
+ * layer copies from the slot table on its own loop. The re-arm on the focus
+ * change does not cover a client's FIRST request: it runs when the focus is
+ * decided, and a client that asks a moment later had no wish yet. The slot table
+ * is the authority (D-5), so the wish is applied as a service-driven transition,
+ * as in pipeline_rearm_apply_now. A hardware 2D wish takes the same grace as any
+ * replayed 2D (pipeline_rearm_wish). Rule: comp_mode_request_policy.h.
+ */
+static void
+pipeline_replay_denied_request(struct d3d11_service_system *sys, struct d3d11_multi_compositor *mc, int32_t focused)
+{
+	if (focused < 0 || focused >= D3D11_MULTI_MAX_CLIENTS) {
+		return;
+	}
+	struct d3d11_service_compositor *nc = mc->clients[focused].compositor;
+	if (nc == nullptr || !nc->mode_denied_not_focused.load(std::memory_order_acquire)) {
+		return;
+	}
+	const int wish_mode = (int)nc->wish_content_mode.load(std::memory_order_acquire);
+	const int wish_hw = nc->wish_hw_3d.load(std::memory_order_acquire);
+	if (comp_mode_denied_request_forget(true, sys->workspace_mode, true, wish_mode, wish_hw)) {
+		nc->mode_denied_not_focused.store(false, std::memory_order_release);
+		return;
+	}
+	if (!comp_mode_denied_request_replay(true, sys->workspace_mode, true, wish_mode, wish_hw)) {
+		return;
+	}
+	// One line per healed request; pipeline_rearm_wish clears the flag.
+	U_LOG_W(
+	    "[pipeline] slot %d ('%s'): a mode request was denied NOT_FOCUSED, but this slot holds the panel "
+	    "(state_focused=%d was behind the slot table) - replaying its standing wish content=%d hw=%d",
+	    (int)focused, nc->slot_app_name, (int)nc->state_focused, wish_mode, wish_hw);
+	pipeline_rearm_wish(nc, focused, "denied before the focus reached the session state");
 }
 
 /*!
@@ -18516,6 +18566,10 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	/* #939: fire or drop any hardware-2D replay pipeline_rearm_focus_wish held
 	 * back (both the focus and the foreground-override re-arms land here). */
 	pipeline_apply_deferred_rearm(sys, mc, focused);
+
+	/* ...and replay a request that was denied NOT_FOCUSED after this thread had
+	 * already decided the focus. */
+	pipeline_replay_denied_request(sys, mc, focused);
 
 	/* #1017: publish panel ownership for the commit-side weave. Only the
 	 * focused slot owns it; everyone else must not touch the shared DP. */
@@ -26168,6 +26222,10 @@ service_apply_pending_mode(struct d3d11_service_system *sys,
 			deny = XRT_DISPLAY_MODE_DENIAL_REASON_RELAY_OWNS_MODE;
 		} else if (!client_holds_panel_lease(sys, c)) {
 			deny = XRT_DISPLAY_MODE_DENIAL_REASON_NOT_FOCUSED;
+			// `state_focused` may be behind the slot table. The standing wish
+			// already holds this request; the render thread replays it if its
+			// slot table names this client (pipeline_replay_denied_request).
+			c->mode_denied_not_focused.store(true, std::memory_order_release);
 		}
 	}
 	// #964 (D-6): the panel DP — the multi-comp's shared one on the pipeline
@@ -26187,6 +26245,8 @@ service_apply_pending_mode(struct d3d11_service_system *sys,
 		push_mode_request_denied(c, req_mode, req_hw, deny);
 		return false;
 	}
+	// A request of this client is applied: an earlier denial is history.
+	c->mode_denied_not_focused.store(false, std::memory_order_release);
 
 	// The app has taken explicit control of the mode — suppress the one-shot
 	// deferred-3D warmup kick so it can't fight the request.
@@ -34319,6 +34379,15 @@ weave_force_3d_if_needed(struct d3d11_service_system *sys, struct d3d11_service_
 	// #961: DP first, events after confirmation.
 	// #965/#966: the present-owner submit path must not mutate mode/geometry
 	// inline — it queues the request and returns; the panel owner applies it.
+	//
+	// With skip_dp the transition records `hardware_display_3d` although no DP
+	// was asked ("dp=skipped" in the log). That is meant: the flag is the
+	// panel's intended state, which the wish now carries on this client's own
+	// DP, and it is what stops this helper from firing on every submit. It does
+	// NOT say that the panel DP was asked. Only an explicit request of the
+	// client does that; one that was denied is replayed by the render thread
+	// (pipeline_replay_denied_request, the mode_denied_no_dp replay), and that
+	// replay asks the DP whatever this flag says (apply_mode_transition).
 	bool landed = service_request_mode_transition(sys, c, mode_idx, true, /*skip_dp*/ mask_capable, "weave_3d",
 	                                              /*lease_required*/ true);
 	U_LOG_W("[weave_3d] present-owner: SR was 2D — forcing 3D (mode %u -> %u) so the eye tracker locks%s%s",

@@ -323,6 +323,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_override_wish_policy
 	     tests_comp_wish_replay_policy
 	     tests_comp_mode_lease_policy
+	     tests_comp_mode_request_policy
 	     tests_comp_weave_windows
 	     tests_comp_weave_mask_log
 	     tests_comp_panel_vote_policy
@@ -2212,6 +2213,11 @@ if(XRT_HAVE_D3D11)
 	# ADR-067 R4 -- the [weave_mask] diagnostic line. Pure header.
 	target_include_directories(
 		tests_comp_weave_mask_log PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# When the render thread replays a mode request that was denied NOT_FOCUSED
+	# before the focus reached the client's session state. Pure header, no device.
+	target_include_directories(
+		tests_comp_mode_request_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
 	# #3105 -- when the shared panel DP stops asking for 3D over a flat client.
 	# Pure header, no device.
