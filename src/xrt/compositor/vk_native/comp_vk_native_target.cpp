@@ -4131,9 +4131,9 @@ target_pt_live(const struct comp_vk_native_target *target)
 
 /*!
  * Whether the desktop scans our buffer out directly or composites it, from the
- * presentation feedback flags. A composited surface reaches glass one vblank
- * later at best than a directly scanned one (the desktop's own render pass),
- * which is the floor the #2068 lead and the #206 residual are read against.
+ * presentation feedback flags. A composited surface goes through the
+ * desktop's own render pass before scan-out, which can cost it a vblank
+ * against a directly scanned one; this says which case a run measured.
  * One WARN per debounced change, INFO after the first few (a window that
  * flaps between the two would otherwise log per change).
  */
@@ -4154,7 +4154,8 @@ target_note_zero_copy(struct comp_vk_native_target *target, bool zero_copy, cons
 	target->pf_zc_changes++;
 	const char *what =
 	    zero_copy ? "SCANS OUT this surface directly (zero copy" : "COMPOSITES this surface (no zero copy";
-	const char *floor = zero_copy ? "commit-to-glass can reach 1 vblank" : "commit-to-glass is 2 vblanks at best";
+	const char *floor =
+	    zero_copy ? "no desktop composite pass before scan-out" : "the desktop composites it before scan-out";
 	if (target->pf_zc_changes <= 4) {
 		U_LOG_W("#2068: %s — the desktop %s, %u presents in a row; change #%u): %s", kind, what,
 		        (unsigned)TARGET_ZC_DEBOUNCE, target->pf_zc_changes, floor);
