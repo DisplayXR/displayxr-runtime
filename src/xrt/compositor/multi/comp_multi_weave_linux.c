@@ -4846,6 +4846,252 @@ weave_windows_hw_event(struct multi_compositor *mc, bool screen_3d)
 }
 
 /*!
+ * Read what the panel does and tell the session when a read confirms a change.
+ * @p w is a window object of @p mc, its lock held; ww->hw_lock held. Called on
+ * a submit (weave_mask_report) and by the follow thread (@p from_follow) when
+ * the client rests.
+ *
+ * The display processor's own answer when it has one (this window's instance;
+ * the lens is the screen's), read at most every 250 ms and on every change of
+ * the mask's "any". Else the mask. A read is told only when the next read, a
+ * quarter of a second or more later, agrees (u_weave_hw_confirm): no
+ * 3D -> 2D -> 3D pair at bring-up while the lens is still coming up, and a
+ * real 2D is told 250 ms later. Without a read, the mask is the runtime's own
+ * fact and is told at once.
+ *
+ * After a change of the mask's "any", and while a candidate waits, the reads
+ * go on without a submit (u_weave_hw_followup_due, #3194): the follow thread is
+ * woken whenever that changes when the next read is due.
+ */
+static void
+weave_windows_hw_read_locked(
+    struct multi_compositor *mc, struct multi_weave_linux *w, bool mask_3d, int64_t now_ns, bool from_follow)
+{
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	bool panel_3d = mask_3d;
+	const bool mask_changed = ww->hw_read_mask_3d != mask_3d || ww->hw_read_ns == 0;
+	if (w->dp != NULL && w->engine_initialized &&
+	    (now_ns - ww->hw_read_ns > U_WEAVE_HW_CONFIRM_NS || mask_changed ||
+	     (from_follow && now_ns - ww->hw_read_ns >= U_WEAVE_HW_CONFIRM_NS))) {
+		if (mask_changed) {
+			ww->hw_follow_until_ns = now_ns + U_WEAVE_HW_FOLLOW_NS;
+		}
+		ww->hw_read_ns = now_ns;
+		ww->hw_read_mask_3d = mask_3d;
+		ww->hw_read_valid = xrt_display_processor_get_hardware_3d_state(w->dp, &panel_3d);
+		ww->hw_read_3d = panel_3d;
+		if (ww->hw_read_valid) {
+			if (u_weave_hw_confirm(ww->hw_event_state, &ww->hw_pending, &ww->hw_pending_ns, panel_3d,
+			                       now_ns, U_WEAVE_HW_CONFIRM_NS)) {
+				weave_windows_hw_event(mc, panel_3d);
+			}
+		}
+		if (ww->hw_thread_running) {
+			os_cond_signal(&ww->hw_cond); // the next read's time may have moved
+		}
+	}
+	if (!ww->hw_read_valid) {
+		ww->hw_pending = 0;
+		ww->hw_follow_until_ns = 0;
+		weave_windows_hw_event(mc, mask_3d);
+	}
+}
+
+/*!
+ * Is @p w one of @p ww's window objects? An address test only: @p w is not
+ * read. With g_wmask.lock held a registered window is alive.
+ */
+static bool
+weave_windows_owns(const struct multi_weave_linux_windows *ww, const struct multi_weave_linux *w)
+{
+	for (uint32_t i = 0; i < XRT_WEAVE_MAX_WINDOWS; i++) {
+		if (&ww->win[i].st == w) {
+			return true;
+		}
+	}
+	return false;
+}
+
+enum weave_hw_follow_result
+{
+	WEAVE_HW_FOLLOW_READ, //!< read (or no longer due)
+	WEAVE_HW_FOLLOW_BUSY, //!< every window that could read is in a submit
+	WEAVE_HW_FOLLOW_NONE, //!< no window of the session can read
+};
+
+/*!
+ * The follow thread's read: a window object of @p mc that has a display
+ * processor and whose lock is free reads the panel. Locks as the submit path
+ * takes them: g_wmask.lock, then the window's lock (TRY only, as
+ * weave_mask_report does for other windows: under g_wmask.lock a registered
+ * window is alive, and its teardown waits for its lock before it leaves the
+ * table), then hw_lock. The display processor is called under the window's
+ * lock, as on a submit.
+ */
+static enum weave_hw_follow_result
+weave_windows_hw_follow_read(struct multi_compositor *mc)
+{
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	struct multi_weave_linux *o = NULL;
+	bool busy = false;
+	pthread_mutex_lock(&g_wmask.lock);
+	for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES && o == NULL; i++) {
+		struct multi_weave_linux *c = g_wmask.states[i].w;
+		if (g_wmask.states[i].owner == 0 || c == NULL || !weave_windows_owns(ww, c)) {
+			continue;
+		}
+		if (os_mutex_trylock(&c->mutex) != 0) {
+			busy = true; // its submit reads itself, when due
+			continue;
+		}
+		if (c->win_object && c->dp != NULL && c->engine_initialized) {
+			o = c;
+		} else {
+			os_mutex_unlock(&c->mutex);
+		}
+	}
+	const bool mask_3d = g_wmask.screen.any;
+	pthread_mutex_unlock(&g_wmask.lock);
+	if (o == NULL) {
+		return busy ? WEAVE_HW_FOLLOW_BUSY : WEAVE_HW_FOLLOW_NONE;
+	}
+	const int64_t now_ns = os_monotonic_get_ns();
+	os_mutex_lock(&ww->hw_lock);
+	const int64_t due = u_weave_hw_followup_due(ww->hw_pending, ww->hw_pending_ns, ww->hw_read_ns,
+	                                            ww->hw_follow_until_ns, U_WEAVE_HW_CONFIRM_NS);
+	if (due != 0 && now_ns >= due) {
+		weave_windows_hw_read_locked(mc, o, mask_3d, now_ns, true);
+	}
+	os_mutex_unlock(&ww->hw_lock);
+	os_mutex_unlock(&o->mutex);
+	return WEAVE_HW_FOLLOW_READ;
+}
+
+/*!
+ * The follow-up read, as a ONE-SHOT (#3194): started when a read leaves one due
+ * (u_weave_hw_followup_due), it sleeps until then, takes it, and exits as soon
+ * as nothing more is due: a quarter to two and a quarter seconds after the
+ * mask's last change, or once a pending candidate is confirmed or dropped. A
+ * client that keeps submitting reads on its own and moves the due time on.
+ * No thread exists while nothing is due.
+ *
+ * Why not a thread that already waits: this engine has none that wakes without
+ * the client. The client's wait thread (comp_multi_compositor.c) sleeps until a
+ * layer commit, which a present-owner never makes; the system compositor's
+ * render loop runs only while a native session is up, holds render_lock over
+ * every client's frame (a display processor call there would stall them all),
+ * and would cost a check per frame for every client; the lift and bring-up
+ * threads exist only for a lift / a display processor creation.
+ */
+static void *
+weave_windows_hw_follow_thread(void *ptr)
+{
+	struct multi_compositor *mc = (struct multi_compositor *)ptr;
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	os_mutex_lock(&ww->hw_lock);
+	while (!ww->hw_thread_stop) {
+		const int64_t due = u_weave_hw_followup_due(ww->hw_pending, ww->hw_pending_ns, ww->hw_read_ns,
+		                                            ww->hw_follow_until_ns, U_WEAVE_HW_CONFIRM_NS);
+		const int64_t now_ns = os_monotonic_get_ns();
+		if (due == 0) {
+			break; // nothing more to read: the next read that leaves one due starts a new one
+		}
+		if (now_ns < due) {
+			(void)os_cond_wait_timeout_ns(&ww->hw_cond, &ww->hw_lock, (uint64_t)(due - now_ns));
+			continue;
+		}
+		os_mutex_unlock(&ww->hw_lock);
+		const enum weave_hw_follow_result r = weave_windows_hw_follow_read(mc);
+		os_mutex_lock(&ww->hw_lock);
+		if (r == WEAVE_HW_FOLLOW_NONE) {
+			// Nothing can read: stop following. The next submit reads again.
+			ww->hw_pending = 0;
+			ww->hw_follow_until_ns = 0;
+		} else if (r == WEAVE_HW_FOLLOW_BUSY && !ww->hw_thread_stop) {
+			(void)os_cond_wait_timeout_ns(&ww->hw_cond, &ww->hw_lock, 10 * U_TIME_1MS_IN_NS);
+		}
+	}
+	ww->hw_thread_running = false; // under hw_lock: a read after this starts a new one
+	os_mutex_unlock(&ww->hw_lock);
+	return NULL;
+}
+
+//! The follow-up's locks, once per session (on the client's thread).
+static bool
+weave_windows_hw_sync_ensure(struct multi_weave_linux_windows *ww)
+{
+	if (ww->hw_sync_initialized) {
+		return true;
+	}
+	if (os_mutex_init(&ww->hw_lock) != 0) {
+		return false;
+	}
+	if (os_cond_init(&ww->hw_cond) != 0) {
+		os_mutex_destroy(&ww->hw_lock);
+		return false;
+	}
+	ww->hw_sync_initialized = true;
+	return true;
+}
+
+/*!
+ * After a read on the client's thread (hw_lock NOT held): start the one-shot
+ * when a follow-up read is due and none runs. A finished one is joined first
+ * (it has already left its loop, so this does not wait on it).
+ */
+static void
+weave_windows_hw_follow_arm(struct multi_compositor *mc)
+{
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	os_mutex_lock(&ww->hw_lock);
+	const int64_t due = u_weave_hw_followup_due(ww->hw_pending, ww->hw_pending_ns, ww->hw_read_ns,
+	                                            ww->hw_follow_until_ns, U_WEAVE_HW_CONFIRM_NS);
+	const bool need = due != 0 && !ww->hw_thread_running && !ww->hw_thread_stop;
+	const bool join = need && ww->hw_thread_started;
+	os_mutex_unlock(&ww->hw_lock);
+	if (!need) {
+		return;
+	}
+	if (join) {
+		pthread_join(ww->hw_thread, NULL);
+		ww->hw_thread_started = false; // only this thread and fini touch it
+	}
+	os_mutex_lock(&ww->hw_lock);
+	bool started = false;
+	if (!ww->hw_thread_running) {
+		started = pthread_create(&ww->hw_thread, NULL, weave_windows_hw_follow_thread, mc) == 0;
+		ww->hw_thread_running = started;
+		ww->hw_thread_started = started;
+	}
+	os_mutex_unlock(&ww->hw_lock);
+	if (!started && !ww->hw_create_failed_logged) {
+		ww->hw_create_failed_logged = true;
+		U_LOG_W(
+		    "weave(v27): no follow-up thread for the panel's 2D/3D state; a change is told on a submit only");
+	}
+}
+
+//! Stop and join the follow-up, then free its locks (session end).
+static void
+weave_windows_hw_follow_stop(struct multi_weave_linux_windows *ww)
+{
+	if (ww == NULL || !ww->hw_sync_initialized) {
+		return;
+	}
+	os_mutex_lock(&ww->hw_lock);
+	ww->hw_thread_stop = true;
+	os_cond_signal(&ww->hw_cond);
+	os_mutex_unlock(&ww->hw_lock);
+	if (ww->hw_thread_started) {
+		pthread_join(ww->hw_thread, NULL);
+		ww->hw_thread_started = false;
+	}
+	os_cond_destroy(&ww->hw_cond);
+	os_mutex_destroy(&ww->hw_lock);
+	ww->hw_sync_initialized = false;
+}
+
+/*!
  * Window @p w (its lock held, on its client's thread) reports what it declares
  * now; @p contribution NULL = nothing (hidden, empty, destroyed). Then every
  * display processor the change concerns is brought up to date: this window's,
@@ -4940,33 +5186,17 @@ weave_mask_report(struct vk_bundle *vk,
 	const bool mask_3d = s->any;
 	pthread_mutex_unlock(&g_wmask.lock);
 	if (!forget && w->win_object && mc->weave_windows != NULL) {
-		// What the panel does: the display processor's own answer when it has
-		// one (this window's instance; the lens is the screen's), read at most
-		// every 250 ms and on every change of the mask's "any". Else the mask.
-		// A read is told only when the next read, a quarter of a second or
-		// more later, agrees (u_weave_hw_confirm): no 3D -> 2D -> 3D pair at
-		// bring-up while the lens is still coming up, and a real 2D is told
-		// 250 ms later. Without a read, the mask is the runtime's own fact and
-		// is told at once.
+		// What the panel does (weave_windows_hw_read_locked). A one-shot
+		// takes the reads that come due when the client rests.
 		struct multi_weave_linux_windows *ww = mc->weave_windows;
-		bool panel_3d = mask_3d;
-		if (w->dp != NULL && w->engine_initialized &&
-		    (now_ns - ww->hw_read_ns > U_WEAVE_HW_CONFIRM_NS || ww->hw_read_mask_3d != mask_3d ||
-		     ww->hw_read_ns == 0)) {
-			ww->hw_read_ns = now_ns;
-			ww->hw_read_mask_3d = mask_3d;
-			ww->hw_read_valid = xrt_display_processor_get_hardware_3d_state(w->dp, &panel_3d);
-			ww->hw_read_3d = panel_3d;
-			if (ww->hw_read_valid) {
-				if (u_weave_hw_confirm(ww->hw_event_state, &ww->hw_pending, &ww->hw_pending_ns,
-				                       panel_3d, now_ns, U_WEAVE_HW_CONFIRM_NS)) {
-					weave_windows_hw_event(mc, panel_3d);
-				}
-			}
+		const bool locked = weave_windows_hw_sync_ensure(ww); // else no follow-up either
+		if (locked) {
+			os_mutex_lock(&ww->hw_lock);
 		}
-		if (!ww->hw_read_valid) {
-			ww->hw_pending = 0;
-			weave_windows_hw_event(mc, mask_3d);
+		weave_windows_hw_read_locked(mc, w, mask_3d, now_ns, false);
+		if (locked) {
+			os_mutex_unlock(&ww->hw_lock);
+			weave_windows_hw_follow_arm(mc);
 		}
 	}
 }
@@ -6742,7 +6972,9 @@ comp_multi_weave_fini(struct multi_compositor *mc)
 		return;
 	}
 	// The window objects the client left behind, then its implicit window.
+	// The follow-up read first: it reads through the windows and tells mc.
 	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	weave_windows_hw_follow_stop(ww);
 	for (uint32_t i = 0; ww != NULL && i < XRT_WEAVE_MAX_WINDOWS; i++) {
 		if (ww->win[i].live) {
 			weave_window_teardown(mc, &ww->win[i]);

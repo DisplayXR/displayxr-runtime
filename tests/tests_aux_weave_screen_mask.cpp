@@ -629,6 +629,98 @@ TEST_CASE("hardware state: a lens change is told only when two reads 250 ms apar
 	REQUIRE(events == 3);
 }
 
+TEST_CASE("hardware state: a resting window's change is confirmed without another submit (#3194)")
+{
+	const int64_t ms = 1000 * 1000;
+	const int64_t q = U_WEAVE_HW_CONFIRM_NS;
+	const int64_t follow = U_WEAVE_HW_FOLLOW_NS;
+	REQUIRE(follow >= 4 * q);
+
+	// Never read: nothing due (the first read comes with a submit).
+	REQUIRE(u_weave_hw_followup_due(0, 0, 0, 0, q) == 0);
+	// Read long ago, nothing pending, no follow window: nothing due.
+	REQUIRE(u_weave_hw_followup_due(0, 0, 100 * ms, 0, q) == 0);
+	// A pending candidate is always followed: no sooner than 250 ms after it
+	// was first read, and 250 ms after the last read.
+	REQUIRE(u_weave_hw_followup_due(1, 100 * ms, 100 * ms, 0, q) == 350 * ms);
+	REQUIRE(u_weave_hw_followup_due(1, 100 * ms, 200 * ms, 0, q) == 450 * ms);
+	REQUIRE(u_weave_hw_followup_due(1, 300 * ms, 200 * ms, 0, q) == 550 * ms);
+	// Nothing pending but inside the follow window: the next read 250 ms on;
+	// past its end, none.
+	REQUIRE(u_weave_hw_followup_due(0, 0, 100 * ms, 2100 * ms, q) == 350 * ms);
+	REQUIRE(u_weave_hw_followup_due(0, 0, 2000 * ms, 2100 * ms, q) == 0);
+
+	// The engine, as weave_windows_hw_read_locked + the follow thread drive it.
+	uint8_t told = 0; // assumed 3D
+	uint8_t pending = 0;
+	int64_t pending_ns = 0;
+	int64_t read_ns = 0;
+	int64_t follow_until = 0;
+	int events = 0;
+	int64_t told_at = 0;
+	bool lens_3d = true;
+	auto read = [&](int64_t t, bool mask_changed) {
+		if (mask_changed) {
+			follow_until = t + follow;
+		}
+		read_ns = t;
+		if (u_weave_hw_confirm(told, &pending, &pending_ns, lens_3d, t, q)) {
+			told = lens_3d ? 2 : 1;
+			told_at = t;
+			events++;
+		}
+	};
+	// Run the follow thread until @p end: every read that comes due is taken.
+	auto rest_until = [&](int64_t end) {
+		for (;;) {
+			const int64_t due = u_weave_hw_followup_due(pending, pending_ns, read_ns, follow_until, q);
+			if (due == 0 || due > end) {
+				return;
+			}
+			read(due, false);
+		}
+	};
+
+	// 3D page up and confirmed 3D: nothing to tell, nothing pending.
+	read(0, true);
+	rest_until(5000 * ms);
+	REQUIRE(events == 0);
+	REQUIRE(u_weave_hw_followup_due(pending, pending_ns, read_ns, follow_until, q) == 0);
+
+	// The page goes 2D: one empty submit (the mask's "any" changes), then the
+	// client rests. The lens still reads 3D at that submit and switches 150 ms
+	// later. Without the follow thread no further read would ever come.
+	read(10000 * ms, true);
+	REQUIRE(events == 0);
+	REQUIRE(pending == 0);
+	lens_3d = false; // the display processor switched the lens
+	rest_until(10000 * ms + 2000 * ms);
+	REQUIRE(events == 1);
+	REQUIRE(told == 1);
+	// Told at the second read that agreed, 250 ms after the first 2D read.
+	REQUIRE(told_at == 10000 * ms + 2 * q);
+	// And the reads stop at the end of the follow window.
+	rest_until(20000 * ms);
+	REQUIRE(read_ns <= 10000 * ms + follow);
+	REQUIRE(u_weave_hw_followup_due(pending, pending_ns, read_ns, follow_until, q) == 0);
+
+	// Back to 3D the same way: one submit, then rest.
+	read(30000 * ms, true);
+	lens_3d = true;
+	rest_until(32000 * ms);
+	REQUIRE(events == 2);
+	REQUIRE(told == 2);
+
+	// A flicker read that is dropped by the next read is never told.
+	read(40000 * ms, true);
+	lens_3d = false;
+	read(40000 * ms + q, false); // candidate 2D
+	lens_3d = true;
+	rest_until(43000 * ms);
+	REQUIRE(events == 2);
+	REQUIRE(pending == 0);
+}
+
 TEST_CASE("weave session: its implicit window or window objects, never both")
 {
 	const auto none = U_WEAVE_SESSION_KIND_NONE;

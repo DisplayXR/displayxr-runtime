@@ -120,6 +120,43 @@ u_weave_hw_confirm(
 	return true;
 }
 
+//! How long after a change of the screen's mask the panel is still read when
+//! the client submits nothing more (a lens can take a few hundred ms to follow).
+#define U_WEAVE_HW_FOLLOW_NS (2000 * 1000 * 1000LL)
+
+/*!
+ * When to read the panel's state next on the engine's own, without a submit
+ * (#3194: a window that goes 2D submits empty once and then rests, so no
+ * submit would ever take the read that confirms the change).
+ *
+ * Reads stay @p confirm_ns apart, the spacing u_weave_hw_confirm counts on. A
+ * pending candidate is always followed until a read confirms or drops it; with
+ * none pending, reads go on while they fall before @p follow_until_ns (set
+ * when the mask's "any" changed: the read taken at once can still see the old
+ * state of a lens that has not switched yet).
+ *
+ * @param pending         the candidate (0 = none, 1 = 2D, 2 = 3D).
+ * @param pending_ns      when the candidate was first read.
+ * @param last_read_ns    when the panel was last read (0 = never).
+ * @param follow_until_ns the end of the follow window (0 = none).
+ * @param confirm_ns      the spacing between two reads.
+ * @return the monotonic time of the next read, or 0 = no read is needed.
+ */
+static inline int64_t
+u_weave_hw_followup_due(
+    uint8_t pending, int64_t pending_ns, int64_t last_read_ns, int64_t follow_until_ns, int64_t confirm_ns)
+{
+	if (last_read_ns == 0) {
+		return 0; // no read yet: the first one comes with a submit
+	}
+	const int64_t next = last_read_ns + confirm_ns;
+	if (pending != 0) {
+		const int64_t confirm_at = pending_ns + confirm_ns;
+		return next > confirm_at ? next : confirm_at;
+	}
+	return next <= follow_until_ns ? next : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

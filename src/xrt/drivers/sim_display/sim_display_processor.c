@@ -28,8 +28,10 @@
 #include "vk/vk_helpers.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
+#include "util/u_time.h"
 #include "os/os_time.h"
 
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -83,6 +85,16 @@
  * like a vendor lens would. Off by default, so default behaviour is unchanged.
  */
 #define debug_get_bool_option_sim_display_fake_lens() sim_display_setting_on("LENS")
+
+/*!
+ * #3194 — the fake lens follows its requests this many ms late (0 = at once),
+ * like a vendor lens that switches some frames after it is asked. Such a DP
+ * takes no area mask, so the desktop-Linux weave engine votes the screen's
+ * "is anything 3D" to it as a display-mode request, and a read taken at the
+ * submit that changed the mask still sees the old state: only a later read
+ * (the engine's follow-up, without a submit) sees the switch.
+ */
+#define debug_get_num_option_sim_display_lens_delay_ms() sim_display_setting_num("LENS_DELAY_MS", 0)
 
 // SPIR-V shader headers (generated at build time by spirv_shaders())
 #include "sim_display/shaders/fullscreen.vert.h"
@@ -172,6 +184,11 @@ struct sim_display_processor
 
 	//! SIM_DISPLAY_FAKE_LENS — the fake lens state (true = 3D, the default).
 	bool fake_lens_3d;
+	//! LENS_DELAY_MS (#3194): the requested state, when it was requested,
+	//! and how late the lens follows (0 = at once).
+	bool fake_lens_target_3d;
+	int64_t fake_lens_request_ns;
+	int64_t fake_lens_delay_ns;
 
 	/*!
 	 * Multi-screen M2: per-instance screen. Set when the DP was created for a
@@ -984,6 +1001,12 @@ sim_dp_request_display_mode(struct xrt_display_processor *xdp, bool enable_3d)
 		U_LOG_W("sim_display: fake lens %s -> %s (request_display_mode on DP %p)",
 		        sdp->fake_lens_3d ? "3D" : "2D", enable_3d ? "3D" : "2D", (void *)xdp);
 	}
+	if (sdp->fake_lens_delay_ns > 0) {
+		// The lens follows later (sim_dp_get_hardware_3d_state).
+		sdp->fake_lens_target_3d = enable_3d;
+		sdp->fake_lens_request_ns = (int64_t)os_monotonic_get_ns();
+		return true;
+	}
 	sdp->fake_lens_3d = enable_3d;
 	return true;
 }
@@ -995,6 +1018,13 @@ sim_dp_get_hardware_3d_state(struct xrt_display_processor *xdp, bool *out_is_3d)
 	struct sim_display_processor *sdp = sim_display_processor(xdp);
 	if (out_is_3d == NULL) {
 		return false;
+	}
+	if (sdp->fake_lens_delay_ns > 0 && sdp->fake_lens_target_3d != sdp->fake_lens_3d &&
+	    (int64_t)os_monotonic_get_ns() - sdp->fake_lens_request_ns >= sdp->fake_lens_delay_ns) {
+		U_LOG_W("sim_display: fake lens switched %s -> %s, %" PRId64 " ms after the request (LENS_DELAY_MS)",
+		        sdp->fake_lens_3d ? "3D" : "2D", sdp->fake_lens_target_3d ? "3D" : "2D",
+		        sdp->fake_lens_delay_ns / U_TIME_1MS_IN_NS);
+		sdp->fake_lens_3d = sdp->fake_lens_target_3d;
 	}
 	*out_is_3d = sdp->fake_lens_3d;
 	return true;
@@ -1383,6 +1413,20 @@ sim_display_processor_create_impl(enum sim_display_output_mode mode,
 		sdp->base_vk.base.request_display_mode = sim_dp_request_display_mode;
 		sdp->base_vk.base.get_hardware_3d_state = sim_dp_get_hardware_3d_state;
 		U_LOG_W("sim_display: SIM_DISPLAY_FAKE_LENS — this DP (%p) reports a switchable lens", (void *)sdp);
+		long delay_ms = debug_get_num_option_sim_display_lens_delay_ms();
+		delay_ms = delay_ms < 0 ? 0 : (delay_ms > 5000 ? 5000 : delay_ms);
+		if (delay_ms > 0) {
+			sdp->fake_lens_delay_ns = (int64_t)delay_ms * U_TIME_1MS_IN_NS;
+			sdp->fake_lens_target_3d = true;
+			// A lens that takes no area mask: the runtime votes to it instead.
+			sdp->base_vk.base.get_local_zone_caps = NULL;
+			sdp->base_vk.base.publish_local_zone_mask = NULL;
+			sdp->base_vk.base.clear_local_zone_mask = NULL;
+			U_LOG_W(
+			    "sim_display: the fake lens follows its requests %ld ms late and takes no area mask "
+			    "(LENS_DELAY_MS)",
+			    delay_ms);
+		}
 	}
 
 	// #224 / ADR-027 zone test double config (shared parser).

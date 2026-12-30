@@ -486,7 +486,7 @@ a `conv set` reaches the next re-describe.)
 is the one place sim-display reads a knob: `dp options sim-display` lists all
 of them (`TRACKING`, `TRACKING_PERIOD_MS`, `OUTPUT`, `FORCE_MODE`, `WIDTH_M`,
 `HEIGHT_M`, `NOMINAL_Z_M`, `PIXEL_W`/`PIXEL_H`, `STRICT_PANEL`,
-`INTERLACE_PERIOD`, `METAL_SNAP_PERIOD`, `LENS`, `WEAVE_SCOPE`, `ZONE_*`,
+`INTERLACE_PERIOD`, `METAL_SNAP_PERIOD`, `LENS`, `LENS_DELAY_MS`, `WEAVE_SCOPE`, `ZONE_*`,
 `WISH_QUANTIZE`, `LIFT*`, `STEREO_CAMERA*`, `WEBCAM_*`). The former
 `SIM_DISPLAY_<X>` / `SIM_DISPLAY_FAKE_<X>` environment names stay aliases for
 **one release** (a deprecation WARN once per key), read in that shim and
