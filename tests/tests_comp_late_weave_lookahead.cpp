@@ -155,3 +155,28 @@ TEST_CASE("late weave lookahead: display-time error accumulator")
 	CHECK(e.within_half_period == 2);
 	late_weave_display_err_add(nullptr, 1, P60); // no crash
 }
+
+TEST_CASE("late weave lookahead: the split point does not change the answer, only the stamp must match")
+{
+	// One steady frame: xrWaitFrame at 0, app render 4 ms, pacing wait 9 ms,
+	// acquire 2 ms, first pixel 31 ms after xrWaitFrame. Wherever the frame
+	// is split (before the pacing wait, after it, after the acquire), the two
+	// halves add up to the same wait -> first pixel, provided both halves use
+	// the SAME stamp.
+	const uint64_t lit = 31 * MS;
+	const uint64_t splits[] = {4 * MS, 13 * MS, 15 * MS};
+	for (uint64_t split : splits) {
+		late_weave_r_window w = {};
+		for (int i = 0; i < LATE_WEAVE_R_WINDOW; i++) {
+			late_weave_r_window_add(&w, lit - split);
+		}
+		CHECK(late_weave_lookahead_from_window_ns((double)split, &w, (double)P60) == lit);
+	}
+	// Mixing stamps (app half to the pre-acquire stamp, interval from the
+	// post-acquire one) loses the acquire: that is the bug the shared stamp avoids.
+	late_weave_r_window w = {};
+	for (int i = 0; i < LATE_WEAVE_R_WINDOW; i++) {
+		late_weave_r_window_add(&w, lit - 15 * MS);
+	}
+	CHECK(late_weave_lookahead_from_window_ns(13.0 * MS, &w, (double)P60) == lit - 2 * MS);
+}

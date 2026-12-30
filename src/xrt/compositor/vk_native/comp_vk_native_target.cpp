@@ -901,6 +901,9 @@ struct comp_vk_native_target
 	 * present, and scored against that present's real time (la_err).
 	 */
 	struct late_weave_r_window la_rwin;
+	//! This frame's horizon start: right after its image was acquired (0 =
+	//! none yet, or DXR_WEAVE_HORIZON_AFTER_ACQUIRE=0: weave_start_ns is used).
+	uint64_t horizon_start_ns;
 	uint64_t la_wait_display_ns;  //!< noted at xrWaitFrame, taken by the next app weave
 	uint64_t la_frame_display_ns; //!< the current app weave's display time, taken by its present
 	struct late_weave_display_err la_err;
@@ -4803,6 +4806,9 @@ target_feed_vblank_grid(struct comp_vk_native_target *target)
 		target->residual_ns = r;
 		target->residual_samples++;
 		comp_residual_window_add(&target->residual_win, r);
+#ifdef XRT_OS_LINUX_DESKTOP
+		late_weave_r_window_add(&target->la_rwin, r); // #867 (a driver with display timing)
+#endif
 #ifdef XRT_OS_ANDROID
 		if (dxr_queue_drain_enabled()) {
 			target_queue_drain_on_residual(target, timings[i].presentID, r, now_ns);
@@ -5412,6 +5418,69 @@ comp_vk_native_target_consume_acquire_signal(struct comp_vk_native_target *targe
 	vk->vkQueueWaitIdle(queue);
 }
 
+#ifdef XRT_OS_LINUX_DESKTOP
+/*!
+ * Where the published weave->scanout horizon of this frame starts: after the
+ * image acquire (DXR_WEAVE_HORIZON_AFTER_ACQUIRE, default on), else the weave
+ * start the pacing tiers stamped.
+ */
+static uint64_t
+target_horizon_start(const struct comp_vk_native_target *target)
+{
+	return target->horizon_start_ns != 0 ? target->horizon_start_ns : target->weave_start_ns;
+}
+
+/*!
+ * DXR_WEAVE_HORIZON_AFTER_ACQUIRE=0: start the #206 horizon (and the #867
+ * lookahead's split point) at the pre-acquire weave stamp, as before.
+ */
+static bool
+dxr_horizon_after_acquire(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("DXR_WEAVE_HORIZON_AFTER_ACQUIRE");
+		v = (e != nullptr && e[0] == '0') ? 0 : 1;
+		if (v == 0) {
+			U_LOG_W(
+			    "#206: DXR_WEAVE_HORIZON_AFTER_ACQUIRE=0 — the weave->scanout horizon starts before the "
+			    "image acquire (a blocking acquire is counted in it)");
+		}
+	}
+	return v == 1;
+}
+
+/*!
+ * #2119/#867: xrWaitFrame -> this frame's horizon start, the app-side half of
+ * the lookahead. Called once the frame has its image (acquired or held), so
+ * the split point is the same stamp every measured weave->scanout sample
+ * starts from (target_horizon_start): the two halves then add up to
+ * xrWaitFrame return -> first pixel whatever the pacing tier and the acquire
+ * did in between. A repaint is not an app frame and leaves the mark for the
+ * app weave that follows.
+ */
+static void
+target_note_app_weave_start(struct comp_vk_native_target *target, bool is_repaint)
+{
+	if (is_repaint) {
+		return;
+	}
+	const uint64_t start = target_horizon_start(target);
+	if (target->pw_wait_frame_ns != 0 && start > target->pw_wait_frame_ns) {
+		const double phi = (double)(start - target->pw_wait_frame_ns);
+		if (phi < 250e6) {
+			target->pw_wait_to_weave_ema_ns = target->pw_wait_to_weave_ema_ns == 0.0
+			                                      ? phi
+			                                      : target->pw_wait_to_weave_ema_ns * 0.9 + phi * 0.1;
+		}
+	}
+	target->pw_wait_frame_ns = 0;
+	// The display time this app frame was promised rides to its present.
+	target->la_frame_display_ns = target->la_wait_display_ns;
+	target->la_wait_display_ns = 0;
+}
+#endif
+
 xrt_result_t
 comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
                                  uint32_t *out_index,
@@ -5499,6 +5568,9 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 	 * Also feeds weave_cost_ns, which nothing reads unless a tier engages.
 	 */
 	target->weave_start_ns = os_monotonic_get_ns();
+#ifdef XRT_OS_LINUX_DESKTOP
+	target->horizon_start_ns = 0; // set once this frame's image is acquired
+#endif
 
 	bool have_fb_pacing = false;
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -6230,32 +6302,6 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 		}
 	}
 
-	/*
-	 * #2119/#867: xrWaitFrame -> weave start, the app-side half of the
-	 * lookahead. Taken here, once every pacing tier above has re-stamped
-	 * weave_start_ns (present_wait, feedback pacing, the grid, or none of them
-	 * and the unconditional stamp), because that stamp is also where every
-	 * measured weave->scanout sample starts: the two halves then add up to
-	 * xrWaitFrame return -> first pixel in every tier. Was taken in the
-	 * present_wait tier only, so an enable1 app (no present_wait) never had
-	 * the app half and kept the period x 2 constant. A repaint is not an app
-	 * frame and leaves the mark for the app weave that follows.
-	 */
-	if (!is_repaint) {
-		if (target->pw_wait_frame_ns != 0 && target->weave_start_ns > target->pw_wait_frame_ns) {
-			const double phi = (double)(target->weave_start_ns - target->pw_wait_frame_ns);
-			if (phi < 250e6) {
-				target->pw_wait_to_weave_ema_ns =
-				    target->pw_wait_to_weave_ema_ns == 0.0
-				        ? phi
-				        : target->pw_wait_to_weave_ema_ns * 0.9 + phi * 0.1;
-			}
-		}
-		target->pw_wait_frame_ns = 0;
-		// The display time this app frame was promised rides to its present.
-		target->la_frame_display_ns = target->la_wait_display_ns;
-		target->la_wait_display_ns = 0;
-	}
 #endif
 
 	/*
@@ -6279,6 +6325,10 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 #endif
 			target->current_index = target->held_index;
 			*out_index = target->current_index;
+#ifdef XRT_OS_LINUX_DESKTOP
+			// No acquire ran: the horizon starts at the weave stamp.
+			target_note_app_weave_start(target, is_repaint);
+#endif
 			return XRT_SUCCESS;
 		}
 	}
@@ -6463,6 +6513,20 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 		                                  target->vblank_grid.period_ns, acq_end_ns);
 	}
 #endif
+#ifdef XRT_OS_LINUX_DESKTOP
+	/*
+	 * The #206 horizon starts HERE, after the acquire, as on Android (#2629):
+	 * a FIFO acquire blocks until the desktop releases a buffer, and the eye
+	 * sample the horizon is for is taken after it (the DP weaves later still).
+	 * Counted in, it overstated the published horizon by the acquire wait and
+	 * inflated the grid tier's weave budget. With feedback pacing bounding the
+	 * queue the acquire rarely blocks, so the two stamps then nearly agree.
+	 */
+	if (dxr_horizon_after_acquire()) {
+		target->horizon_start_ns = os_monotonic_get_ns();
+	}
+	target_note_app_weave_start(target, is_repaint);
+#endif
 
 	if (acquire_sem != VK_NULL_HANDLE) {
 		// #2095 / ADR-055: the caller's semaphore now carries one pending
@@ -6613,7 +6677,7 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 	// (Linux twin of the Windows block above). Never for an uncounted present.
 	uint64_t pw_id = 0;
 	// Captured now: the counted-present block below consumes weave_start_ns.
-	const uint64_t pw_weave_start = target->weave_start_ns;
+	const uint64_t pw_weave_start = target_horizon_start(target);
 	VkPresentIdKHR pw_present_id = {};
 	if (counted && present_info.pNext == NULL && target_present_wait_fn(target) != nullptr) {
 		pw_id = ++target->present_id_counter;
@@ -6659,6 +6723,9 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		const uint32_t slot = present_time.presentID % 16;
 		target->residual_ring[slot].id = present_time.presentID;
 		target->residual_ring[slot].weave_start_ns = target->weave_start_ns;
+#ifdef XRT_OS_LINUX_DESKTOP
+		target->residual_ring[slot].weave_start_ns = target_horizon_start(target);
+#endif
 #ifdef XRT_OS_ANDROID
 		// #2629: on Android the published #206 horizon is post-acquire weave
 		// start -> actual present (a blocking acquire is not horizon the eye
@@ -6689,7 +6756,7 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		pf_req_seq = ++target->pf_seq;
 		target->pf_ring[pf_req_seq % 16].fwd_seq = fwd_seq;
 		target->pf_ring[pf_req_seq % 16].seq = pf_req_seq;
-		target->pf_ring[pf_req_seq % 16].weave_start_ns = target->weave_start_ns;
+		target->pf_ring[pf_req_seq % 16].weave_start_ns = target_horizon_start(target);
 		target->pf_ring[pf_req_seq % 16].aimed_vblank_ns = target->lw_aimed_vblank_ns;
 		target->pf_ring[pf_req_seq % 16].commit_ns = 0;
 		target->pf_ring[pf_req_seq % 16].display_ns = target->la_frame_display_ns;
@@ -6732,7 +6799,7 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		present_info.pNext = &pt_id2;
 		const uint32_t slot = (uint32_t)(pt_id % 16);
 		target->pt_ring[slot].id = pt_id;
-		target->pt_ring[slot].weave_start_ns = target->weave_start_ns;
+		target->pt_ring[slot].weave_start_ns = target_horizon_start(target);
 		target->pt_ring[slot].fwd_seq = fwd_seq;
 		target->pt_ring[slot].display_ns = target->la_frame_display_ns;
 	}
@@ -6787,6 +6854,16 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		 */
 		if (target->weave_start_ns != 0) {
 			uint64_t cost = os_monotonic_get_ns() - target->weave_start_ns;
+#ifdef XRT_OS_LINUX_DESKTOP
+			// A blocking acquire is the queue, not the weave (as #2629 on Android).
+			if (target->horizon_start_ns > target->weave_start_ns) {
+				const uint64_t queue_ns = target->horizon_start_ns - target->weave_start_ns;
+				if (queue_ns < cost) {
+					cost -= queue_ns;
+				}
+			}
+			target->horizon_start_ns = 0;
+#endif
 #ifdef XRT_OS_ANDROID
 			// #2629: a blocking acquire is the queue, not the weave. Left in,
 			// it inflated the budget until the grid tier stopped pacing.
