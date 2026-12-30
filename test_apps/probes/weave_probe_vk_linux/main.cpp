@@ -2961,6 +2961,7 @@ run_windows_locate(XrInstance instance, XrSession session, int seconds)
 	int locates = 0, failed = 0, wrong_canvas = 0;
 	XrFovf first[2] = {};
 	XrFovf last[2] = {};
+	long last_tick_s = -1;
 	struct timespec t0;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (;;) {
@@ -3000,6 +3001,14 @@ run_windows_locate(XrInstance instance, XrSession session, int seconds)
 				first[i] = views[0].fov;
 			}
 			last[i] = views[0].fov;
+			// Once a second, window 0's view: shows whether the views follow a
+			// moving viewer over the run, not only at its two ends.
+			const long el_ms = (ts.tv_sec - t0.tv_sec) * 1000 + (ts.tv_nsec - t0.tv_nsec) / 1000000;
+			if (i == 0 && el_ms / 1000 != last_tick_s) {
+				last_tick_s = el_ms / 1000;
+				LOG("windows-locate: t=%2lds window 0 left view fov L=%.2f R=%.2f deg", last_tick_s,
+				    (double)views[0].fov.angleLeft * 57.2958, (double)views[0].fov.angleRight * 57.2958);
+			}
 		}
 		usleep(5 * 1000);
 	}
