@@ -893,6 +893,9 @@ struct comp_gl_compositor
 	 */
 	struct os_mutex mutex;
 
+	//! #3177: the window-derived view size was capped to the atlas once (log once).
+	bool view_cap_clamp_warned;
+
 	//! #868: the repaint loop. See gl_repaint_thread.
 	//! os_* primitives, not std::, because this struct is U_TYPED_CALLOC'd —
 	//! calloc runs no constructors, so a std::mutex/std::thread member here
@@ -8494,6 +8497,22 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 					if (win_w > 0 && win_h > 0) {
 						u_tiling_compute_canvas_view(mode, win_w, win_h,
 						                             &c->view_width, &c->view_height);
+						// The GL atlas is allocated once at the worst case and
+						// never grows (u_tiling_tile_layout_needs_atlas_grow), so
+						// a client area larger than the display must not ask for
+						// a grid wider than it: on the D3D11 hub such a frame is
+						// refused (COPY EXTENT MISMATCH, the picture stands
+						// still), on the GL legs it is clipped (#3177).
+						if (u_tiling_cap_view_to_swapchain(mode->tile_columns, mode->tile_rows,
+						                                   c->atlas_tex_width, c->atlas_tex_height,
+						                                   &c->view_width, &c->view_height) &&
+						    !c->view_cap_clamp_warned) {
+							c->view_cap_clamp_warned = true;
+							U_LOG_W("GL view size capped to %ux%u: the window (%ux%u) asks for more than "
+							        "the %ux%u atlas holds on a %ux%u grid (#3177; logged once)",
+							        c->view_width, c->view_height, win_w, win_h, c->atlas_tex_width,
+							        c->atlas_tex_height, mode->tile_columns, mode->tile_rows);
+						}
 					}
 				}
 #endif
