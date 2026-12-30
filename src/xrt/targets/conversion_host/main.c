@@ -170,6 +170,16 @@ main(int argc, char *argv[])
 			        (unsigned long long)opened_luid);
 		}
 	}
+#elif defined(CONV_HOST_HAVE_IOSURFACE)
+	// macOS GPU lane: IOSurfaces need no device here (the provider brings its
+	// own Metal device; an IOSurface is not tied to one). A non-zero
+	// --adapter-luid is the service saying it runs the lane (conv_host_wire.h).
+	bool iosurface = false;
+	if (args.has_adapter_luid && args.adapter_luid != 0) {
+		iosurface = true;
+		opened_luid = args.adapter_luid;
+		U_LOG_W("conversion host: IOSurface GPU lane (adapter id %016llx)", (unsigned long long)opened_luid);
+	}
 #else
 	if (args.has_adapter_luid) {
 		U_LOG_I("conversion host: adapter LUID ignored on this platform (CPU lane only)");
@@ -194,6 +204,9 @@ main(int argc, char *argv[])
 		    .provider = &provider,
 		    .d3d11 = d3d11,
 		    .vk = vk,
+#ifdef CONV_HOST_HAVE_IOSURFACE
+		    .iosurface = iosurface,
+#endif
 		    .adapter_luid = opened_luid,
 		    .idle_exit_ms = args.idle_exit_ms,
 		};

@@ -50,6 +50,11 @@ else()
 			target_link_libraries(conv_host_core PUBLIC Vulkan::Vulkan)
 			target_compile_definitions(conv_host_core PUBLIC CONV_HOST_HAVE_VK)
 		endif()
+	elseif(APPLE)
+		# The macOS GPU lane (conv_host_iosurface.h): global IOSurfaces by ID.
+		target_sources(conv_host_core PRIVATE conv_host_iosurface.c conv_host_iosurface.h)
+		target_link_libraries(conv_host_core PUBLIC "-framework IOSurface" "-framework CoreFoundation")
+		target_compile_definitions(conv_host_core PUBLIC CONV_HOST_HAVE_IOSURFACE)
 	endif()
 endif()
 

@@ -704,6 +704,11 @@ handle_output_image(struct proxy *p,
 			U_LOG_W("[conv:%s] host output %u: unusable CPU section", p->provider_id, oi.index);
 			return;
 		}
+	} else if (conv_host_wire_image_by_id(o.img.memory_kind)) {
+		// macOS lane: no descriptor rides the frame; the ID does (conv_host_wire.h).
+		os_native_handle_close(h);
+		o.gpu_handle = o.shm_offset != 0 ? o.shm_offset : OS_NATIVE_HANDLE_INVALID;
+		o.shm_offset = 0;
 	} else {
 		o.gpu_handle = h; // opened by the worker (gpu ops run there)
 	}
@@ -720,7 +725,9 @@ handle_output_image(struct proxy *p,
 	os_mutex_unlock(&p->m);
 	if (slot == NULL) {
 		px_shm_close(&o.shm);
-		os_native_handle_close(o.gpu_handle);
+		if (!conv_host_wire_image_by_id(o.img.memory_kind)) {
+			os_native_handle_close(o.gpu_handle);
+		}
 	}
 }
 
@@ -1138,8 +1145,9 @@ release_outputs(struct proxy *p, struct px_output *outs, uint32_t n, struct px_s
 		if (outs[i].gpu_ctx != NULL && p->have_gpu) {
 			p->gpu.close_output(p->gpu.ud, outs[i].gpu_ctx);
 		}
-		if (outs[i].gpu_handle != OS_NATIVE_HANDLE_INVALID && outs[i].gpu_handle != 0) {
-			os_native_handle_close(outs[i].gpu_handle);
+		if (outs[i].gpu_handle != OS_NATIVE_HANDLE_INVALID && outs[i].gpu_handle != 0 &&
+		    !conv_host_wire_image_by_id(outs[i].img.memory_kind)) {
+			os_native_handle_close(outs[i].gpu_handle); // an ID (macOS lane) is no descriptor
 		}
 	}
 	for (uint32_t i = 0; i < ns; i++) {
@@ -2115,10 +2123,20 @@ push_slot(struct proxy *p, int32_t si, const struct xrt_conv_image *img, uint32_
 	struct conv_host_wire_register_image ri;
 	conv_host_wire_init(&ri, sizeof(ri));
 	ri.index = (uint32_t)si;
-	xrt_conv_wire_pack_image(&svc, role, cpu ? p->scratch_base + scratch_off : 0, &ri.image);
+	// macOS lane: the image travels as its ID, no descriptor (conv_host_wire.h).
+	const bool by_id = !cpu && conv_host_wire_image_by_id(svc.memory_kind);
+	uint64_t wire_id = 0;
+	if (by_id) {
+		wire_id = p->gpu.input_wire_id != NULL ? p->gpu.input_wire_id(p->gpu.ud, &svc) : 0;
+		if (wire_id == 0) {
+			U_LOG_W("[conv:%s] input image kind 0x%x has no ID to send", p->provider_id, svc.memory_kind);
+			return false;
+		}
+	}
+	xrt_conv_wire_pack_image(&svc, role, cpu ? p->scratch_base + scratch_off : wire_id, &ri.image);
 	uint64_t hs[2];
 	uint32_t nh = 0;
-	if (!cpu) {
+	if (!cpu && !by_id) {
 		hs[nh++] = svc.handle;
 		if (svc.sync.kind != XRT_CONV_SYNC_NONE && svc.sync.kind != XRT_CONV_SYNC_KEYED_MUTEX) {
 			hs[nh++] = svc.sync.handle;

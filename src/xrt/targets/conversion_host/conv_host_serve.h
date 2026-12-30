@@ -44,6 +44,7 @@ struct conv_host_serve_config
 	struct conv_host_provider *provider; //!< loaded
 	struct conv_host_d3d11 *d3d11;       //!< NULL = CPU lane only
 	struct conv_host_vk *vk;             //!< POSIX GPU lane (conv_host_vk.h); NULL = CPU lane only
+	bool iosurface;                      //!< macOS GPU lane: global IOSurfaces by ID (conv_host_wire.h)
 	uint64_t adapter_luid;               //!< what hello reports (0 = CPU only)
 	uint32_t idle_exit_ms;
 };
