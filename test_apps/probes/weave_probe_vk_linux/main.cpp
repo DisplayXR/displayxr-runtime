@@ -231,6 +231,11 @@ probe_now_ms(void)
 
 // --bind-logical=LX,LY,SCALE: chain an XrWeaveWindowLogicalOriginDXR (v12) on the first bind.
 static bool g_bind_logical = false;
+// Exact pixel checks (a rect's centre is one view's colour) hold only for the
+// reference display processor, sim-display. A real interlacing weave mixes the
+// subpixels of every view into each output pixel, so on any other display the
+// colour checks are skipped with a log line (the dumps are still written).
+static bool g_exact_pixels = true;
 static XrOffset2Di g_bind_logical_origin = {0, 0};
 static float g_bind_logical_scale = 0.0f;
 // --move-to=X,Y,LX,LY,SCALE (repeatable, up to 4; #2218 item 6): re-bind the window
@@ -2471,6 +2476,10 @@ windows_check(Vk &vk, ProbeWindow &pw, bool want_red, const char *what, const st
 	if (!dump.empty()) {
 		dump_ppm(px, pw.w, pw.h, dump);
 	}
+	if (!g_exact_pixels) {
+		LOG("%s: colour check skipped (the display processor is not sim-display)", what);
+		return true;
+	}
 	uint8_t r, g, b, a;
 	sample(px, pw.w, pw.rect.offset.x + pw.rect.extent.width / 2, pw.rect.offset.y + pw.rect.extent.height / 2, &r,
 	       &g, &b, &a);
@@ -2787,6 +2796,35 @@ run_windows(Vk &vk,
 			}
 			return n;
 		};
+		// A real display processor reports what the panel does a few times a
+		// second, so the event comes some time after the submits. Keep both
+		// windows submitting (pattern w0/w1, rect_count) and polling for up to
+		// 2 s until an event for want_3d arrives, then 0.5 s more: no second
+		// event may follow. Returns the number of hardware-state events seen.
+		auto wait_event = [&](int want_3d, int w0, int w1, int *last_3d) {
+			const uint32_t rects = want_3d ? 1u : 0u;
+			int n = 0;
+			struct timespec t0, ts;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			long settle_ms = -1;
+			for (;;) {
+				XrWeaveWindowStateDXR st;
+				(void)windows_submit(vk, session, pfn_submit, win[0], w0, rects, &st);
+				(void)windows_submit(vk, session, pfn_submit, win[1], w1, rects, &st);
+				n += drain(last_3d);
+				clock_gettime(CLOCK_MONOTONIC, &ts);
+				const long ms = (ts.tv_sec - t0.tv_sec) * 1000 + (ts.tv_nsec - t0.tv_nsec) / 1000000;
+				if (settle_ms < 0 && n > 0 && *last_3d == want_3d) {
+					settle_ms = ms;
+					LOG("windows: hardware-state event (%s) after %ld ms", want_3d ? "3D" : "2D", ms);
+				}
+				if ((settle_ms >= 0 && ms - settle_ms >= 500) || (settle_ms < 0 && ms >= 2000)) {
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+			}
+			return n;
+		};
 		int last = -1;
 		(void)drain(&last); // whatever came before this leg
 		XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR, s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
@@ -2794,7 +2832,7 @@ run_windows(Vk &vk,
 		          windows_submit(vk, session, pfn_submit, win[1], 0, 0, &s1) &&
 		          s0 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR && s1 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR;
 		last = -1;
-		int n = drain(&last);
+		int n = wait_event(0, 0, 0, &last);
 		ok = ok && n == 1 && last == 0;
 		LOG("windows: both windows empty -> %d hardware-state event(s), last %s "
 		    "(%s)",
@@ -2806,7 +2844,7 @@ run_windows(Vk &vk,
 		     windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
 		     s0 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR && s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR;
 		last = -1;
-		n = drain(&last);
+		n = wait_event(1, 0, 1, &last);
 		ok = ok && n == 1 && last == 1;
 		LOG("windows: both weaving again -> %d hardware-state event(s), last %s "
 		    "(%s)",
@@ -3164,6 +3202,16 @@ main(int argc, char **argv)
 	sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
 	XrSystemId system_id = XR_NULL_SYSTEM_ID;
 	XR_CHECK(xrGetSystem(instance, &sgi, &system_id));
+	{
+		XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
+		if (XR_SUCCEEDED(xrGetSystemProperties(instance, system_id, &sp))) {
+			g_exact_pixels = strstr(sp.systemName, "Sim 3D Display") != nullptr;
+			LOG("system '%s': %s", sp.systemName,
+			    g_exact_pixels ? "sim-display, exact pixel checks on"
+			                   : "not sim-display, colour checks on woven pixels are skipped (a real weave "
+			                     "mixes the views in every pixel)");
+		}
+	}
 
 	PanelRect panel;
 	// Metres per panel pixel, the square pitch the runtime derives the weave
