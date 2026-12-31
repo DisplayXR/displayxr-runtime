@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- Copyright 2026, The DisplayXR Project. SPDX-License-Identifier: BSL-1.0
+     Test page of window_check.py: one 3D picture (a colour per eye) in a frame of flat markers
+     and colour swatches. The page reports where everything is, in CSS pixels, so the camera
+     check needs no window geometry and survives moves, resizes and zoom. -->
+<meta charset="utf-8">
+<title>WQA</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #333; overflow: hidden; }
+  body { display: grid; grid-template-rows: auto 1fr auto; }
+  .bar { display: flex; justify-content: space-between; align-items: center; padding: 1.2vmin; }
+  .mk { width: 15vmin; height: 15vmin; background: #fff; padding: 2vmin; }
+  .mk img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+  .sw { width: 11vmin; height: 15vmin; }
+  canvas { width: 94vw; height: 100%; margin: 0 auto; display: block; min-height: 0; }
+  #cell { min-height: 0; }
+</style>
+<div class="bar"><div class="mk" data-c="0"><img></div>
+  <div class="sw" data-s="red"></div><div class="sw" data-s="blue"></div>
+  <div class="sw" data-s="white"></div><div class="sw" data-s="black"></div>
+  <div class="mk" data-c="1"><img></div></div>
+<div id="cell"><canvas id="tile"></canvas></div>
+<div class="bar"><div class="mk" data-c="2"><img></div>
+  <div class="sw" data-s="black"></div><div class="sw" data-s="white"></div>
+  <div class="sw" data-s="blue"></div><div class="sw" data-s="red"></div>
+  <div class="mk" data-c="3"><img></div></div>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const k = Number(q.get('k')), view = q.get('view') || 'rb';
+document.title = q.get('title');
+const lv = Number(q.get('level')) || 150;     // full white would be cut off by the camera
+const col = { red: [lv, 0, 0], blue: [0, 0, lv], white: [lv, lv, lv], black: [0, 0, 0] };
+document.querySelectorAll('.sw').forEach((e) => { e.style.background = `rgb(${col[e.dataset.s]})`; });
+document.querySelectorAll('.mk').forEach((e) => { e.style.background = `rgb(${col.white})`; });
+const canvas = document.getElementById('tile');
+document.querySelectorAll('.mk').forEach((m) => { m.firstElementChild.src = `/marker/${k * 4 + Number(m.dataset.c)}.png`; });
+const st = { k, view, level: lv, supported: null, error: null };
+let wall = null, tile = null;
+const box = (el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
+async function report() {
+  const s = { ...st, dpr: devicePixelRatio, inner: [innerWidth, innerHeight], canvas: box(canvas),
+    markers: [...document.querySelectorAll('.mk img')].map(box),
+    swatches: [...document.querySelectorAll('.sw')].map((e) => ({ name: e.dataset.s, box: box(e) })),
+    tracking: wall?.trackingState ?? null, woven: tile?.wovenState ?? null, withheld: tile?.withheldReason ?? null };
+  try {
+    const want = await (await fetch('/state', { method: 'POST', body: JSON.stringify(s) })).json();
+    if (want.view !== view || want.level !== lv) {
+      q.set('view', want.view); q.set('level', want.level); location.search = q; return;
+    }
+  } catch { /* the check ended */ }
+  setTimeout(report, 400);
+}
+report();
+try {
+  if (view !== 'off') {
+    const { createInline3D } = await import(q.get('sdk'));
+    wall = await createInline3D();
+    st.supported = !!wall.supported;
+    if (wall.supported) tile = wall.addImage(canvas, `/sbs/${view}.png`, { viewerIndependent: false });
+    else st.error = String(wall.error || 'inline 3D not supported');
+  }
+} catch (e) { st.supported = false; st.error = String(e); }
+if (!tile) {   // flat fallback, so that a window without 3D looks like one
+  const c = canvas.getContext('2d'); canvas.width = 64; canvas.height = 64;
+  c.fillStyle = `rgb(${col.red})`; c.fillRect(0, 0, 64, 64);
+}
+</script>

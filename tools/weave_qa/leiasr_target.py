@@ -233,21 +233,25 @@ class StereoCameraTarget:
         self.minutes = minutes
         self.timeout_s = timeout_s
         self.log = log
+        self._eol = "\n"
+        self._before_after = None             # (text before, text written): unchanged = put back exactly
         self._originals = None                # the keys' values before the switch; None = not switched
         self.independent = False              # the tracker has independent face / camera targets
         self.status = None                    # the tracker's status once switched
 
     def _read_ini(self):
         try:
-            with open(self.ini, encoding="utf-8") as f:
-                return f.read()
+            with open(self.ini, encoding="utf-8", newline="") as f:
+                raw = f.read()
+            self._eol = "\r\n" if "\r\n" in raw else "\n"      # SR Service writes CRLF: keep it
+            return raw.replace("\r\n", "\n")
         except FileNotFoundError:
             return ""
 
     def _write(self, text):
         tmp = self.ini + ".weave_qa.tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text.replace("\n", self._eol))
         # The tracker re-reads sr_config.ini on every change and can hold it open for a moment;
         # Windows then refuses the replace. Retry briefly instead of failing the run.
         for attempt in range(20):
@@ -295,7 +299,8 @@ class StereoCameraTarget:
             values = {"tracking_target": "stereo_camera", "tracking_target_until": str(until)}
             if self.independent:
                 values.update({"face_tracking": "off", "stereo_camera_tracking": "on"})
-            self._write(_set_service_keys(current, values))
+            self._before_after = current, _set_service_keys(current, values)
+            self._write(self._before_after[1])
             st = self._wait_for("stereo_camera", start)
             if self.independent and (st.get("face"), st.get("stereo_camera")) != ("off", "on"):
                 raise TargetError(f"the tracker reports face={st.get('face')} stereo_camera="
@@ -316,7 +321,9 @@ class StereoCameraTarget:
         originals, self._originals = self._originals, None   # restore once, even if called twice
         # Edit the file as it is NOW: only our keys go back to how they were, so a change the
         # Dashboard or another tool made during the run is kept (review on #2906).
-        self._write(_restore_service_keys(self._read_ini(), originals, self._had_service))
+        now = self._read_ini()
+        before, ours = self._before_after or (None, None)
+        self._write(before if now == ours else _restore_service_keys(now, originals, self._had_service))
         # Wait for what the tracker followed before the run, not always faces: a box whose ini
         # already said stereo_camera goes back to that (review on #2906). Any status with that
         # target will do, since it was a different target a moment ago.
