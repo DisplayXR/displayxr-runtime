@@ -14,6 +14,10 @@
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_vulkan_includes.h"
 
+#ifdef XRT_OS_ANDROID
+#include "util/comp_scanout_forecast.h"
+#endif
+
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -119,6 +123,33 @@ comp_vk_native_target_vblank_period_ns(struct comp_vk_native_target *target);
  */
 uint64_t
 comp_vk_native_target_weave_to_scanout_ns(struct comp_vk_native_target *target);
+
+#ifdef XRT_OS_ANDROID
+/*!
+ * #3197: the horizon to give the display processor for the weave that starts
+ * now, 0 if unknown: the refresh this weave is predicted to hit, or
+ * @ref comp_vk_native_target_weave_to_scanout_ns while there is no prediction or
+ * with `debug.dxr.vk_scanout_forecast=0`. Also writes the 5 s score line.
+ *
+ * Caller holds the compositor lock. @p out_weave stays with the FRAME (a fill
+ * drops the lock between its weave and its present) and goes to
+ * @ref comp_vk_native_target_set_present_weave right before the present.
+ *
+ * @param max_horizon_ns No prediction above this is used; the measured residual
+ *                       is returned as it is, the caller bounds it.
+ */
+uint64_t
+comp_vk_native_target_state_scanout(struct comp_vk_native_target *target,
+                                    uint64_t max_horizon_ns,
+                                    struct comp_scanout_weave *out_weave);
+
+/*!
+ * #3197: the weave that the next present on this target shows. Same lock hold as
+ * that present, which consumes it whatever its result.
+ */
+void
+comp_vk_native_target_set_present_weave(struct comp_vk_native_target *target, const struct comp_scanout_weave *weave);
+#endif
 
 /*!
  * Acquire the next swapchain image for rendering.

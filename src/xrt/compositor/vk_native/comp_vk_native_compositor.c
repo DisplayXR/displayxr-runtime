@@ -9261,6 +9261,11 @@ vk_dp_weave_and_present(struct comp_vk_native_compositor *c,
 	 * the present has to happen anyway.
 	 */
 	bool frame_dropped = false;
+#ifdef XRT_OS_ANDROID
+	// #3197: what was stated for THIS weave, kept here until its present: a
+	// parked fill releases c->mutex in between and an app frame may weave.
+	struct comp_scanout_weave scanout_weave = {0};
+#endif
 	VkResult res = vk->vkAllocateCommandBuffers(vk->device, &alloc_info, &cmd);
 	if (res == VK_SUCCESS) {
 		VkCommandBufferBeginInfo begin_info = {
@@ -9630,8 +9635,15 @@ vk_dp_weave_and_present(struct comp_vk_native_compositor *c,
 				 * value: loose enough never to clip a real slow frame,
 				 * tight enough to catch a correlation that has gone wrong.
 				 */
-				const uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
 				const uint64_t horizon_max_ns = 200 * U_TIME_1MS_IN_NS;
+#ifdef XRT_OS_ANDROID
+				// #3197: the refresh THIS weave is predicted to hit, else
+				// (no prediction, or switched off) the measured residual.
+				const uint64_t horizon_ns =
+				    comp_vk_native_target_state_scanout(c->target, horizon_max_ns, &scanout_weave);
+#else
+				const uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+#endif
 				if (horizon_ns > horizon_max_ns) {
 					// Lifecycle-rare by construction; never per frame.
 					static uint64_t s_last_bad_ns = 0;
@@ -10388,6 +10400,12 @@ vk_dp_weave_and_present(struct comp_vk_native_compositor *c,
 	// #1748: the tag rides this commit — set here, under the lock, right
 	// before it, so no other commit can carry it.
 	vk_wl_move_sync_tag_present(c, ms_tag, ms_tag_x, ms_tag_y);
+#ifdef XRT_OS_ANDROID
+	if (frame_dropped) {
+		U_ZERO(&scanout_weave); // its weave never became pixels
+	}
+	comp_vk_native_target_set_present_weave(c->target, &scanout_weave);
+#endif
 	// #2095 / ADR-055: a chained frame's present waits present_sem on the
 	// GPU — the post batch signalled it after the COLOR→PRESENT barrier —
 	// instead of the host having drained first.

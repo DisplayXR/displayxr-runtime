@@ -896,14 +896,29 @@ line per 32 weaves with each weave's start, what each predictor stated and where
 `scripts/weave_pf_replay.sh <log>` prints the sequence and run lengths and runs the predictors of
 the current checkout on the same weaves.
 
-**What the three Android routes state.** The in-process Vulkan route (`comp_vk_native_target`)
-publishes the **last measured residual**, raw: one past present's weave-to-scan-out time, not a
-forward vsync. The per-session IPC route (`DXR_ANDROID_OOP_SCANOUT_GRID`) and this route state a
-**forward vsync** on the panel's grid. None of them puts an EMA on the horizon; what is learned is
-an input to the grid snap (this route's deadline offset over 32 frames; the per-session route's
-weave-cost floor), and the snap itself is per weave.
+**What the three Android routes state.** All three state a **forward vsync** on the panel's grid: the
+in-process Vulkan route (`comp_vk_native_target`, since #3197), the per-session IPC route
+(`DXR_ANDROID_OOP_SCANOUT_GRID`) and this route. None of them puts an EMA on the horizon; what is
+learned is an input to the grid snap (this route's deadline offset over 32 frames; the per-session
+route's weave-cost floor), and the snap itself is per weave.
 
-Every stated target is checked against the present time that comes back (exact = within half a
+**The in-process Vulkan route (#3197)** uses this route's queue-aware predictor, fed by its own
+`VK_GOOGLE_display_timing` records instead of a caller's reports. Before, it repeated the **last
+measured residual**, one past present's weave-to-scan-out time, which is often one refresh off for
+the next weave when the app's rate does not divide the refresh rate. That rule is still used while
+there is no forecast: until enough records came in after the start, a new swapchain (resize, resume)
+or a refresh-rate change, and after about half a second without presents. App frames and repaint
+fills go through one swapchain and are numbered in present order; each timing record is joined to
+its weave by present id. Not yet measured on a device.
+
+| | |
+|---|---|
+| Default | on (Android only; the other platforms' `vk_native` route is unchanged) |
+| Switch | `debug.dxr.vk_scanout_forecast=0` gives the last measured residual for every weave. Read per weave; each change is logged (`#3197: weave horizon = …`) |
+| Log | Every 5 s, both rules on the same weaves whichever is published: `#3197: weave scan-out over 5 s, the same N weaves, exact/late/early: forecast … last residual …; N of them had a forecast; period … ms; published forecast N, last residual N, none N`. "forecast" is the new rule as it would be published, so with the last residual where there is no forecast. INFO, which the default log level drops: set `debug.xrt.XRT_LOG=info` before the app starts. With `debug.dxr.weave_cadence_trace=1` it is a WARN line beside the `#206` one |
+| Where | `compositor/vk_native/comp_vk_native_target.cpp` (`comp_vk_native_target_state_scanout`); join, choice and score `compositor/util/comp_scanout_forecast.h`; tests `tests/tests_comp_scanout_forecast.cpp` |
+
+On the present-owner weave route, every stated target is checked against the present time that comes back (exact = within half a
 period), in both modes, so the grid and the median are graded on the same numbers.
 **Measured** (one Android 13 tablet, one sitting, a mirror test): about **94 %** of stated
 targets exact at 60 Hz and about **83 %** at 90 Hz.
