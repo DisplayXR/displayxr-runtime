@@ -452,8 +452,9 @@ ring holding it. Two populations, and PR 4's note named only the first:
   crop is the steady state there rather than an artefact. Measured `out_crop=600` per 10 s window
   on PR 5's eligible zones arm. It costs one same-device sub-rect copy and is not a fault.
 
-`flat_skip` counts unfocused app-HWND courtesy repaints skipped under the split (supervisor ruling;
-those windows are parked anyway). `maskpub_skip` is a **tripwire and should read 0** — see the
+`flat_skip` counts the ticks on which an app window without the panel could not be repainted under the
+split: its bridge is still being made, has degraded, or is turned off. The repaints that were shown are
+in `pipe_flat_present`; see the next section. `maskpub_skip` is a **tripwire and should read 0** — see the
 zones sideband below.
 
 The `ing_*` terms are adaptive ingress. `ingress=adaptive` with `ing_staged=0` is the steady state;
@@ -463,6 +464,29 @@ source changes and `ing_churn` counts key changes that never became one — a re
 churn climbing with rebind flat, then one rebind when it settles. **`ing_leak` is a tripwire and
 must read 0**: it counts superseded opens dropped without release because the retire ring was full,
 which the settle hysteresis makes unreachable.
+
+### An app window without the panel stays live under the split (#3200)
+
+D-3 promises every unfocused `APP_HWND` window a flat 2D present. Under the split its atlas is on the
+render device and its back buffer on the output device, so the copy cannot be made directly. Until
+#3200 the repaint was skipped, on the ground that such windows are minimized when they lose the panel.
+They are not when a weave present-owner takes it (#939), so a window beside a 3D web page froze on its
+last woven frame, and one that had never held the panel stayed white.
+
+Each such window now has a small bridge of its own (`svc_flat_stream`, staged ingress, sized to one
+view). The shared bridge is not used: its layout generation, ring size and counters belong to the
+client on the panel.
+
+- **The render thread never waits.** One step per window and tick (`comp_flat_repaint_policy.h`):
+  submit view 0 under `atlas_read_guard`, or present a copy that has already landed, behind the same
+  free-buffer probe as every other foreign window. The view is stretched over the back buffer on the
+  output device, as a display processor does with it. No display processor, no lens request, no wish.
+- **Bounded.** One submit in flight, at most about 30 a second, and only when the client has painted.
+  Nothing for a window that cannot be seen (`u_window_visibility`: minimized, cloaked, fully covered).
+- **Lifetime.** The client's commit decides and a worker thread makes and destroys the bridge, because
+  both take long. It goes 2 s after the render thread stops asking (the window took the panel, a
+  controller attached, it moved to a screen of the render adapter), after 5 s hidden, or with the client.
+- `DXR_SPLIT_FLAT_REPAINT=0` in the service's environment restores the skip.
 
 ### The zones sideband follows the DP, not the output half (PR 5)
 

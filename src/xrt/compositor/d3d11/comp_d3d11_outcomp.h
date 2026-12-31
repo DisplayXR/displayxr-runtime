@@ -209,6 +209,39 @@ comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
                              uint32_t dst_h);
 
 /*!
+ * @ref comp_d3d11_outcomp_blit_rect with the source rect read bottom up when
+ * @p flip_y is set, for an atlas that a bottom-up (OpenGL) client painted (#3200).
+ *
+ * @ingroup comp_d3d11
+ */
+xrt_result_t
+comp_d3d11_outcomp_blit_rect_flip(struct comp_d3d11_outcomp *outcomp,
+                                  void *src_srv,
+                                  int32_t src_x,
+                                  int32_t src_y,
+                                  uint32_t src_w,
+                                  uint32_t src_h,
+                                  bool flip_y,
+                                  void *rtv,
+                                  int32_t dst_x,
+                                  int32_t dst_y,
+                                  uint32_t dst_w,
+                                  uint32_t dst_h);
+
+/*!
+ * Make the rect blit's shaders and state now rather than on the first blit, for
+ * a caller whose blits run on a thread that must not compile shaders. Uses the
+ * device only, never the context, so any thread may call it before the unit is
+ * handed over.
+ *
+ * @return false when they could not be made; every blit then fails.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_outcomp_prepare_blit(struct comp_d3d11_outcomp *outcomp);
+
+/*!
  * Lazy transparency probe, up front: create the probe's shaders and queries
  * now rather than on the first record. A failure is latched (one error line)
  * and every later record is a no-op, so a caller that would act on the
