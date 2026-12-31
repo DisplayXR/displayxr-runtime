@@ -168,7 +168,24 @@ nothing depends on the camera's exposure.
 | pattern | LeiaSR (`[Weaver] pattern = 1`), over a grey page | weave, tracking or lens |
 
 The run starts with three windows that are wrong on purpose (eyes swapped, same picture for both
-eyes, no 3D). If the camera does not report exactly those, the run is INVALID (exit 2).
+eyes, no 3D) and a grey page without the pattern. If the camera does not report exactly those, the run
+is INVALID (exit 2). It is also INVALID, and never a pass, when a window could not be judged: not found
+by the camera, or too bright for it.
+
+Before the first control the page is made as bright as the camera can take, and the level is in the
+report. LeiaSR's pattern is always full red and blue. If that is too bright, the run stops and says so;
+`--skip-pattern` then judges the page pass alone and says that too. Any key, mouse or touch during the
+run makes it INVALID. `window_report.json` is written after every step.
+
+- `--expect front`: for a browser that has only one window in 3D at a time. Each window comes to the
+  front once; that one has to be right and the others flat.
+- `--browser-arg=...` adds a switch to the browser; `--runtime-json` lets it use a runtime that is not
+  installed. Settings of the DisplayXR service have to be in the service's own environment.
+- `--warmup SECONDS`: wait after every page change, because the lens can show mixed views for a while
+  after it switched to 3D. Every run also measures that start, from 60 s in 2D (`--rest`), and prints
+  after how many seconds the picture was clean. Not clean within the warmup is INVALID.
+- `--gate COMMAND` runs before and after every capture and ends the run when it does not exit 0, for
+  example a check that the tracker still follows the camera.
 
 The pattern is a device-wide LeiaSR setting: every 3D app on the PC turns red / blue meanwhile. It
 is put back at the end, or with `--restore`. `--screen-off` adds a screen-off step; do not use it on

@@ -16,21 +16,25 @@
   #cell { min-height: 0; }
 </style>
 <div class="bar"><div class="mk" data-c="0"><img></div>
-  <div class="sw" data-s="red" style="background:#f00"></div><div class="sw" data-s="blue" style="background:#00f"></div>
-  <div class="sw" data-s="white" style="background:#fff"></div><div class="sw" data-s="black" style="background:#000"></div>
+  <div class="sw" data-s="red"></div><div class="sw" data-s="blue"></div>
+  <div class="sw" data-s="white"></div><div class="sw" data-s="black"></div>
   <div class="mk" data-c="1"><img></div></div>
 <div id="cell"><canvas id="tile"></canvas></div>
 <div class="bar"><div class="mk" data-c="2"><img></div>
-  <div class="sw" data-s="black" style="background:#000"></div><div class="sw" data-s="white" style="background:#fff"></div>
-  <div class="sw" data-s="blue" style="background:#00f"></div><div class="sw" data-s="red" style="background:#f00"></div>
+  <div class="sw" data-s="black"></div><div class="sw" data-s="white"></div>
+  <div class="sw" data-s="blue"></div><div class="sw" data-s="red"></div>
   <div class="mk" data-c="3"><img></div></div>
 <script type="module">
 const q = new URLSearchParams(location.search);
 const k = Number(q.get('k')), view = q.get('view') || 'rb';
 document.title = q.get('title');
+const lv = Number(q.get('level')) || 150;     // full white would be cut off by the camera
+const col = { red: [lv, 0, 0], blue: [0, 0, lv], white: [lv, lv, lv], black: [0, 0, 0] };
+document.querySelectorAll('.sw').forEach((e) => { e.style.background = `rgb(${col[e.dataset.s]})`; });
+document.querySelectorAll('.mk').forEach((e) => { e.style.background = `rgb(${col.white})`; });
 const canvas = document.getElementById('tile');
 document.querySelectorAll('.mk').forEach((m) => { m.firstElementChild.src = `/marker/${k * 4 + Number(m.dataset.c)}.png`; });
-const st = { k, view, supported: null, error: null };
+const st = { k, view, level: lv, supported: null, error: null };
 let wall = null, tile = null;
 const box = (el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
 async function report() {
@@ -40,7 +44,9 @@ async function report() {
     tracking: wall?.trackingState ?? null, woven: tile?.wovenState ?? null, withheld: tile?.withheldReason ?? null };
   try {
     const want = await (await fetch('/state', { method: 'POST', body: JSON.stringify(s) })).json();
-    if (want.view !== view) { q.set('view', want.view); location.search = q; return; }
+    if (want.view !== view || want.level !== lv) {
+      q.set('view', want.view); q.set('level', want.level); location.search = q; return;
+    }
   } catch { /* the check ended */ }
   setTimeout(report, 400);
 }
@@ -56,6 +62,6 @@ try {
 } catch (e) { st.supported = false; st.error = String(e); }
 if (!tile) {   // flat fallback, so that a window without 3D looks like one
   const c = canvas.getContext('2d'); canvas.width = 64; canvas.height = 64;
-  c.fillStyle = '#f00'; c.fillRect(0, 0, 64, 64);
+  c.fillStyle = `rgb(${col.red})`; c.fillRect(0, 0, 64, 64);
 }
 </script>

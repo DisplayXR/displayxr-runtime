@@ -12,6 +12,7 @@ The image analysis (OpenCV) has its own fake-camera self-test:
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -3573,8 +3574,96 @@ class WindowCheckIni(unittest.TestCase):
             self.assertEqual(Path(ini).read_bytes(), b"[Weaver]\npattern=2\n[New]\nb=1\n")
 
 
+class TrackerIniBytes(unittest.TestCase):
+    def test_line_ends_and_spacing_come_back(self):
+        for raw in (b"; c\r\n[Weaver]\r\nx=1\r\n\r\n[Service]\r\ntracker_per_device=on\r\n",
+                    b"[Service]\r\n tracking_target = face\r\nlast=1", b"[A]\nb=1\n"):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as root:
+                ini = Path(root, "sr_config.ini")
+                ini.write_bytes(raw)
+                t = leiasr_target.StereoCameraTarget(config_dir=root, log=lambda *_: None, alive=lambda pid: True)
+                Path(root, "tracking_target.status").write_text("target=face\npid=1\n")
+                t._wait_for = lambda *_: {"target": "stereo_camera"}
+                with t:
+                    self.assertIn(b"stereo_camera", ini.read_bytes())
+                self.assertEqual(ini.read_bytes(), raw)
+
+
 @unittest.skipUnless(HAVE_CV, "window_check imports numpy and opencv-python")
 class WindowCheckCamera(unittest.TestCase):
+    def test_too_bright_and_half_seen_windows_are_not_a_verdict(self):
+        import window_check as wc
+        page = wc.fake_page(0)
+        im = wc.fake_camera([(page, wc.FAKES["good"][0])], frames=1, gain=(6.0, 6.0, 6.0))
+        self.assertEqual(wc.analyse_frames(im, {0: page})[0]["state"], wc.BRIGHT)
+        red, blue = (3.0, 0.1, 0.9, True), (0.1, 3.0, 0.9, True)      # cut off: green is no evidence
+        self.assertEqual(wc.tile_state(red, blue, 0.25)[0], wc.OK)
+        self.assertEqual(wc.tile_state(red, red, 0.25)[0], wc.SAME)
+        self.assertEqual(wc.tile_state((3.0, 1.2, 0.9, True), blue, 0.25)[0], wc.BRIGHT)
+        self.assertEqual(wc.tile_state((3.0, 1.2, 0.1, False), blue, 0.25)[0], wc.LEAK)
+
+    def test_colours_flattened_below_the_cut_off_are_too_bright_not_a_fault(self):
+        import window_check as wc
+        red, blue = (0.9, 0.05, 0.4, False), (0.05, 0.9, 0.1, False)     # green mixed in by the camera
+        self.assertEqual(wc.tile_state(red, blue, 0.25)[0], wc.OTHER)
+        self.assertEqual(wc.tile_state(red, blue, 0.25, (True, False))[0], wc.BRIGHT)
+        self.assertEqual(wc.tile_state(red, blue, 0.25, (False, True))[0], wc.OTHER)      # the other lens
+        grey = (0.3, 0.3, 0.3, False)
+        self.assertEqual(wc.tile_state(grey, grey, 0.25, (True, True))[0], wc.OTHER)      # no pattern there
+        self.assertEqual(wc.tile_state(blue, red, 0.25, (True, True))[0], wc.BRIGHT)      # never a pass
+
+    def test_the_page_level_is_chosen_by_the_rule(self):
+        import window_check as wc
+        got = wc.choose([150, 130, 110, 90], {150: 255, 130: 250, 110: 249.9, 90: 100}.get, lambda *_: None, "level")
+        self.assertEqual(got, (110, [[150, 255], [130, 250], [110, 249.9]]))
+        self.assertEqual(wc.choose([1, 2], {1: None, 2: 250}.get, lambda *_: None, "x")[0], None)
+        page = wc.fake_page(0)
+        dim, full = (wc.fake_camera([(page, wc.FAKES["good"][0])], frames=1, gain=(g,) * 3) for g in (0.5, 6.0))
+        self.assertLess(wc.peak(dim, page), wc.CLIP)
+        self.assertGreaterEqual(wc.peak(full, page), wc.CLIP)
+        self.assertIsNone(wc.peak(dim, wc.fake_page(5)))
+
+    def test_start_is_clean_only_when_it_stays_clean(self):
+        import window_check as wc
+        self.assertEqual(wc.clean_after([(1, False), (2, True), (3, False), (4, True), (5, True)]), 4)
+        self.assertEqual(wc.clean_after([(1, True), (2, True)]), 1)
+        self.assertIsNone(wc.clean_after([(1, True), (2, False)]))
+        rep = {"warmup": 25.0, "starts": [{"clean_after_s": 4.0}, {"clean_after_s": 12.5}]}
+        self.assertIn("25 s was used", wc.warmup_note(rep))
+        self.assertIn("12.5 s", wc.warmup_note(rep))
+        rep["starts"].append({"clean_after_s": None})
+        self.assertIn("never clean", wc.warmup_note(rep))
+
+    def test_input_is_seen_by_its_own_stamp(self):
+        import window_check as wc
+        stamp = [7]
+        w = wc.InputWatch(lambda: stamp[0])
+        w.check("before a step")
+        stamp[0] = 8
+        with self.assertRaisesRegex(wc.NotValid, "somebody touched"):
+            w.check("after a step")
+
+    def test_report_is_there_after_every_step(self):
+        import window_check as wc
+        with tempfile.TemporaryDirectory() as root:
+            rep = {"out": root, "complete": False, "steps": [1], "warmup": 0, "starts": [], "pattern_pass": False}
+            path = wc.save(rep)
+            self.assertFalse(json.loads(read(path))["complete"])
+            said = []
+            self.assertEqual(wc.finish(rep, root, 0, said.append), 0)
+            self.assertIn("PAGE PASS ONLY", " ".join(said))
+            rep["starts"] = [{"clean_after_s": None}]
+            self.assertEqual([wc.finish(rep, root, c, said.append) for c in (0, 1)], [2, 1])   # a fault stays a fault
+            self.assertTrue(json.loads(read(path))["complete"])
+            self.assertEqual(os.listdir(root), ["window_report.json"])
+
+    def test_verdict(self):
+        import window_check as wc
+        step = lambda *w: {"as_expected": False, "windows": {i: {"state": s} for i, s in enumerate(w)}}
+        self.assertEqual(wc.verdict([]), 0)
+        self.assertEqual(wc.verdict([step(wc.UNSEEN, wc.BRIGHT)]), 2)
+        self.assertEqual(wc.verdict([step(wc.UNSEEN), step(wc.SAME)]), 1)
+
     def test_simulated_windows(self):
         import window_check as wc
         said = []
