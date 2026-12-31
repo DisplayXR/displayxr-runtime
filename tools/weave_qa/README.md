@@ -148,6 +148,33 @@ does a tracker that cannot keep up, which is the point of testing while moving.
 bad zone on the right) and checks that the path, the lens separation, the distance and the
 bad zone read back.
 
+## Browser windows: is every window right? (window_check.py)
+
+```
+python tools/weave_qa/window_check.py --browser "C:\...\chrome.exe" --ffmpeg C:\path\to\ffmpeg.exe
+python tools/weave_qa/window_check.py --selftest     # no hardware
+python tools/weave_qa/window_check.py --restore      # after a run that was killed
+```
+
+Opens 1, 2 and 4 windows of the DisplayXR Browser (`--windows`), in a throwaway profile, on a test
+page that shows red to the left eye and blue to the right one. The left lens has to see red and the
+right one blue in all parts of every window: placed, moved, resized, zoomed and after 35 s without
+input. Each window has its own markers and colour swatches, so the camera finds it by itself and
+nothing depends on the camera's exposure.
+
+| Pass | Who draws red / blue | A failure means |
+|---|---|---|
+| content | the web page | page, browser, runtime or weave |
+| pattern | LeiaSR (`[Weaver] pattern = 1`), over a grey page | weave, tracking or lens |
+
+The run starts with three windows that are wrong on purpose (eyes swapped, same picture for both
+eyes, no 3D). If the camera does not report exactly those, the run is INVALID (exit 2).
+
+The pattern is a device-wide LeiaSR setting: every 3D app on the PC turns red / blue meanwhile. It
+is put back at the end, or with `--restore`. `--screen-off` adds a screen-off step; do not use it on
+a PC with Modern Standby. The verdict is about left, right and mixed views per part of a window. It
+says nothing about comfort, picture quality, or delay while the head moves.
+
 ## Before a run: the pre-flight check
 
 ```

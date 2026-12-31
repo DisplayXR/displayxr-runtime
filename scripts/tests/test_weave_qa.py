@@ -3544,5 +3544,50 @@ class CompareRuns(unittest.TestCase):
             self.assertNotIn("r&d 'x'", text)
 
 
+class WindowCheckIni(unittest.TestCase):
+    """window_check.py's [Weaver] pattern edit: every other byte of sr_config.ini stays."""
+
+    @unittest.skipUnless(HAVE_CV, "window_check imports numpy and opencv-python")
+    def test_pattern_on_and_back(self):
+        import window_check as wc
+        for text in ("[Service]\r\nlog=1\r\n[Weaver]\r\npattern=0\r\nx = 2\r\n[Z]\r\na=1\r\n",
+                     "[Weaver]\nx = 2\n\n[Z]\na=1\n", "[Z]\na=1\n", ""):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as root:
+                ini, note = os.path.join(root, "sr_config.ini"), os.path.join(root, "note.json")
+                Path(ini).write_bytes(text.encode())
+                with wc.WeavePattern(ini, note, log=lambda *_: None):
+                    self.assertIn(b"pattern=1", Path(ini).read_bytes())
+                    self.assertTrue(os.path.isfile(note))
+                self.assertEqual(Path(ini).read_bytes(), text.encode())
+                self.assertFalse(wc.restore_pattern(note))
+
+    @unittest.skipUnless(HAVE_CV, "window_check imports numpy and opencv-python")
+    def test_restore_after_a_kill_keeps_other_changes(self):
+        import window_check as wc
+        with tempfile.TemporaryDirectory() as root:
+            ini, note = os.path.join(root, "sr_config.ini"), os.path.join(root, "note.json")
+            Path(ini).write_bytes(b"[Weaver]\npattern=2\n")
+            wc.WeavePattern(ini, note, log=lambda *_: None).__enter__()
+            Path(ini).write_bytes(Path(ini).read_bytes() + b"[New]\nb=1\n")
+            self.assertTrue(wc.restore_pattern(note, log=lambda *_: None))
+            self.assertEqual(Path(ini).read_bytes(), b"[Weaver]\npattern=2\n[New]\nb=1\n")
+
+
+@unittest.skipUnless(HAVE_CV, "window_check imports numpy and opencv-python")
+class WindowCheckCamera(unittest.TestCase):
+    def test_simulated_windows(self):
+        import window_check as wc
+        said = []
+        self.assertTrue(wc.selftest(log=said.append), "\n".join(said))
+
+    def test_a_flickering_part_is_not_ok(self):
+        import window_check as wc
+        n = wc.GRID[0] * wc.GRID[1]
+        good, bad = [(wc.OK, 0.03)] * n, [(wc.SAME, 1.0)] * n
+        self.assertEqual(wc.judge_window([good] * 10)["state"], wc.OK)
+        self.assertEqual(wc.judge_window([good] * 7 + [bad] * 3)["state"], wc.SAME)
+        self.assertNotEqual(wc.judge_window([])["state"], wc.OK)
+
+
 if __name__ == "__main__":
     unittest.main()
