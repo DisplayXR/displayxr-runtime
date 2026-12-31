@@ -186,7 +186,8 @@ run makes it INVALID. `window_report.json` is written after every step.
   after how many seconds the picture was clean. Not clean within the warmup is INVALID.
   Older panels (the DS1 and the ConceptD 7 laptop) need 20 to 25 s to switch fully from 2D to 3D. That
   is the lens, not a fault in the weave: use `--warmup 30` there and judge nothing earlier. 10 s back in
-  2D is enough to start it over; a lens that was on before the app opened shows a clean picture at once.
+  2D is enough to start it over; a lens that was on before the app opened shows a clean picture at once. Newer
+  displays (such as the Odyssey 3D) don't have this: a mixed picture at the start there is a fault.
 - `--gate COMMAND` runs before and after every capture and ends the run when it does not exit 0, for
   example a check that the tracker still follows the camera.
 
