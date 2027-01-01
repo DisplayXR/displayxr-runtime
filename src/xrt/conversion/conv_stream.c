@@ -119,15 +119,18 @@ note_recentering(struct conv_stream *st, const struct conv_policy_view_out *v, b
 	if (v->recenter_source == CONV_RECENTER_SRC_NONE) {
 		return;
 	}
-	const uint32_t key = (v->recenter_source << 8) | v->recenter_mode;
+	const bool on = v->recenter_mode != U_LIFT_RECENTER_OFF;
+	const bool rig = v->source == XRT_CONV_VIEWPOINTS_CAMERA_RIG || //
+	                 v->source == XRT_CONV_VIEWPOINTS_DISPLAY_RIG;
+	// The control and the rig are only named on the EASE_BACK line.
+	const uint32_t key =
+	    (v->recenter_source << 8) | (on && app_control ? 0x20u : 0u) | (on && rig ? 0x10u : 0u) | v->recenter_mode;
 	if (key == st->recenter_logged || st->recenter_log_count >= CONV_STREAM_RECENTER_LOG_MAX) {
 		return;
 	}
 	st->recenter_logged = key;
 	st->recenter_log_count++;
-	if (v->recenter_mode != U_LIFT_RECENTER_OFF) {
-		const bool rig = v->source == XRT_CONV_VIEWPOINTS_CAMERA_RIG || //
-		                 v->source == XRT_CONV_VIEWPOINTS_DISPLAY_RIG;
+	if (on) {
 		U_LOG_W(
 		    "[conv] stream %llu: viewpoint recentering = EASE_BACK, hold %.2f s, time constant %.2f s (%s%s)",
 		    (unsigned long long)st->id, v->recenter_hold_s, v->recenter_tau_s,
