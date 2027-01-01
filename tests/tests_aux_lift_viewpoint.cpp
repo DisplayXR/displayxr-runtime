@@ -131,6 +131,24 @@ TEST_CASE("lift viewpoint: sanitize fills defaults", "[lift_viewpoint]")
 	CHECK(vc.tau_s == U_LIFT_RECENTER_TAU_DEFAULT_S);
 }
 
+TEST_CASE("lift viewpoint: DXR_LIFT_RECENTER values", "[lift_viewpoint]")
+{
+	bool ignored = true;
+	CHECK_FALSE(u_lift_recenter_env_forces_off(nullptr, &ignored)); // unset
+	CHECK_FALSE(ignored);
+	for (const char *v : {"0", "off", "OFF"}) {
+		ignored = true;
+		CHECK(u_lift_recenter_env_forces_off(v, &ignored));
+		CHECK_FALSE(ignored);
+	}
+	for (const char *v : {"", "1", "on", "Off", "off "}) { // "off ": cmd's `set X=off && ...`
+		ignored = false;
+		CHECK_FALSE(u_lift_recenter_env_forces_off(v, &ignored));
+		CHECK(ignored);
+	}
+	CHECK(u_lift_recenter_env_forces_off("off", nullptr));
+}
+
 TEST_CASE("lift viewpoint: ipd and parallax factors (rig steps 1a / 1b)", "[lift_viewpoint]")
 {
 	u_lift_view_control vc;

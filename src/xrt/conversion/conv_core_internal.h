@@ -138,6 +138,10 @@ struct conv_stream
 	//! Who owns AUTO convergence, as last logged (CONV_STREAM_CONV_OWNER_*;
 	//! dispatcher thread only): one WARN per stream, again only on a change.
 	uint32_t conv_owner_logged;
+	//! The viewpoint recentering as last logged (source and mode, 0 = not yet)
+	//! and how many lines it has cost; dispatcher thread only.
+	uint32_t recenter_logged;
+	uint32_t recenter_log_count;
 
 	/* Still-image dedupe (PHOTO; dispatcher thread only): what the latest
 	 * published result was converted from. */

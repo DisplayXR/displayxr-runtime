@@ -109,7 +109,8 @@ Defaults are ipd 1, parallax 1, axis X, no clamp, EASE_BACK, 1 s hold, 2 s time 
 Existing callers (the browser's lifted media) therefore change in two ways without asking: the
 viewpoint is centred on the lifted rect, and an off-axis viewer is eased back after a second.
 The first is the fix; the second is the chosen experience. `DXR_LIFT_RECENTER=off` in the
-service's environment forces recentering off for every stream, for A/B comparison.
+service's environment forces recentering off for every stream, for A/B comparison. The service
+log says when it is set, and each stream logs its recentering mode at its first conversion.
 
 ## Consequences
 

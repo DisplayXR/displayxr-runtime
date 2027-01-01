@@ -90,6 +90,15 @@ u_lift_view_control_default(struct u_lift_view_control *vc);
 void
 u_lift_view_control_sanitize(struct u_lift_view_control *vc);
 
+/*!
+ * Parse DXR_LIFT_RECENTER, the service-wide A/B switch: "0", "off" or "OFF"
+ * forces recentering off for every stream. Anything else changes nothing.
+ * @param out_ignored optional: true when @p value is set but not one of those.
+ * @return true = recentering is forced off. @p value may be NULL (unset).
+ */
+bool
+u_lift_recenter_env_forces_off(const char *value, bool *out_ignored);
+
 //! Forget the filter state (stream create, tracking loss).
 void
 u_lift_recenter_reset(struct u_lift_recenter *r);

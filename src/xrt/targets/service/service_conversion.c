@@ -34,6 +34,7 @@
 #include "os/os_threading.h"
 #include "util/u_camera_consent.h"
 #include "util/u_file_logging.h"
+#include "util/u_lift_viewpoint.h"
 #include "util/u_logging.h"
 
 #include <ctype.h>
@@ -1714,10 +1715,22 @@ service_conversion_start(void)
 	cfg.observer_ud = NULL;
 	cfg.eyes_max_age_ns = 2ull * 1000ull * 1000ull * 1000ull; // older eyes: the nominal viewer
 	{
-		// DXR_LIFT_RECENTER=off / 0: viewpoint recentering forced OFF (as the lift thread read it).
+		// DXR_LIFT_RECENTER=off / 0: viewpoint recentering forced OFF. This is its only
+		// reader; the value is quoted because cmd's `set X=off && ...` keeps the space.
 		const char *rc = getenv("DXR_LIFT_RECENTER");
-		cfg.recenter_off =
-		    rc != NULL && (strcmp(rc, "0") == 0 || strcmp(rc, "off") == 0 || strcmp(rc, "OFF") == 0);
+		bool ignored = false;
+		cfg.recenter_off = u_lift_recenter_env_forces_off(rc, &ignored);
+		if (cfg.recenter_off) {
+			U_LOG_W(
+			    "[conv] lift viewpoint policy: DXR_LIFT_RECENTER=\"%s\" - recentering (ease-back) forced "
+			    "OFF for every stream",
+			    rc);
+		} else if (ignored) {
+			U_LOG_W(
+			    "[conv] lift viewpoint policy: DXR_LIFT_RECENTER=\"%s\" is not recognised and is ignored "
+			    "(accepted: \"off\", \"OFF\" or \"0\"); each stream's own recentering applies",
+			    rc);
+		}
 	}
 	cfg.on_event = on_event;
 	for (uint32_t t = 0; t < XRT_CONV_TASK_RESERVED_FIRST && t < TARGET_CONV_POLICY_TASKS; t++) {

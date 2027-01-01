@@ -104,6 +104,45 @@ note_convergence_owner(struct conv_stream *st, bool provider_owns)
 	                                                  : "provider default (no runtime observer)");
 }
 
+//! Lines one stream may spend on its recentering state (an app may change it per frame).
+#define CONV_STREAM_RECENTER_LOG_MAX 8u
+
+/*!
+ * One line per stream naming the viewpoint recentering in effect (ADR-048 D3)
+ * and what decided it: at its first conversion, and again only when the mode or
+ * the reason changes, at most CONV_STREAM_RECENTER_LOG_MAX times. Dispatcher
+ * thread only.
+ */
+static void
+note_recentering(struct conv_stream *st, const struct conv_policy_view_out *v, bool app_control)
+{
+	if (v->recenter_source == CONV_RECENTER_SRC_NONE) {
+		return;
+	}
+	const bool on = v->recenter_mode != U_LIFT_RECENTER_OFF;
+	const bool rig = v->source == XRT_CONV_VIEWPOINTS_CAMERA_RIG || //
+	                 v->source == XRT_CONV_VIEWPOINTS_DISPLAY_RIG;
+	// The control and the rig are only named on the EASE_BACK line.
+	const uint32_t key =
+	    (v->recenter_source << 8) | (on && app_control ? 0x20u : 0u) | (on && rig ? 0x10u : 0u) | v->recenter_mode;
+	if (key == st->recenter_logged || st->recenter_log_count >= CONV_STREAM_RECENTER_LOG_MAX) {
+		return;
+	}
+	st->recenter_logged = key;
+	st->recenter_log_count++;
+	if (on) {
+		U_LOG_W(
+		    "[conv] stream %llu: viewpoint recentering = EASE_BACK, hold %.2f s, time constant %.2f s (%s%s)",
+		    (unsigned long long)st->id, v->recenter_hold_s, v->recenter_tau_s,
+		    app_control ? "the app's XrLiftViewControlDXR" : "defaults", rig ? "; before the app's rig" : "");
+		return;
+	}
+	U_LOG_W("[conv] stream %llu: viewpoint recentering = OFF (%s)", (unsigned long long)st->id,
+	        v->recenter_source == CONV_RECENTER_SRC_ENV        ? "forced by DXR_LIFT_RECENTER"
+	        : v->recenter_source == CONV_RECENTER_SRC_EXPLICIT ? "the app gives explicit viewpoints"
+	                                                           : "the app's XrLiftViewControlDXR");
+}
+
 static struct conv_stream *
 find_locked(struct conv_core *core, uint64_t id)
 {
@@ -1063,7 +1102,9 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 			vin.nominal_z_m = core->cfg.nominal_z_m;
 			vin.eyes = &eyes;
 			vin.now_ns = t0;
-			conv_policy_viewpoints(&vin, &st->vstate, pa, NULL);
+			struct conv_policy_view_out vout;
+			conv_policy_viewpoints(&vin, &st->vstate, pa, &vout);
+			note_recentering(st, &vout, s.frame.has_view_control);
 
 			note_convergence_owner(st, provider_owns);
 			float obs = 0.0f;

@@ -54,6 +54,17 @@ u_lift_view_control_sanitize(struct u_lift_view_control *vc)
 	}
 }
 
+bool
+u_lift_recenter_env_forces_off(const char *value, bool *out_ignored)
+{
+	const bool off =
+	    value != NULL && (strcmp(value, "0") == 0 || strcmp(value, "off") == 0 || strcmp(value, "OFF") == 0);
+	if (out_ignored != NULL) {
+		*out_ignored = value != NULL && !off;
+	}
+	return off;
+}
+
 void
 u_lift_recenter_reset(struct u_lift_recenter *r)
 {
