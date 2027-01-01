@@ -419,8 +419,8 @@ reset when the stream is created and whenever eye tracking is lost.
 - `OFF` — the rendered offset is always the viewer's offset from the rect centre.
 
 **Defaults changed behaviour.** A v1 caller that chains nothing gets the rect-relative rebase
-and the EASE_BACK default. `DXR_LIFT_RECENTER=off` (service environment, read once when
-the lift module is created) forces recentering OFF for every stream, for A/B.
+and the EASE_BACK default. `DXR_LIFT_RECENTER=off` (service environment, read once at
+service start and logged when set) forces recentering OFF for every stream, for A/B.
 
 **Echo.** Chain `XrLiftResultViewpointsDXR` on `XrLiftResultDXR` to receive the viewpoints the
 result was synthesized for (after the policy, same frame), the region's centre in display space

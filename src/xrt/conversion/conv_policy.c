@@ -178,11 +178,19 @@ conv_policy_viewpoints(const struct conv_policy_view_in *in,
 		}
 		params->axis_mode = XRT_CONV_AXIS_XYZ;
 		o.source = XRT_CONV_VIEWPOINTS_EXPLICIT;
+		o.recenter_source = CONV_RECENTER_SRC_EXPLICIT;
+		o.recenter_mode = U_LIFT_RECENTER_OFF;
 	} else {
 		struct u_lift_view_control vc = in->vc;
 		u_lift_view_control_sanitize(&vc);
 		if (in->recenter_off) {
 			vc.recenter_mode = U_LIFT_RECENTER_OFF;
+		}
+		o.recenter_source = in->recenter_off ? CONV_RECENTER_SRC_ENV : CONV_RECENTER_SRC_CONTROL;
+		o.recenter_mode = vc.recenter_mode;
+		if (vc.recenter_mode != U_LIFT_RECENTER_OFF) {
+			o.recenter_hold_s = vc.hold_s;
+			o.recenter_tau_s = vc.tau_s;
 		}
 		struct u_lift_rig rig = in->rig;
 		u_lift_rig_sanitize(&rig);

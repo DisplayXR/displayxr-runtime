@@ -131,6 +131,13 @@ struct conv_policy_view_state
 	struct u_lift_recenter recenter;
 };
 
+/*! @name What decided the recentering (conv_policy_view_out::recenter_source) @{ */
+#define CONV_RECENTER_SRC_NONE 0u     //!< no views, so no viewpoints
+#define CONV_RECENTER_SRC_CONTROL 1u  //!< the view control (the app's, or the defaults)
+#define CONV_RECENTER_SRC_ENV 2u      //!< forced off: conv_policy_view_in::recenter_off
+#define CONV_RECENTER_SRC_EXPLICIT 3u //!< off: the app's explicit viewpoints are only rebased
+/*! @} */
+
 //! What S3 decided, beyond what it wrote into the params.
 struct conv_policy_view_out
 {
@@ -138,6 +145,12 @@ struct conv_policy_view_out
 	float centre[3];
 	bool nominal;    //!< no live eyes: the nominal viewer was used
 	uint32_t source; //!< XRT_CONV_VIEWPOINTS_*
+
+	/* The recentering in effect (diagnostics). */
+	uint32_t recenter_source; //!< CONV_RECENTER_SRC_*
+	uint32_t recenter_mode;   //!< U_LIFT_RECENTER_*
+	float recenter_hold_s;    //!< EASE_BACK only, else 0
+	float recenter_tau_s;     //!< EASE_BACK only, else 0
 };
 
 /*!

@@ -2096,6 +2096,45 @@ TEST_CASE("policy: viewpoints — explicit rebased, tracked N eyes, nominal when
 	conv_eyes_slot_fini(&slot);
 }
 
+TEST_CASE("policy: the recentering in effect and what decided it", "[conv_lanes]")
+{
+	conv_policy_view_in in{};
+	in.view_count = 2;
+	u_lift_view_control_default(&in.vc);
+	in.vc.hold_s = 3.0f;
+	conv_policy_view_state vs{};
+	xrt_conv_params p{};
+	conv_policy_view_out o{};
+
+	conv_policy_viewpoints(&in, &vs, &p, &o);
+	CHECK(o.recenter_source == CONV_RECENTER_SRC_CONTROL);
+	CHECK(o.recenter_mode == U_LIFT_RECENTER_EASE_BACK);
+	CHECK(o.recenter_hold_s == 3.0f);
+	CHECK(o.recenter_tau_s == U_LIFT_RECENTER_TAU_DEFAULT_S);
+
+	in.vc.recenter_mode = U_LIFT_RECENTER_OFF;
+	conv_policy_viewpoints(&in, &vs, &p, &o);
+	CHECK(o.recenter_source == CONV_RECENTER_SRC_CONTROL);
+	CHECK(o.recenter_mode == U_LIFT_RECENTER_OFF);
+
+	// The environment override beats the control.
+	in.vc.recenter_mode = U_LIFT_RECENTER_EASE_BACK;
+	in.recenter_off = true;
+	conv_policy_viewpoints(&in, &vs, &p, &o);
+	CHECK(o.recenter_source == CONV_RECENTER_SRC_ENV);
+	CHECK(o.recenter_mode == U_LIFT_RECENTER_OFF);
+
+	// Explicit viewpoints never run the filter, override or not.
+	in.explicit_count = 2;
+	conv_policy_viewpoints(&in, &vs, &p, &o);
+	CHECK(o.recenter_source == CONV_RECENTER_SRC_EXPLICIT);
+	CHECK(o.recenter_mode == U_LIFT_RECENTER_OFF);
+
+	in.view_count = 0;
+	conv_policy_viewpoints(&in, &vs, &p, &o);
+	CHECK(o.recenter_source == CONV_RECENTER_SRC_NONE);
+}
+
 TEST_CASE("policy: observers only see same-inference depth", "[conv_lanes]")
 {
 	struct Obs

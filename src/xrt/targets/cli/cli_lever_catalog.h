@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 95 levers: 74 Tier 1 (next launch), 21 Tier 2 (service-scoped).
+ * 96 levers: 74 Tier 1 (next launch), 22 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -120,6 +120,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_LIFT_AUTO_CONVERGENCE", 2, "Svc", "runtime (module / off / 0 = the module's own)", "XR_DXR_lift (epic #1858): who picks the convergence of a lifted SBS / N-view stream whose app leaves it AUTO, on a provider that does not declare XRT_CONV_CAP_AUTO_CONVERGENCE."},
 	{"DXR_LIFT_LETTERBOX", 2, "Svc", "on (0 = off)", "XR_DXR_lift (ADR-042): crops a lift-flagged weave rect's snapshot to its ACTIVE area when it holds black letterbox/pillarbox bars (GPU row/column non-black profile, async readback, ~45-frame..."},
 	{"DXR_LIFT_MAX_INPUT_EDGE", 2, "Svc", "1920 (0 = off; 1-255 clamp to 256)", "XR_DXR_lift (ADR-042): caps the long edge of a lift-flagged weave rect's snapshot before the vendor module (aspect kept, dims even, box-filtered)."},
+	{"DXR_LIFT_RECENTER", 2, "Svc", "unset = each stream's own mode, ease-back by default (off / OFF / 0 = forced off; other values are ignored)", "XR_DXR_lift (ADR-048 D5): A/B switch for the viewpoint recentering of converted content."},
 	{"DXR_REARM_2D_GRACE_MS", 2, "Svc", "750", "#939 how long a REPLAYED hardware-2D wish is held back when a slot regains the panel, so a client that re-asks (the browser, ~300 ms after its tab is uncovered) wins and the SR lens does not..."},
 	{"DXR_SPLIT_D3D12_ROUTE", 2, "App", "d3d11 (=own keeps the tier's own out-arm)", "#1264 heavy-d3d12 reroute: which arm a same-adapter d3d12 engage runs on."},
 	{"DXR_SPLIT_QUEUE_HIGH", 2, "App", "on under same-adapter (=0 forces NORMAL)", "#1264 Phase B: the same-adapter out queue is created at D3D12_COMMAND_QUEUE_PRIORITY_HIGH so weave submissions preempt the app's NORMAL direct queue (measured: NORMAL-vs-NORMAL balloons fire=..."},
