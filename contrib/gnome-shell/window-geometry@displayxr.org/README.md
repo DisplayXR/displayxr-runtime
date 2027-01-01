@@ -390,6 +390,37 @@ spec, §12.5.
   `WindowsChanged` is now also emitted on a restack, a workspace switch, the
   lock screen coming or going and a monitor change (coalesced, never per
   frame). Additive; the schema stays `version: 1`. See the spec, §4.3.
+- Version 21, for an app with **several windows**. Until now a Wayland app
+  could not tell which window entry is which of its windows, and every request
+  went to "the caller's window" (focused, else largest). Additive throughout:
+  - **`token`** in a window entry: a number 1..65535 the app itself puts on the
+    window with a *token surface*, a 1x2 logical px `wl_subsurface` of the
+    toplevel's own surface at `(token mod 256, token div 256)` from that
+    surface's origin (the move-sync tag's mechanism; the tag is 1x1, so the two
+    never mix, also under versions 9-20). Absent when the window carries none.
+    The last token read stays while the surface is unmapped. **`tag`**: the
+    window's `xdg_toplevel_tag_v1` tag where the shell has that protocol
+    (mutter 49+) and the app set one.
+  - **`z`**: the stacking order (index bottom to top among all window actors).
+  - **`visible`**: the part of the frame rect that is on a monitor and under no
+    other window, as `[x, y, w, h]` rects in stage coordinates; `[]` when
+    nothing of it can be seen; absent when it cannot be told. Windows of the
+    **same process** count as cover here, and there is no 2 % tolerance.
+    `hidden` keeps its version 20 meaning (same-process windows do not cover).
+  - **`WindowGeometry1.RefreshTokens() -> (b changed)`**: read the tokens again
+    and emit `WindowsChanged` if one changed, for an app that mapped its token
+    surface on a window that was already up.
+  - **`org.displayxr.WindowPlacement2`** on `/org/displayxr/WindowPlacement`:
+    `MoveWindow`, `SetDragLattice`, `SetDragLatticeAt`, `ClearDragLattice`,
+    `BeginPointerDrag`, `EndPointerDrag`, `SetKeepAbove`, `ActivateWindow` and
+    `SetMinimized` with a `u window` argument after `pid`: the token of the
+    caller's window the request is for (0 = WindowPlacement1's choice). A token
+    none of the caller's windows carries is refused; a token never reaches
+    another process's window. Its `DragLatticeNeeded` / `DragLatticeDone`
+    carry `u window, t id` after `pid`. `WindowPlacement1` is unchanged and
+    both interfaces' signals are emitted. Capability bit 8 (256) says all of
+    this is there.
+  See the spec, §4.4.
 
 Verify the extension survives the lock screen (version 14+): lock from another
 terminal (`loginctl lock-session`) or a remote shell, then

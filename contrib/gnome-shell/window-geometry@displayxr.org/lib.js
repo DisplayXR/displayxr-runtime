@@ -97,6 +97,10 @@
 //           connection gets titles from now on. Lasts until revoked, until the
 //           connection goes away, or until the extension is disabled. See
 //           "Window titles".
+//   Method  RefreshTokens() -> (b changed)   (version 21) read every window's
+//           token again (see "token" below) and emit WindowsChanged if one
+//           differs from what was last reported. For a client that mapped its
+//           token surface on a window that was already up.
 //   Signal  WindowsChanged(s)     same JSON, emitted on any geometry change
 //           (version 18: never with titles — a signal reaches every listener;
 //           version 20: also on a restack, a workspace switch, the lock
@@ -178,6 +182,32 @@
 //   Signal  DragLatticeDone(u pid, u moves, u corrected, u misses,
 //                           u maxCorrection, u tables, b landedOnTable)
 //             (version 7) one summary per drag that had a table, at grab end
+//
+// Interface : org.displayxr.WindowPlacement2         (extension version 21)
+//   The same object's second interface, for an app with SEVERAL windows.
+//   Every WindowPlacement1 request that acts on a window is repeated with a
+//   `u window` argument after `pid`: the token that window carries (a window
+//   entry's "token"). 0 = WindowPlacement1's choice (focused, else largest).
+//   A token that none of the caller's windows carries, or more than one, is
+//   refused; a token never reaches another process's window.
+//   Method  MoveWindow(u pid, u window, i x, i y) -> (b moved)
+//   Method  GetPlacementCapabilities() -> (u caps)     bit 8 (256): this
+//             interface and "token" exist
+//   Method  SetDragLattice(u pid, u window, b extend, ...) -> (b, i, i)
+//   Method  SetDragLatticeAt(u pid, u window, i startX, ...) -> (b, i, i)
+//   Method  ClearDragLattice(u pid, u window)
+//   Method  BeginPointerDrag(u pid, u window, u button) -> (b started)
+//   Method  EndPointerDrag(u pid, u window)
+//   Method  SetKeepAbove(u pid, u window, b above) -> (b ok)
+//   Method  ActivateWindow(u pid, u window) -> (b ok)
+//   Method  SetMinimized(u pid, u window, b minimized) -> (b ok)
+//   Signal  DragLatticeNeeded(u pid, u window, t id, i dx, i dy)
+//   Signal  DragLatticeDone(u pid, u window, t id, u moves, u corrected,
+//                           u misses, u maxCorrection, u tables, b landedOnTable)
+//             The WindowPlacement1 signals with the window they are about:
+//             its token (0 when it carries none) and its snapshot "id". Both
+//             interfaces' signals are emitted for every event.
+//
 //   A table of displacements from the drag start that the caller found
 //   phase-correct; while it is active, every compositor-proposed position of
 //   the caller's window is replaced by the nearest entry (see "Drag lattice").
@@ -292,6 +322,36 @@
 //                                           // can be seen" (displayxr-runtime
 //                                           // #2689). A reader that finds no
 //                                           // key treats the window as seen.
+//       "z": 7,                             // ext v21+: stacking order, the
+//                                           // window's index bottom to top
+//                                           // among ALL window actors (so the
+//                                           // numbers have gaps). Larger is
+//                                           // above; the order on one screen
+//                                           // is the order of its windows.
+//       "visible": [[x, y, w, h], ...],     // ext v21+: the part of "frame"
+//                                           // that is on a monitor and under
+//                                           // no other window, stage
+//                                           // coordinates, rects that do not
+//                                           // overlap; [] = nothing of it can
+//                                           // be seen. Windows of the SAME
+//                                           // process count as cover here
+//                                           // (not in "hidden"), and there is
+//                                           // no tolerance. Absent when it
+//                                           // cannot be told (too fragmented):
+//                                           // not known, never "nothing". See
+//                                           // "What of each window can be seen".
+//       "token": 3,                         // ext v21+: the number (1..65535)
+//                                           // the app itself put on this
+//                                           // window with a token surface, so
+//                                           // it can tell its windows apart.
+//                                           // Absent when the window carries
+//                                           // none. See "Which of an app's
+//                                           // windows is which".
+//       "tag": "main",                      // ext v21+: the window's
+//                                           // xdg_toplevel_tag_v1 tag, where
+//                                           // the shell has the protocol
+//                                           // (mutter 49+) and the app set
+//                                           // one. Absent otherwise.
 //     }, ...
 //   ]
 // }
@@ -671,6 +731,124 @@
     };
 
     /*
+     * ── Which of an app's windows is which (extension version 21) ──
+     *
+     * Pure logic, no GI: scripts/test_gnome_extension_window_token.js drives it.
+     *
+     * A Wayland client cannot name its window to another process: there is no
+     * window id on the wire, and this extension's own "id" is mutter's, which
+     * the client never sees. An app with several windows therefore cannot tell
+     * which snapshot entry is which of its windows (until version 21 a reader
+     * took the focused one). The client says it itself, with the mechanism the
+     * move-sync tag already proves: a TOKEN surface, a wl_subsurface of the
+     * toplevel's own (main) surface, WIDTH x HEIGHT logical px (1 x 2: the
+     * move-sync tag is 1 x 1, and extension versions 9-20 take the only 1 x 1
+     * surface as that tag, so the token must not be 1 x 1), placed at
+     *     (token mod 256, token div 256)
+     * logical px from the main surface's origin, for a token in 1..65535.
+     * Every window entry whose window carries one reports it as "token".
+     *
+     * What the number means is the client's business; the extension only
+     * reads it out. It is read whenever a snapshot is built and remembered
+     * per window: a client that unmaps the surface (a fullscreen window that
+     * must stay one surface to be scanned out directly) keeps its token until
+     * a different one is read or the window goes away. Two token surfaces
+     * that disagree read as none.
+     */
+    const WindowToken = {
+        //! Offsets run 0..MOD-1 on each axis, like the move-sync tag's.
+        MOD: 256,
+        //! The largest token. 0 is "none".
+        MAX: 65535,
+        //! The token surface's size, logical px.
+        WIDTH: 1,
+        HEIGHT: 2,
+
+        //! Whether @p token is one a client may use.
+        valid(token) {
+            return Number.isInteger(token) && token >= 1 && token <= WindowToken.MAX;
+        },
+
+        //! Where the token surface sits for @p token: [dx, dy] logical px from
+        //! the main surface's origin, or null for a token that is none.
+        encode(token) {
+            if (!WindowToken.valid(token))
+                return null;
+            return [token % WindowToken.MOD, Math.floor(token / WindowToken.MOD)];
+        },
+
+        //! The token for an offset (logical px), 0 when it is none.
+        decode(dx, dy) {
+            const m = WindowToken.MOD;
+            if (!Number.isInteger(dx) || !Number.isInteger(dy) || dx < 0 || dy < 0 || dx >= m || dy >= m)
+                return 0;
+            return dy * m + dx; // 0 at (0, 0): not a token
+        },
+
+        /*
+         * The token a window shows now, 0 when none. @p surfaces: one
+         * {w, h, x, y, content, visible} per surface actor under the window
+         * actor with a non-empty size (stage px, relative to the window
+         * actor), in tree order; @p texture: the main surface's texture (see
+         * MoveSyncChoice.pick, which finds the main surface here too);
+         * @p unit: stage px per logical px where the window is (1 in
+         * mutter's logical layout, the monitor scale in the physical one).
+         */
+        read(surfaces, texture, unit = 1) {
+            const {main} = MoveSyncChoice.pick(surfaces, texture);
+            if (main < 0 || !(unit > 0))
+                return 0;
+            const m = surfaces[main];
+            const near = (a, b) => Math.abs(a - b) < 0.01;
+            let found = 0;
+            for (let i = 0; i < surfaces.length; i++) {
+                const s = surfaces[i];
+                if (i === main || s.visible === false)
+                    continue;
+                if (!near(s.w, WindowToken.WIDTH * unit) || !near(s.h, WindowToken.HEIGHT * unit))
+                    continue;
+                const dx = (s.x - m.x) / unit, dy = (s.y - m.y) / unit;
+                if (!near(dx, Math.round(dx)) || !near(dy, Math.round(dy)))
+                    continue;
+                const t = WindowToken.decode(Math.round(dx), Math.round(dy));
+                if (t === 0)
+                    continue;
+                if (found !== 0 && found !== t)
+                    return 0; // two that disagree: say nothing
+                found = t;
+            }
+            return found;
+        },
+
+        /*
+         * The window's xdg_toplevel_tag_v1 tag as an entry field: {tag} when
+         * the shell can tell (Meta.Window.get_tag, mutter 49+) and the client
+         * set a non-empty one, else {}. The same purpose as the token, by a
+         * Wayland protocol of its own: a client names its toplevel with a
+         * string. Published as the client set it, cut at TAG_MAX characters.
+         */
+        TAG_MAX: 128,
+        tagField(win) {
+            let tag = null;
+            try {
+                tag = typeof win.get_tag === 'function' ? win.get_tag() : null;
+            } catch (e) {
+                tag = null;
+            }
+            return typeof tag === 'string' && tag !== '' ? {tag: tag.slice(0, WindowToken.TAG_MAX)} : {};
+        },
+
+        //! The token to report for @p win, given what was just @p read (0 =
+        //! nothing mapped): the last one read stays. @p cache: Map(win -> token).
+        remember(cache, win, read) {
+            if (read > 0)
+                cache.set(win, read);
+            return cache.get(win) ?? 0;
+        },
+    };
+
+
+    /*
      * ── The pointer drag (extension version 9, placement capability 4) ──
      *
      * Pure logic, no GI: scripts/test_gnome_extension_pointer_drag.js loads
@@ -1030,6 +1208,31 @@
         allowed({senderPid, pid, win, grabbed, pointerDrag, locked}) {
             return senderPid > 0 && (pid === 0 || pid === senderPid) && !!win &&
                 win !== grabbed && !pointerDrag && !locked;
+        },
+
+        /*
+         * Which of the caller's windows a request acts on. @p cands: the
+         * caller's normal windows, bottom to top, each {win, focused, area,
+         * token}. @p token 0 (every WindowPlacement1 request): the focused
+         * one, else the largest, the lowest of equals. A token
+         * (WindowPlacement2, version 21): the one window that carries it, and
+         * never another: null when none or more than one does.
+         */
+        choose(cands, token = 0) {
+            if (token > 0) {
+                const named = cands.filter(c => c.token === token);
+                return named.length === 1 ? named[0].win : null;
+            }
+            let best = null;
+            for (const c of cands) {
+                if (best === null || (c.focused && !best.focused)) {
+                    best = c;
+                    continue;
+                }
+                if (!best.focused && c.area > best.area)
+                    best = c;
+            }
+            return best ? best.win : null;
         },
 
         //! mutter 49 replaced get_maximized() (flags) with is_maximized().
@@ -1503,9 +1706,10 @@
             return x1 > x0 && y1 > y0 ? [x0, y0, x1 - x0, y1 - y0] : null;
         },
 
-        //! Area of @p target not under any of @p occluders (rect subtraction),
-        //! or -1 when the remainder fragments past MAX_PIECES.
-        uncoveredArea(target, occluders) {
+        //! What is left of @p target after taking @p occluders away, as
+        //! rects that do not overlap, or null when the remainder fragments
+        //! past MAX_PIECES.
+        subtract(target, occluders) {
             let pieces = [target];
             for (const o of occluders) {
                 if (!o || o[2] <= 0 || o[3] <= 0)
@@ -1533,12 +1737,44 @@
                     }
                 }
                 if (next.length > Visibility.MAX_PIECES)
-                    return -1;
+                    return null;
                 pieces = next;
                 if (pieces.length === 0)
-                    return 0;
+                    break;
             }
-            return pieces.reduce((s, p) => s + p[2] * p[3], 0);
+            return pieces;
+        },
+
+        //! Area of @p target not under any of @p occluders (rect subtraction),
+        //! or -1 when the remainder fragments past MAX_PIECES.
+        uncoveredArea(target, occluders) {
+            const pieces = Visibility.subtract(target, occluders);
+            return pieces === null ? -1 : pieces.reduce((s, p) => s + p[2] * p[3], 0);
+        },
+
+        //! @p rects (not overlapping) with neighbours that share a whole edge
+        //! joined, top to bottom then left to right. The same area, fewer rects.
+        merge(rects) {
+            const out = rects.map(r => r.slice());
+            for (let merged = true; merged;) {
+                merged = false;
+                for (let i = 0; i < out.length && !merged; i++) {
+                    for (let j = 0; j < out.length && !merged; j++) {
+                        if (i === j)
+                            continue;
+                        const a = out[i], b = out[j];
+                        if (a[1] === b[1] && a[3] === b[3] && a[0] + a[2] === b[0])
+                            a[2] += b[2];
+                        else if (a[0] === b[0] && a[2] === b[2] && a[1] + a[3] === b[1])
+                            a[3] += b[3];
+                        else
+                            continue;
+                        out.splice(j, 1);
+                        merged = true;
+                    }
+                }
+            }
+            return out.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
         },
 
         //! Whether @p target ([x, y, w, h]) is covered by @p occluders, all
@@ -1606,6 +1842,90 @@
         },
     };
 
+    /*
+     * ── What of each window can be seen (version 21) ──
+     *
+     * Pure logic, no GI: scripts/test_gnome_extension_visibility.js drives it.
+     *
+     * "hidden" answers one question per window, yes or no, and leaves the
+     * windows of the same process out (an app's own dialog must not make its
+     * window "covered"). An app with SEVERAL windows on one screen needs the
+     * plain facts instead, and so does whoever adds their areas up per screen:
+     *   "z"        where the window is in the stacking order: its index in
+     *              global.get_window_actors(), bottom to top. Only the order
+     *              means anything; the numbers have gaps (windows a snapshot
+     *              leaves out are counted). The order on one screen is the
+     *              order of the windows on it.
+     *   "visible"  the part of its FRAME rect that is on a monitor and under
+     *              no other window: a list of [x, y, w, h] in stage
+     *              coordinates that do not overlap. Empty when nothing of it
+     *              can be seen: locked, minimized, on another workspace, its
+     *              actor not shown, or all of it under other windows.
+     * What counts as "above it" is what counts for "hidden" (shown, not
+     * minimized, on the active workspace, a type a user calls a window, not
+     * the desktop-icons window, actor opacity 255, the FRAME rect), with ONE
+     * difference: windows of the same process count too, the window's own
+     * dialogs included. Nothing is rounded off: there is no 2 % tolerance
+     * here, and no judgement of what the remainder is good for.
+     *
+     * A remainder past VISIBLE_MAX_RECTS (or the work list's MAX_PIECES) is
+     * not published: the key is absent, which a reader takes as "not known",
+     * never as "nothing".
+     */
+    Visibility.VISIBLE_MAX_RECTS = 64;
+
+    //! @p frame clipped to @p monitors ([x, y, w, h] each), as rects that do
+    //! not overlap (mirrored monitors share a rect).
+    Visibility.onMonitors = function (frame, monitors) {
+        let out = [];
+        const seen = [];
+        for (const m of monitors) {
+            const x = Visibility.intersect(frame, m);
+            if (x) {
+                const fresh = Visibility.subtract(x, seen);
+                if (fresh === null)
+                    return null;
+                out = out.concat(fresh);
+            }
+            seen.push(m);
+        }
+        return out;
+    };
+
+    /*
+     * "z" and "visible" of every window in @p stack (as Visibility.compute
+     * takes it), bottom to top; @p monitors: every monitor's [x, y, w, h].
+     * Returns [{z, visible}], index for index; visible null = not known.
+     */
+    Visibility.facts = function (stack, locked, monitors) {
+        return stack.map((w, i) => {
+            const z = i;
+            if (locked || w.minimized || !w.onActiveWorkspace || !w.shown)
+                return {z, visible: []};
+            const base = Visibility.onMonitors(w.frame, monitors);
+            if (base === null)
+                return {z, visible: null};
+            const occ = [];
+            for (let j = i + 1; j < stack.length; j++) {
+                const o = stack[j];
+                // pid 0: no window is "the same process" here.
+                if (Visibility.occluderSkip(o, 0) === '' && Visibility.intersect(o.frame, w.frame))
+                    occ.push(o.frame);
+            }
+            let left = [];
+            for (const b of base) {
+                const pieces = Visibility.subtract(b, occ);
+                if (pieces === null)
+                    return {z, visible: null};
+                left = left.concat(pieces);
+                if (left.length > Visibility.MAX_PIECES)
+                    return {z, visible: null};
+            }
+            const visible = Visibility.merge(left);
+            return {z, visible: visible.length > Visibility.VISIBLE_MAX_RECTS ? null : visible};
+        });
+    };
+
     globalThis.displayxrWindowGeometry = {
         //! gi: {Clutter, GObject, Meta, Gio, GLib} — however the caller's
         //! shell spells the import. Returns {WindowGeometryService}.
@@ -1618,6 +1938,8 @@
         LatticeChoice,
         //! The move-sync tag decode, exported for its unit test.
         MoveSyncChoice,
+        //! The per-window token, exported for its unit test.
+        WindowToken,
         //! The pointer drag's pure logic, exported for its unit test.
         PointerDrag,
         //! The stage-space resolution, exported for its unit test.
@@ -1654,6 +1976,30 @@
             return StageScale.layoutMode(viewScales, monitorScales);
         }
 
+        /*
+         * Every surface actor under window actor @p actor with a non-empty
+         * size, with its position relative to the window actor, in tree
+         * order: what MoveSyncChoice.pick and WindowToken.read take. mutter
+         * 45-50 keep them flat under one container; summing the offsets
+         * covers a nested tree as well.
+         */
+        function surfaceActorsOf(actor) {
+            const surfaces = [];
+            const walk = (a, ox, oy) => {
+                for (const ch of a.get_children()) {
+                    const [w, h] = ch.get_size();
+                    const [x, y] = ch.get_position();
+                    if (w > 0 && h > 0) {
+                        surfaces.push({actor: ch, w, h, x: ox + x, y: oy + y, content: ch.get_content(),
+                            visible: ch.visible === true});
+                    }
+                    walk(ch, ox + x, oy + y);
+                }
+            };
+            walk(actor, 0, 0);
+            return surfaces;
+        }
+
         //! Device px per stage px on monitor @p mon (falls back to the monitor
         //! scale, the pre-version-11 assumption, when it cannot be told).
         function deviceScaleOf(mon, layout = currentLayoutMode()) {
@@ -1682,6 +2028,9 @@
       <arg type="u" direction="in" name="pid"/>
       <arg type="b" direction="in" name="allow"/>
       <arg type="b" direction="out" name="titles"/>
+    </method>
+    <method name="RefreshTokens">
+      <arg type="b" direction="out" name="changed"/>
     </method>
     <signal name="WindowsChanged">
       <arg type="s" name="json"/>
@@ -2086,6 +2435,122 @@
 </node>`;
 
         /*
+         * ── WindowPlacement2: the same requests for a NAMED window (v21) ──
+         *
+         * Every WindowPlacement1 request acts on "the caller's window": the
+         * focused one, else the largest. An app with several windows cannot
+         * say which. WindowPlacement2 is the same object's second interface:
+         * each request that acts on a window takes a `window` argument after
+         * `pid`, the TOKEN that window carries (see WindowToken), and its two
+         * signals say which window they are about. Everything else is
+         * WindowPlacement1's, rule for rule: the caller is still found by its
+         * PID from the bus, and a token only ever picks among the CALLER's own
+         * windows. `window` 0 is WindowPlacement1's choice. A token that none
+         * of the caller's windows carries (or more than one) is refused: a
+         * named request never lands on another window.
+         * EnableMoveSync stays per process (the hold is per window already)
+         * and is not repeated here. Capability bit 8 (256) of
+         * GetPlacementCapabilities says the interface is there.
+         */
+        const PLACEMENT2_IFACE_XML = `
+<node>
+  <interface name="org.displayxr.WindowPlacement2">
+    <method name="MoveWindow">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="b" direction="out" name="moved"/>
+    </method>
+    <method name="GetPlacementCapabilities">
+      <arg type="u" direction="out" name="caps"/>
+    </method>
+    <method name="SetDragLattice">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="b" direction="in" name="extend"/>
+      <arg type="i" direction="in" name="cell"/>
+      <arg type="i" direction="in" name="minDx"/>
+      <arg type="i" direction="in" name="minDy"/>
+      <arg type="i" direction="in" name="maxDx"/>
+      <arg type="i" direction="in" name="maxDy"/>
+      <arg type="ai" direction="in" name="dx"/>
+      <arg type="ai" direction="in" name="dy"/>
+      <arg type="b" direction="out" name="accepted"/>
+      <arg type="i" direction="out" name="startX"/>
+      <arg type="i" direction="out" name="startY"/>
+    </method>
+    <method name="SetDragLatticeAt">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="i" direction="in" name="startX"/>
+      <arg type="i" direction="in" name="startY"/>
+      <arg type="b" direction="in" name="extend"/>
+      <arg type="i" direction="in" name="cell"/>
+      <arg type="i" direction="in" name="minDx"/>
+      <arg type="i" direction="in" name="minDy"/>
+      <arg type="i" direction="in" name="maxDx"/>
+      <arg type="i" direction="in" name="maxDy"/>
+      <arg type="ai" direction="in" name="dx"/>
+      <arg type="ai" direction="in" name="dy"/>
+      <arg type="b" direction="out" name="accepted"/>
+      <arg type="i" direction="out" name="startX"/>
+      <arg type="i" direction="out" name="startY"/>
+    </method>
+    <method name="ClearDragLattice">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+    </method>
+    <method name="BeginPointerDrag">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="u" direction="in" name="button"/>
+      <arg type="b" direction="out" name="started"/>
+    </method>
+    <method name="EndPointerDrag">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+    </method>
+    <method name="SetKeepAbove">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="b" direction="in" name="above"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="ActivateWindow">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="SetMinimized">
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="window"/>
+      <arg type="b" direction="in" name="minimized"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+
+    <signal name="DragLatticeNeeded">
+      <arg type="u" name="pid"/>
+      <arg type="u" name="window"/>
+      <arg type="t" name="id"/>
+      <arg type="i" name="dx"/>
+      <arg type="i" name="dy"/>
+    </signal>
+    <signal name="DragLatticeDone">
+      <arg type="u" name="pid"/>
+      <arg type="u" name="window"/>
+      <arg type="t" name="id"/>
+      <arg type="u" name="moves"/>
+      <arg type="u" name="corrected"/>
+      <arg type="u" name="misses"/>
+      <arg type="u" name="maxCorrection"/>
+      <arg type="u" name="tables"/>
+      <arg type="b" name="landedOnTable"/>
+    </signal>
+  </interface>
+</node>`;
+
+        /*
          * ── Drag lattice (extension version 6) ───────────────────────────
          *
          * Keeps the interlace phase still WHILE the compositor runs a drag,
@@ -2142,6 +2607,9 @@
         const PLACEMENT_CAP_KEEP_ABOVE = 32;
         const PLACEMENT_CAP_ACTIVATE = 64;
         const PLACEMENT_CAP_MINIMIZE = 128;
+        //! Version 21: org.displayxr.WindowPlacement2 (a request names the
+        //! window by its token) and "token" in the window entries.
+        const PLACEMENT_CAP_WINDOW_ADDRESSED = 256;
         //! A table no grab follows stops constraining after this long.
         const LATTICE_PRE_GRAB_US = 2 * 1000 * 1000;
         //! DISPLAYXR_TEST=1 (never in production): tables audit their paints
@@ -2245,9 +2713,9 @@
                     this._drag.misses++;
                     if (!t.asked) {
                         t.asked = true;
-                        const pid = t.pid;
+                        const pid = t.pid, twin = t.win;
                         GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                            this._emitNeeded(pid, dx, dy);
+                            this._emitNeeded(pid, dx, dy, twin);
                             return GLib.SOURCE_REMOVE;
                         });
                     }
@@ -2304,9 +2772,9 @@
                 const ax = Math.round(dx + lead(vx)), ay = Math.round(dy + lead(vy));
                 t.asked = true;
                 this._drag.asksAhead = (this._drag.asksAhead ?? 0) + 1;
-                const pid = t.pid;
+                const pid = t.pid, twin = t.win;
                 GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                    this._emitNeeded(pid, ax, ay);
+                    this._emitNeeded(pid, ax, ay, twin);
                     return GLib.SOURCE_REMOVE;
                 });
             }
@@ -2393,7 +2861,7 @@
                         Math.max(bounds[2], prev.maxDx), Math.max(bounds[3], prev.maxDy)];
                 }
                 this._tables.set(win, {
-                    pid, startX, startY, cell, buckets, members,
+                    pid, win, startX, startY, cell, buckets, members,
                     minDx: bounds[0], minDy: bounds[1], maxDx: bounds[2], maxDy: bounds[3],
                     asked: false,
                     // A table can arrive MID-grab: the app sends one when its
@@ -2480,7 +2948,7 @@
                     if (onTable)
                         this._landed.set(win, [r.x, r.y]);
                     const d = this._drag;
-                    this._emitDone(t.pid, d.moves, d.corrected, d.misses, d.maxCorrection, d.tables, onTable);
+                    this._emitDone(t.pid, d.moves, d.corrected, d.misses, d.maxCorrection, d.tables, onTable, win);
                     if (this._debug) {
                         const d = this._drag;
                         log(`displayxr: drag lattice done — ${d.moves} compositor move(s), ${d.corrected} ` +
@@ -2585,9 +3053,9 @@
                     this._stats.misses++;
                     if (!t.asked) {
                         t.asked = true;
-                        const pid = t.pid;
+                        const pid = t.pid, twin = t.win;
                         GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                            this._emitNeeded(pid, dx, dy);
+                            this._emitNeeded(pid, dx, dy, twin);
                             return GLib.SOURCE_REMOVE;
                         });
                     }
@@ -2837,21 +3305,7 @@
 
             //! The tag of the buffer the window shows NOW: [x, y] or null.
             _readTag(actor) {
-                // Every surface actor under the window actor, with its
-                // position relative to the window actor. mutter 45-50 keep
-                // them flat under one container; summing the offsets covers
-                // a nested tree as well.
-                const surfaces = [];
-                const walk = (a, ox, oy) => {
-                    for (const ch of a.get_children()) {
-                        const [w, h] = ch.get_size();
-                        const [x, y] = ch.get_position();
-                        if (w > 0 && h > 0)
-                            surfaces.push({actor: ch, w, h, x: ox + x, y: oy + y, content: ch.get_content()});
-                        walk(ch, ox + x, oy + y);
-                    }
-                };
-                walk(actor, 0, 0);
+                const surfaces = surfaceActorsOf(actor);
                 // The main surface by its texture (version 12), not by size:
                 // see MoveSyncChoice.pick.
                 const texture = actor.get_texture?.() ?? null;
@@ -3037,8 +3491,10 @@
         }
 
         class WindowPlacement {
-            constructor(getGrabbedWindow, onPointerDrag = () => {}) {
+            constructor(getGrabbedWindow, onPointerDrag = () => {}, tokenOf = () => 0) {
                 this._getGrabbedWindow = getGrabbedWindow;
+                //! (win) -> the token the window carries, 0 when none (v21).
+                this._tokenOf = tokenOf;
                 //! (win) at a pointer drag's start, (null, win) at its end: the
                 //! service treats it as the grab it stands in for.
                 this._onPointerDrag = onPointerDrag;
@@ -3065,7 +3521,7 @@
                 // lines in the journal.
                 this._debug = GLib.getenv('DISPLAYXR_DEBUG') === '1';
                 this._lattice = new DragLattice(
-                    (pid, dx, dy) => this._emitNeeded(pid, dx, dy),
+                    (pid, dx, dy, win) => this._emitNeeded(pid, dx, dy, win),
                     (...a) => this._emitDone(...a),
                     win => win !== null && win === this._getGrabbedWindow(),
                     this._debug);
@@ -3076,6 +3532,10 @@
                 this._stampAudit = audit === '1' || audit === '2' ? new StampAudit(audit === '2') : null;
                 this._dbus = Gio.DBusExportedObject.wrapJSObject(PLACEMENT_IFACE_XML, this);
                 this._dbus.export(Gio.DBus.session, '/org/displayxr/WindowPlacement');
+                // Version 21: the second interface of the same object.
+                this._dbus2 = Gio.DBusExportedObject.wrapJSObject(PLACEMENT2_IFACE_XML,
+                    new WindowPlacement2(this));
+                this._dbus2.export(Gio.DBus.session, '/org/displayxr/WindowPlacement');
             }
 
             //! Grab lifecycle, forwarded by the service (it owns the display
@@ -3138,18 +3598,40 @@
                 });
             }
 
-            _emitNeeded(pid, dx, dy) {
+            //! [token, id] of @p win for a WindowPlacement2 signal ([0, 0]: gone).
+            _signalWindow(win) {
+                try {
+                    return win ? [this._tokenOf(win) >>> 0, Number(win.get_id())] : [0, 0];
+                } catch (e) {
+                    return [0, 0];
+                }
+            }
+
+            //! Both interfaces' signal: WindowPlacement1's as it always was,
+            //! WindowPlacement2's with the window (@p win) it is about.
+            _emitNeeded(pid, dx, dy, win = null) {
                 if (this._dbus) {
                     this._dbus.emit_signal('DragLatticeNeeded',
                         new GLib.Variant('(uii)', [pid >>> 0, Math.round(dx), Math.round(dy)]));
                 }
+                if (this._dbus2) {
+                    const [token, id] = this._signalWindow(win);
+                    this._dbus2.emit_signal('DragLatticeNeeded',
+                        new GLib.Variant('(uutii)', [pid >>> 0, token, id, Math.round(dx), Math.round(dy)]));
+                }
             }
 
-            _emitDone(pid, moves, corrected, misses, maxCorrection, tables, landed) {
+            _emitDone(pid, moves, corrected, misses, maxCorrection, tables, landed, win = null) {
                 if (this._dbus) {
                     this._dbus.emit_signal('DragLatticeDone', new GLib.Variant('(uuuuuub)',
                         [pid >>> 0, moves >>> 0, corrected >>> 0, misses >>> 0, maxCorrection >>> 0,
                             tables >>> 0, landed]));
+                }
+                if (this._dbus2) {
+                    const [token, id] = this._signalWindow(win);
+                    this._dbus2.emit_signal('DragLatticeDone', new GLib.Variant('(uutuuuuub)',
+                        [pid >>> 0, token, id, moves >>> 0, corrected >>> 0, misses >>> 0,
+                            maxCorrection >>> 0, tables >>> 0, landed]));
                 }
             }
 
@@ -3180,7 +3662,8 @@
                     ? PLACEMENT_CAP_DRAG_LATTICE | PLACEMENT_CAP_EXPLICIT_START : 0) |
                     (this._moveSync ? PLACEMENT_CAP_MOVE_SYNC | PLACEMENT_CAP_MOVE_SYNC_TAG_GATED : 0) |
                     PLACEMENT_CAP_POINTER_DRAG |
-                    PLACEMENT_CAP_KEEP_ABOVE | PLACEMENT_CAP_ACTIVATE | PLACEMENT_CAP_MINIMIZE;
+                    PLACEMENT_CAP_KEEP_ABOVE | PLACEMENT_CAP_ACTIVATE | PLACEMENT_CAP_MINIMIZE |
+                    PLACEMENT_CAP_WINDOW_ADDRESSED;
             }
 
             /*
@@ -3190,19 +3673,32 @@
              * the drag is over before it began), when a grab or another
              * pointer drag is running, or for a fullscreen / unmovable window.
              */
-            BeginPointerDragAsync([pid, button], invocation) {
+            BeginPointerDragAsync(args, invocation) {
+                this._beginPointerDragFor(0, args, invocation);
+            }
+
+            //! @p token: 0 = the caller's window as WindowPlacement1 picks it,
+            //! else the caller's window that carries it (WindowPlacement2).
+            //! The same for every `...For` below.
+            _beginPointerDragFor(token, [pid, button], invocation) {
                 this._senderPid(invocation.get_sender(), senderPid => {
                     let started = false;
                     if (senderPid > 0 && (pid === 0 || pid === senderPid))
-                        started = this._beginPointerDrag(this._windowOfPid(senderPid), senderPid, button);
+                        started = this._beginPointerDrag(this._windowOfPid(senderPid, token), senderPid, button);
                     invocation.return_value(new GLib.Variant('(b)', [started]));
                 });
             }
 
-            EndPointerDragAsync([pid], invocation) {
+            EndPointerDragAsync(args, invocation) {
+                this._endPointerDragFor(0, args, invocation);
+            }
+
+            //! With a token: only a drag of THAT window ends.
+            _endPointerDragFor(token, [pid], invocation) {
                 this._senderPid(invocation.get_sender(), senderPid => {
                     if (this._pd && senderPid > 0 && (pid === 0 || pid === senderPid) &&
-                        this._pd.pid === senderPid)
+                        this._pd.pid === senderPid &&
+                        (token === 0 || this._windowOfPid(senderPid, token) === this._pd.win))
                         this._endPointerDrag('the app saw the release');
                     invocation.return_value(null);
                 });
@@ -3275,12 +3771,16 @@
                 this._endPointerDrag('a compositor grab started');
             }
 
-            SetDragLatticeAsync([pid, extend, cell, minDx, minDy, maxDx, maxDy, dxs, dys], invocation) {
+            SetDragLatticeAsync(args, invocation) {
+                this._setDragLatticeFor(0, args, invocation);
+            }
+
+            _setDragLatticeFor(token, [pid, extend, cell, minDx, minDy, maxDx, maxDy, dxs, dys], invocation) {
                 this._senderPid(invocation.get_sender(), senderPid => {
                     let ok = false, sx = 0, sy = 0;
                     if (senderPid > 0 && (pid === 0 || pid === senderPid) &&
                         !this._moveSync?.isPidSynced(senderPid)) {
-                        const win = this._windowOfPid(senderPid);
+                        const win = this._windowOfPid(senderPid, token);
                         ok = this._lattice.set(win, senderPid, extend, cell,
                             [minDx, minDy, maxDx, maxDy], dxs, dys);
                         const start = ok ? this._lattice.startOf(win) : null;
@@ -3294,13 +3794,17 @@
                 });
             }
 
-            SetDragLatticeAtAsync([pid, startX, startY, extend, cell, minDx, minDy, maxDx, maxDy, dxs, dys],
-                invocation) {
+            SetDragLatticeAtAsync(args, invocation) {
+                this._setDragLatticeAtFor(0, args, invocation);
+            }
+
+            _setDragLatticeAtFor(token,
+                [pid, startX, startY, extend, cell, minDx, minDy, maxDx, maxDy, dxs, dys], invocation) {
                 this._senderPid(invocation.get_sender(), senderPid => {
                     let ok = false, sx = 0, sy = 0;
                     if (senderPid > 0 && (pid === 0 || pid === senderPid) &&
                         !this._moveSync?.isPidSynced(senderPid)) {
-                        const win = this._windowOfPid(senderPid);
+                        const win = this._windowOfPid(senderPid, token);
                         ok = this._lattice.set(win, senderPid, extend, cell,
                             [minDx, minDy, maxDx, maxDy], dxs, dys, [startX, startY]);
                         const start = ok ? this._lattice.startOf(win) : null;
@@ -3311,10 +3815,14 @@
                 });
             }
 
-            ClearDragLatticeAsync([pid], invocation) {
+            ClearDragLatticeAsync(args, invocation) {
+                this._clearDragLatticeFor(0, args, invocation);
+            }
+
+            _clearDragLatticeFor(token, [pid], invocation) {
                 this._senderPid(invocation.get_sender(), senderPid => {
                     if (senderPid > 0 && (pid === 0 || pid === senderPid)) {
-                        const win = this._windowOfPid(senderPid);
+                        const win = this._windowOfPid(senderPid, token);
                         if (win)
                             this._lattice.clear(win);
                     }
@@ -3347,6 +3855,10 @@
                 this._lattice = null;
                 this._moveSync?.destroy();
                 this._moveSync = null;
+                if (this._dbus2) {
+                    this._dbus2.unexport();
+                    this._dbus2 = null;
+                }
                 if (this._dbus) {
                     this._dbus.unexport();
                     this._dbus = null;
@@ -3370,26 +3882,24 @@
                     });
             }
 
-            //! The caller's best window: focused first, else the largest — the
-            //! same choice the runtime's geometry consumer makes.
-            _windowOfPid(pid) {
+            //! The caller's window a request acts on (OwnWindow.choose): with
+            //! @p token 0 the focused one, else the largest — the same choice
+            //! the runtime's geometry consumer makes; with a token (version
+            //! 21) the one that carries it, or null.
+            _windowOfPid(pid, token = 0) {
                 const focus = global.display.focus_window;
-                let best = null;
+                const cands = [];
                 for (const actor of global.get_window_actors()) {
                     const win = actor.meta_window;
                     if (!win || win.get_pid() !== pid || win.get_window_type() !== Meta.WindowType.NORMAL)
                         continue;
-                    if (best === null || (win === focus && best !== focus)) {
-                        best = win;
-                        continue;
-                    }
-                    if (best !== focus) {
-                        const a = win.get_frame_rect(), b = best.get_frame_rect();
-                        if (a.width * a.height > b.width * b.height)
-                            best = win;
-                    }
+                    const f = win.get_frame_rect();
+                    cands.push({
+                        win, focused: win === focus, area: f.width * f.height,
+                        token: token > 0 ? this._tokenOf(win) : 0,
+                    });
                 }
-                return best;
+                return OwnWindow.choose(cands, token);
             }
 
             /*
@@ -3397,11 +3907,11 @@
              * near the top of this file). @p act(win, sender) runs only when
              * OwnWindow.allowed holds and returns whether it took effect.
              */
-            _ownWindowAsync(pid, invocation, act) {
+            _ownWindowAsync(pid, invocation, act, token = 0) {
                 const sender = invocation.get_sender();
                 this._senderPid(sender, senderPid => {
                     let ok = false;
-                    const win = senderPid > 0 && !this._destroyed ? this._windowOfPid(senderPid) : null;
+                    const win = senderPid > 0 && !this._destroyed ? this._windowOfPid(senderPid, token) : null;
                     if (OwnWindow.allowed({
                         senderPid, pid, win, grabbed: this._getGrabbedWindow(),
                         pointerDrag: this._pd !== null, locked: Main?.sessionMode?.isLocked === true,
@@ -3426,7 +3936,11 @@
                 OwnWindow.dropClient(this._above, sender);
             }
 
-            SetKeepAboveAsync([pid, above], invocation) {
+            SetKeepAboveAsync(args, invocation) {
+                this._setKeepAboveFor(0, args, invocation);
+            }
+
+            _setKeepAboveFor(token, [pid, above], invocation) {
                 this._ownWindowAsync(pid, invocation, (win, sender) => {
                     const r = OwnWindow.keepAbove(this._above, sender, win, above,
                         Meta.MaximizeFlags?.BOTH);
@@ -3438,7 +3952,7 @@
                             null, () => this._dropAboveClient(sender)));
                     }
                     return r.ok;
-                });
+                }, token);
             }
 
             _allWindows() {
@@ -3508,7 +4022,11 @@
                 OwnWindow.focusMoved(this._focus, fromPid, toPid, this._lastInput(), selfMinimized);
             }
 
-            ActivateWindowAsync([pid], invocation) {
+            ActivateWindowAsync(args, invocation) {
+                this._activateWindowFor(0, args, invocation);
+            }
+
+            _activateWindowFor(token, [pid], invocation) {
                 this._ownWindowAsync(pid, invocation, win => {
                     // Version 17: take focus only from the app itself (see the
                     // focus policy next to OwnWindow.mayTakeFocus). Otherwise
@@ -3528,19 +4046,27 @@
                     // the calendar. activate() restores a minimized window too.
                     win.activate(global.display.get_current_time_roundtrip());
                     return win.has_focus();
-                });
+                }, token);
             }
 
-            SetMinimizedAsync([pid, minimized], invocation) {
+            SetMinimizedAsync(args, invocation) {
+                this._setMinimizedFor(0, args, invocation);
+            }
+
+            _setMinimizedFor(token, [pid, minimized], invocation) {
                 this._ownWindowAsync(pid, invocation,
-                    win => OwnWindow.minimize(win, minimized, this._focus));
+                    win => OwnWindow.minimize(win, minimized, this._focus), token);
             }
 
-            MoveWindowAsync([pid, x, y], invocation) {
+            MoveWindowAsync(args, invocation) {
+                this._moveWindowFor(0, args, invocation);
+            }
+
+            _moveWindowFor(token, [pid, x, y], invocation) {
                 this._senderPid(invocation.get_sender(), senderPid => {
                     let moved = false;
                     if (senderPid > 0 && (pid === 0 || pid === senderPid)) {
-                        const win = this._windowOfPid(senderPid);
+                        const win = this._windowOfPid(senderPid, token);
                         // Never fight the user: while a grab is running on this
                         // window the position is theirs, and a move would
                         // stutter against it.
@@ -3552,6 +4078,57 @@
                     }
                     invocation.return_value(new GLib.Variant('(b)', [moved]));
                 });
+            }
+        }
+
+        /*
+         * org.displayxr.WindowPlacement2 (version 21): each request is
+         * WindowPlacement1's with the window named by its token, served by
+         * the same WindowPlacement (@p p). No logic of its own.
+         */
+        class WindowPlacement2 {
+            constructor(p) {
+                this._p = p;
+            }
+
+            GetPlacementCapabilities() {
+                return this._p.GetPlacementCapabilities();
+            }
+
+            MoveWindowAsync([pid, window, ...rest], invocation) {
+                this._p._moveWindowFor(window, [pid, ...rest], invocation);
+            }
+
+            SetDragLatticeAsync([pid, window, ...rest], invocation) {
+                this._p._setDragLatticeFor(window, [pid, ...rest], invocation);
+            }
+
+            SetDragLatticeAtAsync([pid, window, ...rest], invocation) {
+                this._p._setDragLatticeAtFor(window, [pid, ...rest], invocation);
+            }
+
+            ClearDragLatticeAsync([pid, window], invocation) {
+                this._p._clearDragLatticeFor(window, [pid], invocation);
+            }
+
+            BeginPointerDragAsync([pid, window, ...rest], invocation) {
+                this._p._beginPointerDragFor(window, [pid, ...rest], invocation);
+            }
+
+            EndPointerDragAsync([pid, window], invocation) {
+                this._p._endPointerDragFor(window, [pid], invocation);
+            }
+
+            SetKeepAboveAsync([pid, window, ...rest], invocation) {
+                this._p._setKeepAboveFor(window, [pid, ...rest], invocation);
+            }
+
+            ActivateWindowAsync([pid, window], invocation) {
+                this._p._activateWindowFor(window, [pid], invocation);
+            }
+
+            SetMinimizedAsync([pid, window, ...rest], invocation) {
+                this._p._setMinimizedFor(window, [pid, ...rest], invocation);
             }
         }
 
@@ -3896,7 +4473,7 @@
                 this._actorSignals = new Map(); // Meta.WindowActor -> [handler ids] (v20)
                 this._displaySignals = [];
                 this._otherSignals = []; // v20: [object, handler id] on other emitters
-                this._hiddenCache = null;
+                this._stackCache = null;
                 this._emitQueued = false;
                 // Version 18: the connections that get window titles.
                 this._titleAccess = TitleAccess.newTracker();
@@ -3912,6 +4489,11 @@
                 // A pointer drag stands in for a grab (the window is `moving`,
                 // its drag table corrects every move, and it ends with a
                 // DragLatticeDone), so it is reported exactly like one.
+                //! Version 21: the last token read on each window (WindowToken),
+                //! and the windows whose surfaces were looked at since they
+                //! last changed (see _tokenFor).
+                this._tokens = new Map();
+                this._tokenRead = new Set();
                 this._placement = new WindowPlacement(() => this._grabbedWindow, (win, ended) => {
                     if (win) {
                         this._grabbedWindow = win;
@@ -3922,6 +4504,14 @@
                             this._grabbedWindow = null;
                     }
                     this._queueEmit();
+                }, win => {
+                    // A request that names a token reads the surfaces now; if
+                    // that changes what the snapshot says, say so.
+                    const before = this._tokens?.get(win) ?? 0;
+                    const token = this._tokenFor(win, undefined, true);
+                    if (token !== before)
+                        this._queueEmit();
+                    return token;
                 });
                 // Version 13: the workspace hotkey. Only with the shell's own
                 // keybinding plumbing (Main, Shell) at hand; without it the
@@ -4046,6 +4636,8 @@
                     this._workspaceHotkey = null;
                 }
                 this._grabbedWindow = null;
+                this._tokens?.clear();
+                this._tokenRead?.clear();
                 // Version 18: every title grant ends with the extension (a lookup
                 // still in flight finds no tracker and grants nothing).
                 if (this._titleAccess) {
@@ -4082,7 +4674,10 @@
                         // there a raw position is about to be replaced).
                         this._queueEmit(this._placement?.moveSyncHolding(win) ?? false);
                     }),
-                    win.connect('size-changed', () => this._queueEmit()),
+                    win.connect('size-changed', () => {
+                        this._tokenRead?.delete(win); // v21: look at its surfaces again
+                        this._queueEmit();
+                    }),
                     // v15: the snapshot reports both (an app reads its own window's
                     // state back; the user may change either from the dock or
                     // the window menu).
@@ -4100,6 +4695,8 @@
                     }),
                     win.connect('unmanaged', () => {
                         this._placement?.onWindowUnmanaged(win);
+                        this._tokens?.delete(win);
+                        this._tokenRead?.delete(win);
                         const old = this._windowSignals.get(win);
                         if (old) {
                             for (const id of old)
@@ -4116,6 +4713,7 @@
                 for (const [signal, fn] of [
                     ['workspace-changed', () => this._queueEmit()],
                     ['shown', () => {
+                        this._tokenRead?.delete(win); // v21: its first buffer is in
                         this._trackActor(win);
                         this._queueEmit();
                     }],
@@ -4172,9 +4770,11 @@
                 this._actorSignals.set(actor, ids);
             }
 
-            //! v20: "hidden" of every window, from one pass over the stack (see
-            //! "Whether a window can be seen").
-            _hiddenMap() {
+            //! v20: "hidden" of every window, and v21: its "z" and "visible",
+            //! from one pass over the stack (see "Whether a window can be seen"
+            //! and "What of each window can be seen"). Returns Map(win ->
+            //! {hidden, z, visible}).
+            _stackFacts() {
                 const display = global.display;
                 const T = Meta.WindowType;
                 let ws = null;
@@ -4182,6 +4782,11 @@
                     ws = global.workspace_manager?.get_active_workspace?.() ?? null;
                 } catch (e) {
                     ws = null;
+                }
+                const monitors = [];
+                for (let i = 0; i < display.get_n_monitors(); i++) {
+                    const g = display.get_monitor_geometry(i);
+                    monitors.push([g.x, g.y, g.width, g.height]);
                 }
                 const wins = [], stack = [];
                 for (const actor of global.get_window_actors()) {
@@ -4202,11 +4807,8 @@
                     // never read as covered (nested-shell check, #2689).
                     const mon = win.get_monitor();
                     let target = null;
-                    if (mon >= 0) {
-                        const g = display.get_monitor_geometry(mon);
-                        target = Visibility.intersect([f.x, f.y, f.width, f.height],
-                            [g.x, g.y, g.width, g.height]);
-                    }
+                    if (mon >= 0 && mon < monitors.length)
+                        target = Visibility.intersect([f.x, f.y, f.width, f.height], monitors[mon]);
                     wins.push(win);
                     stack.push({
                         pid: win.get_pid(),
@@ -4220,16 +4822,80 @@
                         target,
                     });
                 }
-                const reasons = Visibility.compute(stack, Main?.sessionMode?.isLocked === true);
+                const locked = Main?.sessionMode?.isLocked === true;
+                const reasons = Visibility.compute(stack, locked);
+                const facts = Visibility.facts(stack, locked, monitors);
                 const map = new Map();
-                wins.forEach((w, i) => map.set(w, reasons[i]));
+                wins.forEach((w, i) => map.set(w, {hidden: reasons[i], z: facts[i].z, visible: facts[i].visible}));
                 return map;
             }
 
-            //! v20: "hidden" of @p win, from the snapshot's pass when one is running.
-            _hiddenFor(win) {
-                const map = this._hiddenCache ?? this._hiddenMap();
-                return map.get(win) ?? '';
+            //! v20 / v21: the stacking facts of @p win, from the snapshot's pass
+            //! when one is running.
+            _stackFactsFor(win) {
+                const map = this._stackCache ?? this._stackFacts();
+                return map.get(win) ?? {hidden: '', z: -1, visible: null};
+            }
+
+            /*
+             * Version 21: the token @p win carries (WindowToken), 0 when it
+             * never showed one; the last one read is remembered until the
+             * window goes away. The window actor's surfaces are looked at the
+             * first time the window is asked about, again after it is shown
+             * or resized, and whenever @p fresh says so (RefreshTokens, a
+             * request that names a token) — not for every snapshot: a drag
+             * builds one per frame.
+             */
+            _tokenFor(win, layout = currentLayoutMode(), fresh = false) {
+                if (!this._tokens)
+                    return 0;
+                if (!fresh && this._tokenRead.has(win))
+                    return this._tokens.get(win) ?? 0;
+                this._tokenRead.add(win);
+                let read = 0;
+                try {
+                    const actor = win.get_compositor_private?.() ?? null;
+                    if (actor && win.get_client_type() !== Meta.WindowClientType.X11) {
+                        // Stage px per logical px: 1 in mutter's logical layout,
+                        // the monitor scale in the physical one.
+                        const mon = win.get_monitor();
+                        const scale = mon >= 0 ? global.display.get_monitor_scale(mon) : 1;
+                        const device = StageScale.deviceScale(layout, scale) ?? scale;
+                        read = WindowToken.read(surfaceActorsOf(actor), actor.get_texture?.() ?? null,
+                            device > 0 ? scale / device : 1);
+                    }
+                } catch (e) {
+                    read = 0; // an actor mid-teardown: keep what was read before
+                }
+                return WindowToken.remember(this._tokens, win, read);
+            }
+
+            /*
+             * RefreshTokens() -> (b changed), version 21. A token surface that
+             * appears on a window that is already up (after its first buffer,
+             * with no resize) changes nothing mutter tells an extension about,
+             * so no WindowsChanged follows by itself and the snapshot keeps
+             * what it read. A client that has mapped (or moved) one calls
+             * this once the commit carrying it has been presented: every
+             * window's token is read again, and if any differs from what was
+             * last reported, WindowsChanged goes out. Reads only; any caller.
+             */
+            RefreshTokens() {
+                if (!this._tokens)
+                    return false;
+                const layout = currentLayoutMode();
+                let changed = false;
+                for (const actor of global.get_window_actors()) {
+                    const win = actor.meta_window;
+                    if (!win)
+                        continue;
+                    const before = this._tokens.get(win) ?? 0;
+                    if (this._tokenFor(win, layout, true) !== before)
+                        changed = true;
+                }
+                if (changed)
+                    this._queueEmit();
+                return changed;
             }
 
             // Coalesce bursts (interactive drags fire position-changed per
@@ -4354,6 +5020,8 @@
                     if (workArea)
                         monitor.work_area = workArea;
                 }
+                const facts = this._stackFactsFor(win);
+                const token = this._tokenFor(win, layout);
                 return {
                     id: Number(win.get_id()),
                     pid: win.get_pid(),
@@ -4372,7 +5040,14 @@
                     above: win.is_above(),
                     maximized: PointerPick.isMaximized(win, Meta),
                     fullscreen: win.is_fullscreen() === true,
-                    hidden: this._hiddenFor(win),
+                    hidden: facts.hidden,
+                    // v21: stacking order, the part that can be seen (absent
+                    // when it cannot be told) and the app's own token for
+                    // this window (absent when it shows none).
+                    z: facts.z,
+                    ...(facts.visible !== null ? {visible: facts.visible} : {}),
+                    ...(token > 0 ? {token} : {}),
+                    ...WindowToken.tagField(win),
                     ...PointerPick.parentOf(win),
                 };
             }
@@ -4385,8 +5060,9 @@
                 const focus = global.display.focus_window;
                 const windows = [];
                 const layout = currentLayoutMode();
-                // v20: one stacking pass serves every entry's "hidden".
-                this._hiddenCache = this._hiddenMap();
+                // v20: one stacking pass serves every entry's "hidden" (and,
+                // v21, its "z" and "visible").
+                this._stackCache = this._stackFacts();
                 try {
                     for (const actor of global.get_window_actors()) {
                         const win = actor.meta_window;
@@ -4401,7 +5077,7 @@
                         windows.push(entry);
                     }
                 } finally {
-                    this._hiddenCache = null;
+                    this._stackCache = null;
                 }
                 const snapshot = {version: 1};
                 if (layout !== null)

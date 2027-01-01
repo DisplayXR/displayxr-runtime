@@ -539,6 +539,237 @@ Additive: no field changed meaning, so the schema stays `version: 1`. A
 consumer that finds no `hidden` (version 19 or older) treats the window as
 seen, which is what it had before.
 
+### 4.4 Several windows of one app: identity, stacking order, the visible part (extension version 21)
+
+Everything before this section assumes one window per app. The snapshot has an
+entry for every window, but a Wayland app cannot tell which entry is which of
+its own windows (it never learns mutter's `id`, and it is never told where its
+surfaces are), a reader picks "the focused one, else the largest", and every
+`WindowPlacement1` request acts on that same pick. Two windows of one browser,
+both maximized, with the focus in another app, are the same thing to every
+reader. ADR-067 (several woven windows per present-owner) needs them told
+apart; this is its work package R8b. The extension publishes **facts only**:
+which window is which, the order they are stacked in, and what part of each can
+be seen. It makes no statement about 2D or 3D and takes no lens decision; who
+unites the visible 3D areas per screen, and what the lens does with them, is
+the runtime's and the display processor's business (ADR-067 §6).
+
+All of it is additive: no existing field, method or signal changed, the schema
+stays `version: 1`, and a consumer written for version 20 reads version 21
+unchanged. A reader finds out with `GetPlacementCapabilities` bit 8 (256), or
+by the fields being there.
+
+#### 4.4.1 New fields of a window entry
+
+| field | type | meaning |
+|---|---|---|
+| `token` | integer 1..65535 | The number the app itself put on this window (§4.4.2). Absent when the window carries none. What it means is the app's business. |
+| `tag` | string | The window's `xdg_toplevel_tag_v1` tag, as the app set it (cut at 128 characters). Absent when the shell does not have the protocol (before mutter 49) or the app set none. |
+| `z` | integer >= 0 | Stacking order: the window's index, bottom to top, among **all** window actors (`global.get_window_actors()`). Only the order means anything; the numbers have gaps, because windows a snapshot leaves out (menus, and for `GetWindows` also dialogs) are counted. Larger is above. The order of the windows on one screen is their order by `z`. |
+| `visible` | array of `[x, y, w, h]` | The part of the window's **frame** rect that is on a monitor and under no other window, in stage coordinates (the space of `frame`), as rects that do not overlap, top to bottom then left to right. `[]`: nothing of it can be seen. **Absent**: it cannot be told (see the limits); a reader treats that as "not known", never as "nothing". |
+
+`visible` is empty when the screen is locked, the window is minimized, it is not
+on the active workspace or its actor is not shown; otherwise it is the frame
+rect, clipped to the monitors, minus the frame rect of every window above it
+that covers. What covers is what covers for `hidden` (§4.3: shown, not
+minimized, on the active workspace, a type a user calls a window, not the
+desktop-icons window, actor opacity 255), with one difference and one
+non-difference:
+
+- **Windows of the same process cover.** `hidden` leaves them out, so that an
+  app's own dialog does not make its window "covered"; for an app with several
+  windows on one screen that is exactly the case that matters. A window's own
+  dialog counts too: under it the window is not seen.
+- **Nothing is rounded off.** There is no 2 % tolerance and no "covered or
+  not": a one-pixel strip is a rect in the list.
+- Menus, tooltips, combo popups, docks, notifications and the shell's own
+  chrome still do not cover, as in §4.3. An app knows its own menus; the top
+  bar and the dash are outside every `work_area`.
+
+`hidden` keeps its version 20 meaning, same-process rule and tolerance included,
+because released consumers act on it. A consumer that wants "covered, counting
+my own windows" reads `visible` being `[]`.
+
+Rects are in stage coordinates like every other rect; a consumer converts to
+device pixels as for `frame` (§1.1, §4.1). To place them inside the window's
+buffer, subtract the `buffer` origin (the frame rect lies inside the buffer
+rect; the difference is the client-side shadow).
+
+#### 4.4.2 The token surface
+
+There is no window identity a Wayland client can give to another process, so
+the app puts one where the compositor can see it, the way the move-sync tag
+(§9.2) already does:
+
+- a `wl_subsurface` of the toplevel's own (main) surface,
+- **1 x 2 logical px** in size (a transparent buffer; an empty input region;
+  placed below the parent, so it is never seen),
+- at offset `(token mod 256, token div 256)` logical px from the parent
+  surface's origin, for a `token` in 1..65535. Offset `(0, 0)` is no token.
+
+The move-sync tag is 1 x 1 and versions 9-20 take the only 1 x 1 surface under
+a window as that tag, which is why the token is not 1 x 1: a client can carry
+both, on any extension version, and each is read as itself. The main surface is
+found as for the tag (by the window actor's texture, §9.2). In mutter's
+physical layout (§4.1) the stage is device px, so the surface is read as
+`scale x 2*scale` and the offset divided by the scale. Two token surfaces that
+disagree read as none.
+
+The extension looks at a window's surfaces the first time the window is asked
+about, again after it is shown or resized, when `RefreshTokens` is called, and
+when a `WindowPlacement2` request names a token; not for every snapshot (a drag
+builds one per frame). The last token read is **remembered** for the window's
+lifetime: a client may unmap the surface (a fullscreen window that must stay a
+single surface to be scanned out directly) and keeps its token until a
+different one is read.
+
+```
+Object  /org/displayxr/WindowGeometry      Interface  org.displayxr.WindowGeometry1
+  Method  RefreshTokens() -> (b changed)
+```
+
+A token surface mapped with the window's first buffer is read by itself. One
+that appears later on a window that is already up, with no resize, changes
+nothing mutter tells an extension about: the app calls `RefreshTokens` once the
+commit that carried it has been presented. Every window's token is read again;
+`WindowsChanged` goes out if one differs from what was last reported, and
+`changed` says so. Read-only, any caller.
+
+`xdg_toplevel_tag_v1` does the same job with a protocol of its own where the
+compositor has it: the entry's `tag`. mutter 50.1 has the global and gives the
+tag to extensions (`Meta.Window.get_tag`); GNOME 46 and 42 do not, so the token
+surface is the mechanism that works on every supported release, and `tag` is
+there for clients that prefer it. `WindowPlacement2` names windows by token
+only.
+
+**Who chooses the token, and how the runtime learns it.** The caller chooses
+it: it is derived from the app's own window id (the DisplayXR Browser:
+`((AcceleratedWidget - 1) mod 65535) + 1`), not handed out by the runtime or
+the extension. The app gives the same number to the runtime when it creates the
+window object of ADR-067: on Wayland the token travels as the **integer value
+of `XrWeaveWindowCreateInfoDXR::windowHandle`** (`XR_DXR_weave`, work package
+R1), where a `wl_surface` pointer would mean nothing to another process. On X11
+that field stays the window's XID, which already names the window to everybody.
+The service then finds the window's entry by the client's `pid` and that
+`token`. A token must be unique among the **live** windows of one process: a
+client that numbers windows for longer than 65535 reuses numbers and skips one
+that a live window still carries.
+
+#### 4.4.3 `org.displayxr.WindowPlacement2`: a request names its window
+
+```
+Object  /org/displayxr/WindowPlacement      Interface  org.displayxr.WindowPlacement2
+  Method  GetPlacementCapabilities() -> (u caps)            bit 8 (256): this interface, "token"
+  Method  MoveWindow(u pid, u window, i x, i y) -> (b moved)
+  Method  SetDragLattice(u pid, u window, b extend, i cell, i minDx, i minDy,
+                         i maxDx, i maxDy, ai dx, ai dy) -> (b accepted, i startX, i startY)
+  Method  SetDragLatticeAt(u pid, u window, i startX, i startY, b extend, i cell,
+                           i minDx, i minDy, i maxDx, i maxDy, ai dx, ai dy)
+                         -> (b accepted, i startX, i startY)
+  Method  ClearDragLattice(u pid, u window)
+  Method  BeginPointerDrag(u pid, u window, u button) -> (b started)
+  Method  EndPointerDrag(u pid, u window)
+  Method  SetKeepAbove(u pid, u window, b above) -> (b ok)
+  Method  ActivateWindow(u pid, u window) -> (b ok)
+  Method  SetMinimized(u pid, u window, b minimized) -> (b ok)
+  Signal  DragLatticeNeeded(u pid, u window, t id, i dx, i dy)
+  Signal  DragLatticeDone(u pid, u window, t id, u moves, u corrected, u misses,
+                          u maxCorrection, u tables, b landedOnTable)
+```
+
+The second interface of the same object. Each method is `WindowPlacement1`'s
+(§7, §8, §8.9, §11), rule for rule, with one argument more: `window`, the token
+of the caller's window the request is for.
+
+- The caller is still found by its PID from the bus, and `pid` may still only
+  name the caller. A token picks among the **caller's own** normal windows and
+  nothing else; the read-only rule for other apps' windows (§12.4) holds
+  unchanged.
+- `window` 0 is `WindowPlacement1`'s choice (focused, else largest).
+- A token that none of the caller's windows carries, or that more than one
+  carries, is refused (`false`, nothing changed). A named request never lands
+  on another window.
+- `EndPointerDrag` with a token ends the drag only if it is that window's.
+- `EnableMoveSync` is not repeated: registration is per process and the hold is
+  per window already (§9). `GetPlacementCapabilities` returns the same word on
+  both interfaces.
+- The signals carry the window they are about: its token (0 when it carries
+  none) and its snapshot `id`. For every event both interfaces' signals are
+  emitted, so a `WindowPlacement1` listener sees what it always saw.
+
+#### 4.4.4 Who reads what
+
+- **The app declares only its own areas.** Per window it gives the runtime its
+  true 3D and 2D areas, as if nothing else were on the screen. It never clips
+  them by other windows, its own included, and it does not read `visible` or
+  `z` for that. It gives each window a token, finds its entries by `pid` and
+  `token` for its own geometry, and names the window in its placement requests.
+- **The service reads `z` and `visible` directly from the extension**, per
+  window, found by `pid` and `token`. It intersects each window's declared
+  areas with that window's `visible` rects and with the screen, unites the
+  result per screen, and hands that one true mask to the display processor,
+  which alone decides the lens (ADR-027 Decision 6; ADR-067 §6.3).
+- **`z` is global.** It orders all windows of the desktop; the service keeps
+  the windows of one screen and uses their order by `z`. It settles which
+  window owns a pixel when two readings disagree for a frame.
+- **`hidden` is not used for this.** It keeps its version 20 meaning (§4.4.1)
+  and the multi-window path reads `visible`.
+- **No extension, or one older than version 21: the window counts as fully
+  visible.** The same holds for an entry without `visible` (§4.4.5) and for a
+  window whose token the service cannot find: the declared areas are clipped
+  to the screen only. Covered 3D areas then keep the lens on under the window
+  that covers them, which is what happened before version 21.
+
+The desktop Linux weave engine does not read these fields yet; that is
+ADR-067's R8, and this section is the contract it reads against.
+
+#### 4.4.5 Limits
+
+- **Known limit: menus, tooltips and other override-redirect surfaces are not
+  occluders.** `visible` does not subtract them. An app declares its **own**
+  popups as 2D areas of the window they belong to, so those are right. Another
+  application's menu, tooltip or notification over a 3D area stays inside the
+  3D area: it is shown through the lens until that surface goes away. The
+  shell's own chrome (top bar, dash) is outside every `work_area` and is not
+  affected.
+- `visible` is absent when the remainder is more than 64 rects, or the
+  subtraction passes 256 pieces on the way.
+- Per-pixel translucency inside an opaque actor is not seen (as in §4.3), and
+  neither are rounded corners: the frame rect is the unit.
+- The overview, a window animation and a workspace switch in progress are not
+  reflected: the fields describe the stack, not the frame being painted.
+- A token is whatever the client mapped. Another app could map a 1 x 2 surface
+  of its own; a reader matches tokens only among entries of its own `pid`.
+- 65535 tokens are enough, on one condition: a client that numbers windows
+  for longer than that reuses numbers and must never give one to two live
+  windows (§4.4.2). Two of the caller's windows with one token make every
+  request that names it fail (§4.4.3) and leave the service unable to tell
+  them apart.
+
+#### 4.4.6 Verified (private headless GNOME Shell 50.1)
+
+One process with four toplevels (a throwaway `wl_shm` client), tokens 5, 300
+(mapped two seconds late), none, and 77 next to a mapped 1 x 1 move-sync tag:
+
+- `token` 5 and 77 were in the first snapshot; 300 was absent until
+  `RefreshTokens` (`true`, then `false` on the second call), then present.
+- `z` 0..3 followed mutter's stack, and each entry's `visible` was its frame
+  minus the windows above it, all of the same process (the lowest of four
+  cascaded 600x400 windows: `[[660,356,600,50],[660,406,50,350]]`).
+- The client moved each window by its token through
+  `WindowPlacement2.MoveWindow` (the focused window was a fourth one and did
+  not move); token 4242 was refused; the same call from another process
+  (`gdbus`) was refused. A window moved mostly off the monitor reported only
+  the strip left on it.
+- `tag` carried the `xdg_toplevel_tag_v1` string the client set.
+- Both interfaces introspect on `/org/displayxr/WindowPlacement`; capabilities
+  511; no JS error.
+
+Not verified: GNOME 42-46 (the surface walk is the move-sync tag's, which runs
+on 45+; the token is read on 42-44 too, where nothing has exercised it),
+mutter's physical layout at a scale above 1 (unit-tested only), a real move
+grab with both the tag and the token mapped, and any consumer.
+
 ## 5. Known limitations / follow-ups (#817)
 
 (Capture-exclusion limitations are listed with it, in §6.6.)
